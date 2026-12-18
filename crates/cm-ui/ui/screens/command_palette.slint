@@ -40,6 +40,7 @@ export component CommandPalette inherits Rectangle {
     in-out property <int>             selected-index: 0;
     callback edited(string);
     callback dismissed();
+    callback open-settings();
     // activated(idx): dispatches the action at `idx` in the current filtered list.
     callback activated(int);
 
@@ -79,6 +80,9 @@ export component CommandPalette inherits Rectangle {
         capture-key-pressed(e) => {
             if (e.text == Key.Escape) {
                 root.dismissed();
+                accept
+            } else if (e.modifiers.control && !e.modifiers.shift && !e.modifiers.alt && !e.modifiers.meta && e.text == ",") {
+                root.open-settings();
                 accept
             } else if (e.text == Key.UpArrow) {
                 root.selected-index = max(0, root.selected-index - 1);

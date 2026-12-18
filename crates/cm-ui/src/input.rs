@@ -36,6 +36,13 @@ pub(crate) fn is_modifier_special(special: i32) -> bool {
     (SPECIAL_MODIFIER_FIRST..=SPECIAL_MODIFIER_LAST).contains(&special)
 }
 
+/// True when a surface key callback carries exact `Ctrl+,` (no Shift/Alt/Meta).
+#[must_use]
+pub(crate) fn is_ctrl_comma_shortcut(text: &str, special: i32, mods: i32) -> bool {
+    const ALL_MODS: i32 = MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_META;
+    special == 0 && text == "," && (mods & ALL_MODS) == MOD_CTRL
+}
+
 fn mods_from_bits(bits: i32) -> KeyModifiers {
     KeyModifiers {
         ctrl: bits & MOD_CTRL != 0,
@@ -298,6 +305,13 @@ fn rdp_modifier_scancode(special: i32) -> Option<(u8, bool)> {
         34 => Some((SC_RMETA, true)),
         _ => None,
     }
+}
+
+/// Resolve any Slint RDP key callback payload (physical modifier, special key,
+/// or printable US-layout character) to its PS/2 `(scancode, extended)` pair.
+#[must_use]
+pub(crate) fn rdp_scancode_for_key(text: &str, special: i32) -> Option<(u8, bool)> {
+    rdp_modifier_scancode(special).or_else(|| char_to_ps2_scancode(text, special))
 }
 
 /// Produce the RDP input sequence for a **key-down** event.
@@ -800,6 +814,25 @@ mod tests {
                 TestKeyEvent::Up(SC_LMETA, true),
             ]
         );
+    }
+
+    #[test]
+    fn ctrl_comma_shortcut_requires_exact_ctrl_modifier() {
+        assert!(is_ctrl_comma_shortcut(",", 0, MOD_CTRL));
+        assert!(!is_ctrl_comma_shortcut(",", 0, 0));
+        assert!(!is_ctrl_comma_shortcut(",", 0, MOD_CTRL | MOD_SHIFT));
+        assert!(!is_ctrl_comma_shortcut(",", 0, MOD_CTRL | MOD_ALT));
+        assert!(!is_ctrl_comma_shortcut(",", 0, MOD_CTRL | MOD_META));
+        assert!(!is_ctrl_comma_shortcut(".", 0, MOD_CTRL));
+        assert!(!is_ctrl_comma_shortcut(",", 4, MOD_CTRL));
+    }
+
+    #[test]
+    fn rdp_scancode_for_key_covers_escape_comma_and_modifiers() {
+        assert_eq!(rdp_scancode_for_key("", 4), Some((0x01, false)));
+        assert_eq!(rdp_scancode_for_key(",", 0), Some((0x33, false)));
+        assert_eq!(rdp_scancode_for_key("", 29), Some((SC_LCTRL, false)));
+        assert_eq!(rdp_scancode_for_key("", 30), Some((SC_LCTRL, true)));
     }
 
     #[test]

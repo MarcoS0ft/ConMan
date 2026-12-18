@@ -12,16 +12,12 @@ pub(super) fn install_preferences(
     value: &GatewayPreferences,
     state: &SharedUiState,
 ) {
-    ui.set_theme_mode(match value.theme {
+    let theme_mode_idx = match value.theme {
         ThemeMode::Dark => 0,
         ThemeMode::Light => 1,
         ThemeMode::System => 2,
-    });
-    match value.theme {
-        ThemeMode::Dark => ui.set_dark_mode(true),
-        ThemeMode::Light => ui.set_dark_mode(false),
-        ThemeMode::System => {}
-    }
+    };
+    ui.invoke_apply_theme_mode(theme_mode_idx);
     ui.set_density(match value.density {
         Density::Compact => 0,
         Density::Cosy => 1,
@@ -42,6 +38,7 @@ pub(super) fn install_preferences(
     ui.set_settings_copy_on_select(value.copy_on_select);
     ui.set_settings_confirm_close_active_tab(value.confirm_close_active_tab);
     state.borrow_mut().preferences = Some(value.clone());
+    super::sessions::apply_terminal_theme(ui, state, value.terminal_theme);
 }
 
 fn from_ui(ui: &crate::AppWindow, current: &GatewayPreferences) -> GatewayPreferences {
@@ -82,6 +79,18 @@ fn from_ui(ui: &crate::AppWindow, current: &GatewayPreferences) -> GatewayPrefer
 }
 
 pub(super) fn wire_preferences(ui: &crate::AppWindow, shared: &SharedUiState) {
+    ui.on_settings_search_edited({
+        let weak = ui.as_weak();
+        move |query| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mask = crate::settings_search::compute_settings_filter(
+                query.as_str(),
+                ui.get_native_settings_available(),
+                ui.get_agent_mode_available(),
+            );
+            ui.set_settings_filter(mask);
+        }
+    });
     macro_rules! changed {
         ($callback:ident) => {{
             let weak = ui.as_weak();
@@ -97,7 +106,21 @@ pub(super) fn wire_preferences(ui: &crate::AppWindow, shared: &SharedUiState) {
     changed!(on_density_changed);
     changed!(on_accent_changed);
     changed!(on_settings_font_size_changed);
-    changed!(on_settings_terminal_theme_changed);
+    {
+        let weak = ui.as_weak();
+        let state = shared.clone();
+        ui.on_settings_terminal_theme_changed(move |index| {
+            if let Some(ui) = weak.upgrade() {
+                let theme = if index == 1 {
+                    TerminalTheme::Light
+                } else {
+                    TerminalTheme::Dark
+                };
+                super::sessions::apply_terminal_theme(&ui, &state, theme);
+                queue_preferences(&ui, &state);
+            }
+        });
+    }
     changed!(on_settings_scrollback_limit_changed);
     changed!(on_settings_always_show_scrollbar_changed);
     changed!(on_settings_plain_copy_paste_changed);

@@ -13,6 +13,9 @@ use crate::AppWindow;
 use super::*;
 
 pub(super) fn wire_settings_ctl(ctx: &Ctx) {
+    ctx.ui.set_native_settings_available(true);
+    wire_settings_search_edited(ctx);
+    wire_settings_page_closed(ctx);
     wire_theme_changed(ctx);
     wire_density_changed(ctx);
     wire_accent_changed(ctx);
@@ -228,22 +231,59 @@ pub(super) fn apply_agent_mode_to_ui(
     );
 }
 
+fn wire_settings_search_edited(ctx: &Ctx) {
+    ctx.ui.on_settings_search_edited({
+        let weak = ctx.ui.as_weak();
+        move |query| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mask = crate::settings_search::compute_settings_filter(
+                query.as_str(),
+                ui.get_native_settings_available(),
+                ui.get_agent_mode_available(),
+            );
+            ui.set_settings_filter(mask);
+        }
+    });
+}
+
+fn wire_settings_page_closed(ctx: &Ctx) {
+    ctx.ui.on_settings_page_closed({
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                tabs::defer_focus_active_session(&ui);
+            }
+        }
+    });
+}
+
+pub(super) fn set_theme_mode(store: &dyn AppConfigStore, ui: &AppWindow, mode: ThemeMode) {
+    ui.invoke_apply_theme_mode(theme_index(mode));
+    persist(store, SettingKey::Theme, mode.as_str());
+}
+
+pub(super) fn set_terminal_theme(
+    store: &dyn AppConfigStore,
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    theme: TerminalTheme,
+) {
+    ui.set_settings_terminal_theme(terminal_theme_index(theme));
+    persist(store, SettingKey::TerminalTheme, theme.as_str());
+    state.borrow_mut().terminal_theme = theme;
+    sessions::apply_terminal_theme_to_all(state, ui);
+}
+
 fn wire_theme_changed(ctx: &Ctx) {
     ctx.ui.on_theme_changed({
         let store = ctx.config_store.clone();
         let weak = ctx.ui.as_weak();
         move |index| {
-            persist(
-                store.as_ref(),
-                SettingKey::Theme,
-                theme_from_index(index).as_str(),
-            );
+            let mode = theme_from_index(index);
             if let Some(ui) = weak.upgrade() {
-                match theme_from_index(index) {
-                    ThemeMode::Dark => ui.set_dark_mode(true),
-                    ThemeMode::Light => ui.set_dark_mode(false),
-                    ThemeMode::System => {}
-                }
+                set_theme_mode(store.as_ref(), &ui, mode);
+            } else {
+                persist(store.as_ref(), SettingKey::Theme, mode.as_str());
             }
         }
     });
@@ -286,10 +326,11 @@ fn wire_terminal_theme_changed(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |index| {
             let theme = terminal_theme_from_index(index);
-            persist(store.as_ref(), SettingKey::TerminalTheme, theme.as_str());
-            state.borrow_mut().terminal_theme = theme;
             if let Some(ui) = weak.upgrade() {
-                sessions::apply_terminal_theme_to_all(&state, &ui);
+                set_terminal_theme(store.as_ref(), &state, &ui, theme);
+            } else {
+                persist(store.as_ref(), SettingKey::TerminalTheme, theme.as_str());
+                state.borrow_mut().terminal_theme = theme;
             }
         }
     });
@@ -632,15 +673,16 @@ pub(super) fn apply_settings_to_ui(settings: &AppSettings, state: &AppState, ui:
     );
     ui.set_startup_behavior(startup_index(settings.startup));
     ui.set_render_backend(render_backend_index(settings.renderer_backend));
-    ui.set_active_panel(state.active_panel);
+    if state.active_panel == 2 {
+        ui.set_active_panel(0);
+        ui.set_settings_page_open(true);
+    } else {
+        ui.set_active_panel(state.active_panel.clamp(0, 1));
+    }
     ui.set_sidebar_collapsed(state.sidebar_collapsed);
     ui.set_sidebar_width(util::clamp_sidebar_width(state.side_panel_width));
 
-    match settings.theme {
-        ThemeMode::Dark => ui.set_dark_mode(true),
-        ThemeMode::Light => ui.set_dark_mode(false),
-        ThemeMode::System => {}
-    }
+    ui.invoke_apply_theme_mode(theme_index(settings.theme));
     ui.invoke_apply_accent_index(accent_index(settings.accent_color));
 }
 

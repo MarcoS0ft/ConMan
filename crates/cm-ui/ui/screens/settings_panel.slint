@@ -1,28 +1,80 @@
-// ConMan — Settings panel (full settings + theming).
+// ConMan — Full-page searchable Settings overlay (Decision C3).
 //
-// Sections:
-// • Appearance — Theme (dark/light/system), Accent, Density (Compact/Cosy)
-// • Terminal — Font family/size, default local shell + args + cwd
-// • Startup — Open last session on launch vs clean start
-// • Shortcuts — Reserved Ctrl⇧ map (display-only; remap is a later task)
+// Two-column responsive layout mounted over `session-area`:
+// • Fixed header: title, live search bar (filtering rows by label & helper copy),
+//   clear-search button, and Close button (`Esc` / `Ctrl+,` / `✕`).
+// • Left section rail (>= 520px): scrollable jump-anchor navigation across all
+//   available sections. Hidden below 520px so the controls column gets full width.
+// • Right controls column: bounded to <= 640px readable width, with compact
+//   ComboBox fallbacks when the controls column narrows below 280px.
 //
-// All controls are token-driven (zero hardcoded colors). Changes are forwarded
-// via callbacks; the Rust controller persists them to the settings(key,value)
-// table and applies them live.
+// All controls are token-driven (zero hardcoded colors) and preserve existing
+// IDs, callbacks, and accessible labels unchanged.
 //
-// import { SettingsPanel } from "screens/settings_panel.slint";
+// import { SettingsPanel, SettingsFilterMask } from "screens/settings_panel.slint";
 
 import { Theme } from "../theme.slint";
-import { SegmentedControl, EditableFocus, PrimaryButton, SecondaryButton } from "../components.slint";
-import { Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView } from "std-widgets.slint";
+import {
+    SegmentedControl, EditableFocus, EmptyState, IconButton, PrimaryButton, SecondaryButton
+} from "../components.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+
+// Pure stateless filter mask computed in Rust (`crate::settings_search`).
+export struct SettingsFilterMask {
+    any-match: bool,
+    // Sections
+    sec-appearance: bool,
+    sec-terminal: bool,
+    sec-startup: bool,
+    sec-updates: bool,
+    sec-confirmations: bool,
+    sec-security: bool,
+    sec-rendering: bool,
+    sec-agent-mode: bool,
+    sec-config-file: bool,
+    sec-about: bool,
+    sec-shortcuts: bool,
+    // Rows
+    row-theme: bool,
+    row-accent: bool,
+    row-density: bool,
+    row-terminal-theme: bool,
+    row-font-family: bool,
+    row-font-size: bool,
+    row-shell-path: bool,
+    row-shell-args: bool,
+    row-shell-cwd: bool,
+    row-scrollback: bool,
+    row-always-scrollbar: bool,
+    row-plain-copy-paste: bool,
+    row-copy-on-select: bool,
+    row-startup-behavior: bool,
+    row-updates-status: bool,
+    row-auto-check-updates: bool,
+    row-auto-download-updates: bool,
+    row-update-channel: bool,
+    row-confirm-close-tab: bool,
+    row-confirm-quit: bool,
+    row-auto-accept-ssh: bool,
+    row-auto-accept-rdp: bool,
+    row-render-backend: bool,
+    row-agent-mode-enable: bool,
+    row-agent-mode-endpoint: bool,
+    row-agent-mode-scopes: bool,
+    row-config-actions: bool,
+    row-about: bool,
+    row-shortcuts: bool,
+}
 
 // ── SectionHeader ────────────────────────────────────────────────────────────
 component SectionHeader inherits Rectangle {
     in property <string> label;
     height: Theme.settings-section-header-height;
+    border-radius: Theme.radius-sm;
     background: Theme.color-elevated;
     HorizontalLayout {
-        padding-left: Theme.space-6;
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-3;
         Text {
             text: label;
             color: Theme.color-text-disabled;
@@ -36,16 +88,56 @@ component SectionHeader inherits Rectangle {
     }
 }
 
+// ── SectionNavButton ─────────────────────────────────────────────────────────
+// Left-rail section anchor button. Prefixed accessible-label ("Section: <name>")
+// avoids label collisions with setting rows inside the right column.
+component SectionNavButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: Theme.tree-row-height + 2px;
+    border-radius: Theme.radius-sm;
+    background: root.active ? Theme.color-accent-subtle
+              : nav-ta.has-hover ? Theme.color-hover : transparent;
+
+    accessible-role: button;
+    accessible-label: "Section: " + root.label;
+    accessible-checkable: true;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
+
+    HorizontalLayout {
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-3;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.color-accent : Theme.color-text-secondary;
+            font-size: Theme.font-base;
+            font-family: Theme.font-family;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+    }
+
+    nav-ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
 // ── ShortcutRow ──────────────────────────────────────────────────────────────
 // One row in the keymap display table.
 component ShortcutRow {
     in property <string> keys;
     in property <string> action;
-    property <bool> narrow: self.width < 220px;
+    in property <bool> narrow: self.width < 280px;
     height: narrow ? 48px : Theme.tree-row-height + 2px;
 
     if !narrow : HorizontalLayout {
-        padding-left: Theme.space-6; padding-right: Theme.space-6;
+        padding-left: Theme.space-2; padding-right: Theme.space-2;
         spacing: Theme.space-3;
         // Key badge
         shortcut-key-badge-wide := Rectangle {
@@ -75,16 +167,17 @@ component ShortcutRow {
             color: Theme.color-text-secondary;
             font-size: Theme.font-base; font-family: Theme.font-family;
             vertical-alignment: center; horizontal-stretch: 1;
+            min-width: 0px;
             overflow: elide;
         }
     }
 
     if narrow : VerticalLayout {
-        padding-left: Theme.space-4; padding-right: Theme.space-4;
+        padding-left: Theme.space-1; padding-right: Theme.space-1;
         padding-top: Theme.space-1; padding-bottom: Theme.space-1;
         spacing: Theme.space-1;
         shortcut-key-badge-narrow := Rectangle {
-            width: Theme.settings-shortcut-label-width;
+            width: min(Theme.settings-shortcut-label-width, parent.width - Theme.space-2);
             height: 17px;
             border-radius: Theme.radius-xs;
             background: Theme.color-elevated;
@@ -108,6 +201,7 @@ component ShortcutRow {
             font-size: Theme.font-sm;
             font-family: Theme.font-family;
             horizontal-stretch: 1;
+            min-width: 0px;
             overflow: elide;
         }
     }
@@ -116,14 +210,29 @@ component ShortcutRow {
 // ── SettingsPanel ─────────────────────────────────────────────────────────────
 export component SettingsPanel inherits Rectangle {
     in property <bool> preferences-writable: false;
-    // The side panel is user-resizable down to 180 px. At that width,
-    // controls with long option labels use compact selectors and dense rows stack.
-    property <bool> narrow-layout: self.width < 220px;
-    property <length> content-padding: narrow-layout ? Theme.space-4 : Theme.space-6;
+    // True in native desktop builds (`controller`); false in browser/WASM
+    // (`application_ui`), gating native-only rows and sections cleanly.
+    in property <bool> native-settings-available: false;
+
+    // ── Page navigation & search state ─────────────────────────────────────
+    in-out property <int> active-section: 0;
+    in property <int> open-revision: 0;
+    in property <int> scroll-revision: 0;
+    in-out property <string> search-query: "";
+    in property <SettingsFilterMask> filter;
+
+    property <bool> filtering: root.search-query != "";
+    property <bool> show-section-rail: self.width >= 520px;
+    property <bool> compact-header: self.width < 420px;
+    property <length> content-h-pad: self.width >= 520px ? Theme.space-6 : Theme.space-3;
+    property <length> viewport-content-width:
+        max(0px, settings-scroll.visible-width - Theme.scrollbar-gutter - 2 * root.content-h-pad);
+    property <length> controls-max-width: min(640px, root.viewport-content-width);
+    property <bool> narrow-layout: root.controls-max-width < 280px;
     property <length> accent-swatch-size: narrow-layout ? 20px : 24px;
 
     // ── Appearance ─────────────────────────────────────────────────────────
-    // 0 dark · 1 light · 2 system (Palette.color-scheme driven)
+    // 0 dark · 1 light · 2 system
     in-out property <int>  theme-mode: 2;
     // 0 compact · 1 cosy — writes Theme.density live
     in-out property <int>  density: 0;
@@ -131,44 +240,28 @@ export component SettingsPanel inherits Rectangle {
     in-out property <int>  accent-index: 0;
 
     // ── Terminal defaults ───────────────────────────────────────────────────
-    // Deterministic list supplied by the shared renderer font system.
     in property <[string]> font-families;
-    // Effective family currently used by every terminal renderer.
     in-out property <string> font-family: "JetBrainsMono Nerd Font Mono";
-    // Index of `font-family` in `font-families`; kept separately because the
-    // std ComboBox treats current-index as its selection source of truth.
     in-out property <int> font-family-index: 0;
-    // Terminal font size (pt). Default 13.
     in-out property <int>  font-size: 13;
-    // Terminal palette is independent of the application shell theme.
-    // 0 dark · 1 light.
+    // 0 dark · 1 light
     in-out property <int> terminal-theme: 0;
-    // New-session scrollback line limit, represented as text so the Rust
-    // validation boundary handles the full 0..=1,000,000 range.
     in-out property <string> scrollback-limit: "10000";
     in-out property <bool> always-show-scrollbar: true;
     in-out property <bool> plain-copy-paste: true;
     in-out property <bool> copy-on-select: false;
-    // Default local shell executable path (empty = OS default: $SHELL / cmd.exe).
     in-out property <string> shell-path: "";
-    // Extra arguments passed to the shell (space-separated).
     in-out property <string> shell-args: "";
-    // Working directory for new local sessions (empty = home dir).
     in-out property <string> shell-cwd: "";
-    // Platform-aware empty-value hints supplied by Rust. These are display-only:
-    // an empty field still means "let the session layer choose the OS default".
     in property <string> shell-path-hint: "OS default shell";
     in property <string> shell-path-placeholder: "OS default";
     in property <string> shell-args-placeholder: "No arguments";
     in property <string> shell-cwd-placeholder: "Home directory";
 
     // ── Startup ────────────────────────────────────────────────────────────
-    // 0 = clean start, 1 = restore last session
     in-out property <int>  startup-behavior: 0;
 
-    // ── Rendering ──────────────────────────────────────────────
-    // 0 = Auto (probe each launch) · 1 = Software · 2 = Hardware (accelerated).
-    // Takes effect on next launch (see the row hint below).
+    // ── Rendering ──────────────────────────────────────────────────────────
     in-out property <int>  render-backend: 0;
     in-out property <bool> confirm-close-active-tab: true;
     in-out property <bool> confirm-quit-active-connections: true;
@@ -187,29 +280,20 @@ export component SettingsPanel inherits Rectangle {
     in property <bool> update-can-download: false;
     in property <int> update-action: 3;
 
-    // ── Automation / Agent mode ─────────────────────────────────────
-    // `agent-mode-available`: true only when this binary was actually built
-    // with the `agent-mode` Cargo feature - Rust never sets this in a normal
-    // release build, so the whole section below stays hidden there (the
-    // markup itself still compiles in;
-    // nothing user-visible or functional ships without the feature).
+    // ── Agent mode ─────────────────────────────────────────────────────────
     in property <bool> agent-mode-available: false;
-    // The `automation.enabled` master toggle.
     in-out property <bool> agent-mode-enabled: false;
-    // The three granted scopes - read/write/execute, see the consent copy
-    // below for exactly what each allows.
     in-out property <bool> agent-mode-scope-read: false;
     in-out property <bool> agent-mode-scope-write: false;
     in-out property <bool> agent-mode-scope-execute: false;
-    // "" when not currently listening (enabled but the proxy failed to bind,
-    // or disabled); otherwise "127.0.0.1:<port>" - the loopback address an
-    // agent connects to.
     in property <string> agent-mode-connection-details: "";
 
     // ── Callbacks ──────────────────────────────────────────────────────────
-    callback theme-changed(int);           // 0 dark · 1 light · 2 system
-    callback density-changed(int);         // 0 compact · 1 cosy
-    callback accent-changed(int);          // idx into Theme.accent-presets
+    callback search-edited(string);
+    callback close-requested();
+    callback theme-changed(int);
+    callback density-changed(int);
+    callback accent-changed(int);
     callback font-family-changed(string);
     callback font-size-changed(int);
     callback terminal-theme-changed(int);
@@ -221,7 +305,7 @@ export component SettingsPanel inherits Rectangle {
     callback shell-args-changed(string);
     callback shell-cwd-changed(string);
     callback startup-behavior-changed(int);
-    callback render-backend-changed(int);     // 0 auto · 1 software · 2 hardware
+    callback render-backend-changed(int);
     callback confirm-close-active-tab-changed(bool);
     callback confirm-quit-active-connections-changed(bool);
     callback auto-accept-ssh-host-keys-changed(bool);
@@ -239,910 +323,1184 @@ export component SettingsPanel inherits Rectangle {
     callback agent-mode-scope-write-changed(bool);
     callback agent-mode-scope-execute-changed(bool);
 
-    // landmark region — non-interactive, but a genuine navigation aid
-    // for screen readers jumping between panels (not required for the audit's
-    // interactive-role check, added for real a11y value).
+    pure function section-target-y(sec: int) -> length {
+        sec == 0 ? sec-appearance.y
+        : sec == 1 ? sec-terminal.y
+        : sec == 2 ? sec-startup.y
+        : sec == 3 ? sec-updates.y
+        : sec == 4 ? sec-confirmations.y
+        : sec == 5 ? sec-security.y
+        : sec == 6 ? sec-rendering.y
+        : sec == 7 ? sec-agent-mode.y
+        : sec == 8 ? sec-config-file.y
+        : sec == 9 ? sec-about.y
+        : sec == 10 ? sec-shortcuts.y
+        : 0px
+    }
+
+    callback jump-to-section(int);
+    jump-to-section(sec) => {
+        if (root.search-query != "") {
+            root.search-query = "";
+            root.search-edited("");
+        }
+        root.active-section = sec;
+        section-scroll-timer.running = false;
+        section-scroll-timer.running = true;
+    }
+
+    callback apply-section-scroll(int);
+    apply-section-scroll(sec) => {
+        settings-scroll.viewport-y = -clamp(
+            root.section-target-y(sec),
+            0px,
+            max(0px, settings-scroll.viewport-height - settings-scroll.visible-height)
+        );
+    }
+
+    section-scroll-timer := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.apply-section-scroll(root.active-section);
+        }
+    }
+
+    open-focus-timer := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            settings-search-input.focus();
+        }
+    }
+
+    init => {
+        // Defer initial focus past `init` so Slint has armed `LineEdit`'s
+        // `changed has-focus` callback and `EditableFocus.owner-count` tracks
+        // focus symmetrically on open and close.
+        open-focus-timer.running = true;
+        if (root.active-section > 0) {
+            section-scroll-timer.running = true;
+        }
+    }
+
+    changed open-revision => {
+        settings-search-input.focus();
+    }
+
+    changed scroll-revision => {
+        section-scroll-timer.running = false;
+        section-scroll-timer.running = true;
+    }
+
     accessible-role: region;
     accessible-label: "Settings panel";
 
     background: Theme.color-base;
 
+    // First child absorbs pointer clicks and wheel events across the full
+    // overlay so nothing leaks through to live surfaces or Launchpad below.
+    settings-backdrop := TouchArea {
+        width: 100%;
+        height: 100%;
+        scroll-event(e) => { accept }
+    }
+
     VerticalLayout {
-        // ── Panel header ────────────────────────────────────────────────
+        width: 100%;
+        height: 100%;
+        spacing: 0px;
+
+        // ── Fixed page header (title + search + close) ──────────────────
         settings-header := Rectangle {
-            height: 56px;
+            height: root.compact-header ? 88px : 56px;
             background: Theme.color-elevated;
-            HorizontalLayout {
-                padding-left: root.content-padding; padding-right: root.content-padding;
-                Text { text: "Settings"; color: Theme.color-text; font-size: Theme.font-lg;
-                    font-family: Theme.font-family; font-weight: 700;
-                    vertical-alignment: center; }
+
+            property <length> search-slot-w: root.compact-header
+                ? max(0px, self.width - 2 * root.content-h-pad)
+                : max(120px, min(280px, self.width - 140px - Theme.control-height - 2 * root.content-h-pad));
+            property <length> search-slot-x: root.compact-header
+                ? root.content-h-pad
+                : max(root.content-h-pad + 96px, settings-close-btn.x - Theme.space-2 - self.search-slot-w);
+
+            Text {
+                x: root.content-h-pad;
+                y: root.compact-header ? Theme.space-2 : (parent.height - self.height) / 2;
+                height: root.compact-header ? 32px : parent.height;
+                text: "Settings";
+                color: Theme.color-text;
+                font-size: Theme.font-lg;
+                font-family: Theme.font-family;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            settings-close-btn := IconButton {
+                size: Theme.control-height;
+                x: max(root.content-h-pad, parent.width - root.content-h-pad - self.width);
+                y: root.compact-header ? Theme.space-2 : (parent.height - self.height) / 2;
+                glyph: "\u{EA76}";
+                tooltip: "Close settings";
+                tooltip-below: true;
+                tooltip-align-right: true;
+                clicked => { root.close-requested(); }
+            }
+
+            settings-search-input := LineEdit {
+                x: settings-header.search-slot-x;
+                y: root.compact-header
+                    ? 46px
+                    : (parent.height - self.height) / 2;
+                width: max(
+                    0px,
+                    settings-header.search-slot-w
+                        - (root.search-query != "" ? Theme.control-height + Theme.space-1 : 0px)
+                );
+                height: Theme.control-height;
+                min-width: 0px;
+                text <=> root.search-query;
+                placeholder-text: "Search settings\u{2026}";
+                font-size: Theme.font-base;
+                accessible-label: "Search settings";
+                edited(t) => { root.search-edited(t); }
+                changed has-focus => { EditableFocus.report(self.has-focus); }
+            }
+
+            if root.search-query != "" : settings-search-clear-btn := IconButton {
+                size: Theme.control-height;
+                x: settings-header.search-slot-x + settings-header.search-slot-w - self.width;
+                y: settings-search-input.y;
+                glyph: "\u{EA76}";
+                tooltip: "Clear settings search";
+                tooltip-below: true;
+                tooltip-align-right: true;
+                clicked => {
+                    root.search-query = "";
+                    root.search-edited("");
+                    settings-search-input.focus();
+                }
             }
         }
         Rectangle { height: 1px; background: Theme.color-stroke; }
 
-        settings-scroll := ScrollView {
+        // ── Body: left section rail (>= 520px) + right controls scroll ──
+        HorizontalLayout {
             vertical-stretch: 1;
+            spacing: 0px;
 
-            VerticalLayout {
-                // Keep controls clear of the scrollbar rail, matching the
-                // profile editor's established scrolling treatment.
-                padding-right: Theme.scrollbar-gutter;
-                padding-bottom: Theme.space-4;
+            if root.show-section-rail : settings-section-rail := Rectangle {
+                width: 180px;
+                background: Theme.color-elevated;
 
-            // ════ APPEARANCE ════════════════════════════════════════════
-            SectionHeader { label: "APPEARANCE"; }
-            Rectangle { height: 1px; background: Theme.color-stroke; }
+                rail-scroll := ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    viewport-width: self.visible-width;
 
-            VerticalLayout {
-                padding-left: root.content-padding; padding-right: root.content-padding;
-                padding-top: Theme.space-4;  padding-bottom: Theme.space-2;
-                spacing: Theme.space-4;
-
-                // Theme — stacked: label above, full-width segmented control below.
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "Theme"; color: Theme.color-text; font-size: Theme.font-base;
-                        font-family: Theme.font-family; font-weight: 600; }
-                    Text { text: "Follows OS by default"; color: Theme.color-text-secondary;
-                        font-size: Theme.font-sm; font-family: Theme.font-family;
-                        wrap: word-wrap; }
-                    if !root.narrow-layout : settings-theme-control-wide := SegmentedControl {
-                        enabled: root.preferences-writable;
-                        options: ["Dark", "Light", "System"];
-                        selected <=> root.theme-mode;
-                        changed(i) => {
-                            // NEW value before `root.theme-changed(i)` fires -
-                            // the Rust handler re-pushes the terminal palette from
-                            // `ui.get_dark_mode` synchronously inside that call,
-                            // so the write order here matters (was reversed pre-).
-                            if (i == 0) { Theme.dark-mode = true; }
-                            else if (i == 1) { Theme.dark-mode = false; }
-                            else {
-                                Theme.dark-mode = (Palette.color-scheme == ColorScheme.dark);
-                            }
-                            root.theme-changed(i);
-                        }
-                    }
-                    if root.narrow-layout : settings-theme-control-narrow := ComboBox {
-                        enabled: root.preferences-writable;
-                        min-width: 0px;
-                        model: ["Dark", "Light", "System"];
-                        current-index <=> root.theme-mode;
-                        accessible-label: "Theme";
-                        selected(value) => {
-                            if (value == "Dark") { Theme.dark-mode = true; }
-                            else if (value == "Light") { Theme.dark-mode = false; }
-                            else { Theme.dark-mode = (Palette.color-scheme == ColorScheme.dark); }
-                            root.theme-changed(root.theme-mode);
-                        }
-                    }
-                }
-
-                // Keep every option visible at minimum width by reducing only
-                // the decorative swatch diameter in the narrow layout.
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "Accent color"; color: Theme.color-text;
-                        font-size: Theme.font-base; font-family: Theme.font-family;
-                        font-weight: 600; }
-                    Text { text: "Presets, or the live OS accent";
-                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                        font-family: Theme.font-family; wrap: word-wrap; }
-                    settings-accent-picker := HorizontalLayout {
-                        spacing: Theme.space-1; alignment: start;
-                        // Preset swatches come from Theme.accent-presets — no hardcoded hex here.
-                        for c[idx] in Theme.accent-presets : accent-swatch := Rectangle {
-                            width: root.accent-swatch-size;
-                            height: root.accent-swatch-size;
-                            border-radius: root.accent-swatch-size / 2;
-                            background: c;
-                            border-width: idx == root.accent-index ? 2px : 0px;
-                            border-color: Theme.color-base;
-                            // a single-select swatch picker is a radio group;
-                            // no color-name text exists to quote, so the label is
-                            // an honest ordinal (no fabricated color name).
-                            accessible-role: radio-button;
-                            accessible-label: "Accent preset " + (idx + 1);
-                            accessible-checked: idx == root.accent-index;
-                            accessible-item-index: idx;
-                            accessible-item-count: Theme.accent-presets.length;
-                            accessible-action-default => {
-                                if root.preferences-writable {
-                                    root.accent-index = idx;
-                                    Theme.accent = Theme.accent-presets[idx];
-                                    root.accent-changed(idx);
-                                }
-                            }
-                            // Selected ring (inner outline in swatch color).
-                            Rectangle {
-                                width: 100%; height: 100%;
-                                border-radius: root.accent-swatch-size / 2;
-                                border-width: idx == root.accent-index ? 2px : 0px;
-                                border-color: c;
-                            }
-                            TouchArea { enabled: root.preferences-writable; clicked => {
-                                root.accent-index = idx;
-                                // Live recolor — writes directly to the Theme global.
-                                Theme.accent = Theme.accent-presets[idx];
-                                root.accent-changed(idx);
-                            } }
-                        }
-                        // Reserved "OS accent" swatch: a live, non-
-                        // preset color read from the OS by `cm_platform::accent` and
-                        // pushed into `Theme.os-accent-color` from Rust at startup
-                        // (and live, where the platform has a change signal). Kept
-                        // out of `accent-presets` because it isn't a fixed color.
-                        // Always outlined (unlike the flat presets above) so it
-                        // reads as "live/special" even when not selected.
-                        os-accent-swatch := Rectangle {
-                            width: root.accent-swatch-size;
-                            height: root.accent-swatch-size;
-                            border-radius: root.accent-swatch-size / 2;
-                            background: Theme.os-accent-color;
-                            border-width: root.accent-index == Theme.os-accent-index ? 2px : 1px;
-                            border-color: root.accent-index == Theme.os-accent-index
-                                ? Theme.color-base : Theme.color-stroke;
-                            accessible-role: radio-button;
-                            accessible-label: "OS accent color";
-                            accessible-checked: root.accent-index == Theme.os-accent-index;
-                            accessible-action-default => {
-                                if root.preferences-writable {
-                                    root.accent-index = Theme.os-accent-index;
-                                    Theme.accent = Theme.os-accent-color;
-                                    root.accent-changed(Theme.os-accent-index);
-                                }
-                            }
-                            Rectangle {
-                                width: 100%; height: 100%;
-                                border-radius: root.accent-swatch-size / 2;
-                                border-width: root.accent-index == Theme.os-accent-index ? 2px : 0px;
-                                border-color: Theme.os-accent-color;
-                            }
-                            TouchArea { enabled: root.preferences-writable; clicked => {
-                                root.accent-index = Theme.os-accent-index;
-                                Theme.accent = Theme.os-accent-color;
-                                root.accent-changed(Theme.os-accent-index);
-                            } }
-                        }
-                    }
-                }
-
-                // Density — stacked: label above, full-width segmented control below.
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "Density"; color: Theme.color-text; font-size: Theme.font-base;
-                        font-family: Theme.font-family; font-weight: 600; }
-                    Text { text: "Row height and padding"; color: Theme.color-text-secondary;
-                        font-size: Theme.font-sm; font-family: Theme.font-family;
-                        wrap: word-wrap; }
-                    if !root.narrow-layout : settings-density-control-wide := SegmentedControl {
-                        enabled: root.preferences-writable;
-                        options: ["Compact", "Cosy"];
-                        selected <=> root.density;
-                        changed(i) => {
-                            Theme.density = i;
-                            root.density-changed(i);
-                        }
-                    }
-                    if root.narrow-layout : settings-density-control-narrow := ComboBox {
-                        enabled: root.preferences-writable;
-                        min-width: 0px;
-                        model: ["Compact", "Cosy"];
-                        current-index <=> root.density;
-                        accessible-label: "Density";
-                        selected(value) => {
-                            root.density = value == "Cosy" ? 1 : 0;
-                            Theme.density = root.density;
-                            root.density-changed(root.density);
-                        }
-                    }
-                }
-            }
-
-            // ════ TERMINAL ══════════════════════════════════════════════
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-            SectionHeader { label: "TERMINAL"; }
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-
-            VerticalLayout {
-                padding-left: root.content-padding; padding-right: root.content-padding;
-                padding-top: Theme.space-4;  padding-bottom: Theme.space-2;
-                spacing: Theme.space-4;
-
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "Color scheme"; color: Theme.color-text;
-                        font-size: Theme.font-base; font-family: Theme.font-family;
-                        font-weight: 600; }
-                    Text { text: "Independent from the application theme";
-                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                        font-family: Theme.font-family; wrap: word-wrap; }
-                    if !root.narrow-layout : settings-terminal-theme-control-wide := SegmentedControl {
-                        enabled: root.preferences-writable;
-                        options: ["Dark terminal", "Light terminal"];
-                        selected <=> root.terminal-theme;
-                        changed(i) => { root.terminal-theme-changed(i); }
-                    }
-                    if root.narrow-layout : settings-terminal-theme-control-narrow := ComboBox {
-                        enabled: root.preferences-writable;
-                        min-width: 0px;
-                        model: ["Dark terminal", "Light terminal"];
-                        current-index <=> root.terminal-theme;
-                        accessible-label: "Terminal color scheme";
-                        selected(value) => {
-                            root.terminal-theme = value == "Light terminal" ? 1 : 0;
-                            root.terminal-theme-changed(root.terminal-theme);
-                        }
-                    }
-                }
-
-                // Global family selection. The controller supplies only
-                // usable monospaced families and resolves stale persisted
-                // values before they reach this control.
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "Font family"; color: Theme.color-text;
-                        font-size: Theme.font-base; font-family: Theme.font-family;
-                        font-weight: 600; }
-                    terminal-font-family-combo := ComboBox {
-                        min-width: 0px;
-                        model: root.font-families;
-                        current-index <=> root.font-family-index;
-                        accessible-label: "Terminal font family";
-                        selected(value) => {
-                            root.font-family = value;
-                            root.font-family-changed(value);
-                        }
-                    }
-                }
-
-                // Font size — stacked layout so the stepper fits the 252px panel.
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "Font size"; color: Theme.color-text;
-                        font-size: Theme.font-base; font-family: Theme.font-family;
-                        font-weight: 600; }
-                    Text { text: "Terminal monospace size (pt)";
-                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                        font-family: Theme.font-family; wrap: word-wrap; }
-                    // Simple − / value display / + stepper, bounded 6..72.
-                    HorizontalLayout {
-                        spacing: Theme.space-2; alignment: start;
-                        Rectangle {
-                            width: 28px; height: Theme.control-height;
-                            border-radius: Theme.radius-sm;
-                            background: dec-ta.has-hover ? Theme.color-hover : Theme.color-card;
-                            border-width: 1px; border-color: Theme.color-stroke;
-                            Text { text: "−"; color: Theme.color-text; font-size: Theme.font-lg;
-                                font-family: Theme.font-family; horizontal-alignment: center;
-                                vertical-alignment: center;
-                                width: parent.width; height: parent.height; }
-                            dec-ta := TouchArea {
-                                enabled: root.preferences-writable;
-                                accessible-role: button;
-                                accessible-label: "Decrease font size";
-                                accessible-action-default => {
-                                    if (root.font-size > 6) {
-                                        root.font-size -= 1;
-                                        root.font-size-changed(root.font-size);
-                                    }
-                                }
-                                clicked => {
-                                if (root.font-size > 6) {
-                                    root.font-size -= 1;
-                                    root.font-size-changed(root.font-size);
-                                }
-                            } }
-                        }
-                        font-size-value := Rectangle {
-                            width: 38px; height: Theme.control-height;
-                            border-radius: Theme.radius-sm; background: Theme.color-card;
-                            border-width: 1px; border-color: Theme.color-stroke;
-                            // the −/value/+ trio is a custom stepper — the
-                            // closest role fit is `spinbox`, with the numeric value
-                            // exposed for assistive tech (bounds mirror the clamps
-                            // the dec/inc buttons already enforce).
-                            accessible-role: spinbox;
-                            accessible-label: "Terminal font size";
-                            accessible-value: root.font-size + " pt";
-                            accessible-value-minimum: 6;
-                            accessible-value-maximum: 72;
-                            accessible-value-step: 1;
-                            Text { text: root.font-size; color: Theme.color-text;
-                                font-size: Theme.font-base; font-family: Theme.font-family-mono;
-                                horizontal-alignment: center; vertical-alignment: center;
-                                width: parent.width; height: parent.height; }
-                        }
-                        Rectangle {
-                            width: 28px; height: Theme.control-height;
-                            border-radius: Theme.radius-sm;
-                            background: inc-ta.has-hover ? Theme.color-hover : Theme.color-card;
-                            border-width: 1px; border-color: Theme.color-stroke;
-                            Text { text: "+"; color: Theme.color-text; font-size: Theme.font-lg;
-                                font-family: Theme.font-family; horizontal-alignment: center;
-                                vertical-alignment: center;
-                                width: parent.width; height: parent.height; }
-                            inc-ta := TouchArea {
-                                enabled: root.preferences-writable;
-                                accessible-role: button;
-                                accessible-label: "Increase font size";
-                                accessible-action-default => {
-                                    if (root.font-size < 72) {
-                                        root.font-size += 1;
-                                        root.font-size-changed(root.font-size);
-                                    }
-                                }
-                                clicked => {
-                                if (root.font-size < 72) {
-                                    root.font-size += 1;
-                                    root.font-size-changed(root.font-size);
-                                }
-                            } }
-                        }
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "Default shell"; color: Theme.color-text;
-                        font-size: Theme.font-base; font-family: Theme.font-family;
-                        font-weight: 600; }
-                    Text { text: root.shell-path-hint;
-                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                        font-family: Theme.font-family; wrap: word-wrap; }
-                    settings-shell-path-field := LineEdit {
-                        min-width: 0px;
-                        text <=> root.shell-path;
-                        placeholder-text: root.shell-path-placeholder;
-                        font-size: Theme.font-base;
-                        accessible-label: "Default shell";
-                        accepted(t) => { root.shell-path-changed(t); }
-                        edited(t)   => { root.shell-path = t; root.shell-path-changed(t); }
-                        changed has-focus => { EditableFocus.report(self.has-focus); }
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "Shell arguments"; color: Theme.color-text;
-                        font-size: Theme.font-base; font-family: Theme.font-family;
-                        font-weight: 600; }
-                    settings-shell-args-field := LineEdit {
-                        min-width: 0px;
-                        text <=> root.shell-args;
-                        placeholder-text: root.shell-args-placeholder;
-                        font-size: Theme.font-base;
-                        accessible-label: "Shell arguments";
-                        accepted(t) => { root.shell-args-changed(t); }
-                        edited(t)   => { root.shell-args = t; root.shell-args-changed(t); }
-                        changed has-focus => { EditableFocus.report(self.has-focus); }
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "Working directory"; color: Theme.color-text;
-                        font-size: Theme.font-base; font-family: Theme.font-family;
-                        font-weight: 600; }
-                    Text { text: "Empty defaults to the user home directory";
-                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                        font-family: Theme.font-family; wrap: word-wrap; }
-                    settings-shell-cwd-field := LineEdit {
-                        min-width: 0px;
-                        text <=> root.shell-cwd;
-                        placeholder-text: root.shell-cwd-placeholder;
-                        font-size: Theme.font-base;
-                        accessible-label: "Working directory";
-                        accepted(t) => { root.shell-cwd-changed(t); }
-                        edited(t)   => { root.shell-cwd = t; root.shell-cwd-changed(t); }
-                        changed has-focus => { EditableFocus.report(self.has-focus); }
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "Scrollback limit"; color: Theme.color-text;
-                        font-size: Theme.font-base; font-family: Theme.font-family;
-                        font-weight: 600; }
-                    Text { text: "Up to this many lines for new terminal sessions, also limited to 64 MiB per session (0 disables history)";
-                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                        font-family: Theme.font-family; wrap: word-wrap; }
-                    settings-scrollback-limit-field := LineEdit {
-                        enabled: root.preferences-writable;
-                        min-width: 0px;
-                        text <=> root.scrollback-limit;
-                        input-type: number;
-                        accessible-label: "Scrollback line limit";
-                        accepted(value) => { root.scrollback-limit-changed(value); }
-                        changed has-focus => { EditableFocus.report(self.has-focus); }
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    settings-always-show-scrollbar-check := CheckBox {
-                        enabled: root.preferences-writable;
-                        min-width: 0px;
-                        text: "Always show terminal scrollbar";
-                        checked <=> root.always-show-scrollbar;
-                        toggled => { root.always-show-scrollbar-changed(self.checked); }
-                    }
-                    Text { text: "Keeps a subtle scrollbar visible when history is available. Turn off to fade it after scrolling.";
-                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                        font-family: Theme.font-family; wrap: word-wrap; }
-                    settings-plain-copy-paste-check := CheckBox {
-                        enabled: root.preferences-writable;
-                        min-width: 0px;
-                        text: "Enable Ctrl+C / Ctrl+V aliases";
-                        checked <=> root.plain-copy-paste;
-                        toggled => { root.plain-copy-paste-changed(self.checked); }
-                    }
-                    Text { text: "Ctrl+C copies only when text is selected; otherwise it remains the shell interrupt key.";
-                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                        font-family: Theme.font-family; wrap: word-wrap; }
-                    settings-copy-on-select-check := CheckBox {
-                        enabled: root.preferences-writable;
-                        min-width: 0px;
-                        text: "Copy on selection";
-                        checked <=> root.copy-on-select;
-                        toggled => { root.copy-on-select-changed(self.checked); }
-                    }
-                    Text { text: "Copies when selection finishes and clears it only after the clipboard write succeeds.";
-                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                        font-family: Theme.font-family; wrap: word-wrap; }
-                }
-            }
-
-            // ════ STARTUP ═══════════════════════════════════════════════
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-            SectionHeader { label: "STARTUP"; }
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-
-            VerticalLayout {
-                padding-left: root.content-padding; padding-right: root.content-padding;
-                padding-top: Theme.space-4;  padding-bottom: Theme.space-2;
-                spacing: Theme.space-4;
-
-                // Startup — stacked: label above, full-width segmented control below.
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "On launch"; color: Theme.color-text; font-size: Theme.font-base;
-                        font-family: Theme.font-family; font-weight: 600; }
-                    Text { text: "What to do when ConMan opens"; color: Theme.color-text-secondary;
-                        font-size: Theme.font-sm; font-family: Theme.font-family;
-                        wrap: word-wrap; }
-                    if !root.narrow-layout : settings-startup-control-wide := SegmentedControl {
-                        options: ["Clean start", "Restore last"];
-                        selected <=> root.startup-behavior;
-                        changed(i) => { root.startup-behavior-changed(i); }
-                    }
-                    if root.narrow-layout : settings-startup-control-narrow := ComboBox {
-                        min-width: 0px;
-                        model: ["Clean start", "Restore last"];
-                        current-index <=> root.startup-behavior;
-                        accessible-label: "Startup behavior";
-                        selected(value) => {
-                            root.startup-behavior = value == "Restore last" ? 1 : 0;
-                            root.startup-behavior-changed(root.startup-behavior);
-                        }
-                    }
-                }
-            }
-
-            // ════ UPDATES ══════════════════════════════════════════════
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-            SectionHeader { label: "UPDATES"; }
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-
-            VerticalLayout {
-                padding-left: root.content-padding; padding-right: root.content-padding;
-                padding-top: Theme.space-4; padding-bottom: Theme.space-2;
-                spacing: Theme.space-3;
-                Text {
-                    text: root.update-version == "" ? "Software updates" : "Update " + root.update-version + " is available";
-                    color: Theme.color-text; font-size: Theme.font-base;
-                    font-family: Theme.font-family; font-weight: 600;
-                    wrap: word-wrap;
-                }
-                Text {
-                    text: root.update-status;
-                    color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                    font-family: Theme.font-family; wrap: word-wrap;
-                }
-                CheckBox {
-                    text: "Check for updates automatically";
-                    min-width: 0px;
-                    checked <=> root.auto-check-updates;
-                    toggled => { root.auto-check-updates-changed(self.checked); }
-                    accessible-label: "Check for updates automatically";
-                }
-                CheckBox {
-                    text: "Download updates automatically";
-                    min-width: 0px;
-                    checked <=> root.auto-download-updates;
-                    toggled => { root.auto-download-updates-changed(self.checked); }
-                    accessible-label: "Download updates automatically";
-                }
-                Text { text: "Release channel"; color: Theme.color-text-secondary;
-                    font-size: Theme.font-sm; font-family: Theme.font-family; }
-                if !root.narrow-layout : SegmentedControl {
-                    options: ["Stable", "Dev"];
-                    selected <=> root.update-channel;
-                    changed(i) => { root.update-channel-changed(i); }
-                }
-                if root.narrow-layout : ComboBox {
-                    min-width: 0px;
-                    model: ["Stable", "Dev"];
-                    current-index <=> root.update-channel;
-                    accessible-label: "Release channel";
-                    selected(value) => {
-                        root.update-channel = value == "Dev" ? 1 : 0;
-                        root.update-channel-changed(root.update-channel);
-                    }
-                }
-                SecondaryButton {
-                    text: "Check for updates now";
-                    enabled: root.update-enabled;
-                    clicked => { root.check-updates(); }
-                    accessible-label: "Check for updates now";
-                }
-                if root.update-ready && root.update-action != 4 : PrimaryButton {
-                    text: root.update-action == 0 ? "Restart to Complete Update"
-                        : root.update-action == 1 ? "Finish in System Installer"
-                        : root.update-action == 2 ? "Open Downloaded Update"
-                        : "Open Release Page";
-                    clicked => { root.update-primary(); }
-                    accessible-label: self.text;
-                }
-                if root.update-can-download : SecondaryButton {
-                    text: "Download update";
-                    clicked => { root.update-primary(); }
-                    accessible-label: "Download update";
-                }
-                if root.update-version != "" : Text {
-                    text: root.update-progress > 0.0 ? "Download progress: " + round(root.update-progress * 100.0) + "%" : "A verified update is available.";
-                    color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                    font-family: Theme.font-family; wrap: word-wrap;
-                }
-            }
-
-            // ════ CONFIRMATIONS ═════════════════════════════════════════
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-            SectionHeader { label: "CONFIRMATIONS"; }
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-
-            VerticalLayout {
-                padding-left: root.content-padding; padding-right: root.content-padding;
-                padding-top: Theme.space-4; padding-bottom: Theme.space-2;
-                spacing: Theme.space-3;
-                settings-confirm-close-tab-check := CheckBox {
-                    enabled: root.preferences-writable;
-                    min-width: 0px;
-                    text: "Confirm closing active sessions";
-                    checked <=> root.confirm-close-active-tab;
-                    toggled => { root.confirm-close-active-tab-changed(self.checked); }
-                }
-                Text { text: "Ask before closing or disconnecting a tab or pane with an active connection.";
-                    color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                    font-family: Theme.font-family; wrap: word-wrap; }
-                settings-confirm-quit-check := CheckBox {
-                    min-width: 0px;
-                    text: "Confirm quitting with active connections";
-                    checked <=> root.confirm-quit-active-connections;
-                    toggled => { root.confirm-quit-active-connections-changed(self.checked); }
-                }
-            }
-
-            // ════ SECURITY ══════════════════════════════════════════════
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-            SectionHeader { label: "SECURITY"; }
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-
-            VerticalLayout {
-                padding-left: root.content-padding; padding-right: root.content-padding;
-                padding-top: Theme.space-4; padding-bottom: Theme.space-2;
-                spacing: Theme.space-3;
-                settings-auto-accept-ssh-check := CheckBox {
-                    min-width: 0px;
-                    text: "Auto-accept SSH host keys";
-                    checked <=> root.auto-accept-ssh-host-keys;
-                    toggled => { root.auto-accept-ssh-host-keys-changed(self.checked); }
-                }
-                Text {
-                    text: "Automatically trust and remember unknown or changed SSH host keys. Use only on controlled networks.";
-                    color: Theme.color-connecting-foreground; font-size: Theme.font-sm;
-                    font-family: Theme.font-family; wrap: word-wrap;
-                }
-                settings-auto-accept-rdp-check := CheckBox {
-                    min-width: 0px;
-                    text: "Auto-accept RDP certificates";
-                    checked <=> root.auto-accept-rdp-certificates;
-                    toggled => { root.auto-accept-rdp-certificates-changed(self.checked); }
-                }
-                Text {
-                    text: "Automatically trust and remember untrusted, invalid-for-host, expired, or changed RDP certificates. Use only on controlled networks.";
-                    color: Theme.color-connecting-foreground; font-size: Theme.font-sm;
-                    font-family: Theme.font-family; wrap: word-wrap;
-                }
-                Text {
-                    text: "Turning these options off does not remove identities that were already trusted.";
-                    color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                    font-family: Theme.font-family; wrap: word-wrap;
-                }
-            }
-
-            // ════ RENDERING ═════════════════════════════════════════════
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-            SectionHeader { label: "RENDERING"; }
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-
-            VerticalLayout {
-                padding-left: root.content-padding; padding-right: root.content-padding;
-                padding-top: Theme.space-4;  padding-bottom: Theme.space-2;
-                spacing: Theme.space-4;
-
-                // Renderer — stacked: label above, full-width segmented control below.
-                VerticalLayout {
-                    spacing: Theme.space-2;
-                    Text { text: "Renderer"; color: Theme.color-text; font-size: Theme.font-base;
-                        font-family: Theme.font-family; font-weight: 600; }
-                    Text { text: "Applied on restart"; color: Theme.color-text-secondary;
-                        font-size: Theme.font-sm; font-family: Theme.font-family;
-                        wrap: word-wrap; }
-                    if !root.narrow-layout : settings-renderer-control-wide := SegmentedControl {
-                        // 0 Auto · 1 Software · 2 Hardware — mirrors render.backend
-                        // ("auto"/"software"/"accelerated") persisted by the Rust
-                        // controller. Auto re-probes each launch; the others pin it.
-                        options: ["Auto", "Software", "Hardware"];
-                        selected <=> root.render-backend;
-                        changed(i) => { root.render-backend-changed(i); }
-                    }
-                    if root.narrow-layout : settings-renderer-control-narrow := ComboBox {
-                        min-width: 0px;
-                        model: ["Auto", "Software", "Hardware"];
-                        current-index <=> root.render-backend;
-                        accessible-label: "Renderer";
-                        selected(value) => {
-                            root.render-backend = value == "Software" ? 1
-                                : value == "Hardware" ? 2 : 0;
-                            root.render-backend-changed(root.render-backend);
-                        }
-                    }
-                    Text {
-                        text: "Auto detects a working GPU on each launch. Software is the safe fallback for machines without one.";
-                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                        font-family: Theme.font-family; wrap: word-wrap;
-                    }
-                }
-            }
-
-            // ════ AUTOMATION / AGENT MODE ═══════════════════════
-            // Whole section hidden unless this binary was built with the
-            // `agent-mode` feature (see `agent-mode-available`'s doc comment).
-            if root.agent-mode-available : VerticalLayout {
-                Rectangle { height: 1px; background: Theme.color-stroke; }
-                SectionHeader { label: "AUTOMATION / AGENT MODE"; }
-                Rectangle { height: 1px; background: Theme.color-stroke; }
-
-                VerticalLayout {
-                    padding-left: root.content-padding; padding-right: root.content-padding;
-                    padding-top: Theme.space-4;  padding-bottom: Theme.space-2;
-                    spacing: Theme.space-4;
-
-                    // Master enable toggle. Own checkbox text (not a
-                    // separate title Text) so its accessible-label is
-                    // unambiguous - a plain Text with the same words would
-                    // otherwise tie for "first match" on a label lookup.
                     VerticalLayout {
-                        spacing: Theme.space-2;
-                        agent-mode-enable-check := CheckBox {
-                            min-width: 0px;
-                            text: "Enable agent mode";
-                            checked <=> root.agent-mode-enabled;
-                            toggled => { root.agent-mode-enabled-changed(self.checked); }
-                        }
-                        Text {
-                            text: "Lets an AI agent connect over MCP (loopback only) and drive this app -- inspect the window, click things, and (if granted) open your saved connections. Off by default. Applied on restart.";
-                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                            font-family: Theme.font-family; wrap: word-wrap;
-                        }
-                    }
-
-                    // Scope checkboxes + plain-language consent copy.
-                    VerticalLayout {
-                        spacing: Theme.space-3;
-                        Text {
-                            text: "Granted scopes";
-                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                            font-family: Theme.font-family; font-weight: 600;
-                        }
-
-                        HorizontalLayout {
-                            spacing: Theme.space-3;
-                            agent-mode-read-check := CheckBox {
-                                min-width: 0px;
-                                text: "Read";
-                                checked <=> root.agent-mode-scope-read;
-                                toggled => { root.agent-mode-scope-read-changed(self.checked); }
-                            }
-                        }
-                        Text {
-                            text: "Read -- the agent can inspect the window: see what's on screen, read element properties and status text, take screenshots. It cannot change anything.";
-                            color: Theme.color-text-secondary; font-size: Theme.font-xs;
-                            font-family: Theme.font-family; wrap: word-wrap;
-                        }
-
-                        HorizontalLayout {
-                            spacing: Theme.space-3;
-                            agent-mode-write-check := CheckBox {
-                                min-width: 0px;
-                                text: "Write";
-                                checked <=> root.agent-mode-scope-write;
-                                toggled => { root.agent-mode-scope-write-changed(self.checked); }
-                            }
-                        }
-                        Text {
-                            text: "Write -- the agent can also click, type, and fill in fields: create/edit connections and credentials, change settings. It still cannot open a session by itself (that needs Execute too).";
-                            color: Theme.color-text-secondary; font-size: Theme.font-xs;
-                            font-family: Theme.font-family; wrap: word-wrap;
-                        }
-
-                        HorizontalLayout {
-                            spacing: Theme.space-3;
-                            agent-mode-execute-check := CheckBox {
-                                min-width: 0px;
-                                text: "Execute";
-                                checked <=> root.agent-mode-scope-execute;
-                                toggled => { root.agent-mode-scope-execute-changed(self.checked); }
-                            }
-                        }
-                        Text {
-                            text: "Execute -- the agent can open remote sessions (including saved SSH, RDP, and Telnet connections) or broadcast input to one already open. Stored password/key material is never readable over MCP -- only its credential name -- even with every scope granted.";
-                            color: Theme.color-text-secondary; font-size: Theme.font-xs;
-                            font-family: Theme.font-family; wrap: word-wrap;
-                        }
-                    }
-
-                    // Connection details.
-                    if root.agent-mode-connection-details != "" : VerticalLayout {
+                        width: rail-scroll.visible-width;
+                        padding: Theme.space-2;
                         spacing: Theme.space-1;
-                        Text {
-                            text: "Listening on " + root.agent-mode-connection-details + " (loopback only -- never reachable from another machine).";
-                            color: Theme.color-text-disabled; font-size: Theme.font-xs;
-                            font-family: Theme.font-family; wrap: word-wrap;
+                        alignment: start;
+
+                        SectionNavButton {
+                            label: "Appearance";
+                            active: !root.filtering && root.active-section == 0;
+                            clicked => { root.jump-to-section(0); }
+                        }
+                        SectionNavButton {
+                            label: "Terminal";
+                            active: !root.filtering && root.active-section == 1;
+                            clicked => { root.jump-to-section(1); }
+                        }
+                        if root.native-settings-available : SectionNavButton {
+                            label: "Startup";
+                            active: !root.filtering && root.active-section == 2;
+                            clicked => { root.jump-to-section(2); }
+                        }
+                        if root.native-settings-available : SectionNavButton {
+                            label: "Updates";
+                            active: !root.filtering && root.active-section == 3;
+                            clicked => { root.jump-to-section(3); }
+                        }
+                        SectionNavButton {
+                            label: "Confirmations";
+                            active: !root.filtering && root.active-section == 4;
+                            clicked => { root.jump-to-section(4); }
+                        }
+                        if root.native-settings-available : SectionNavButton {
+                            label: "Security";
+                            active: !root.filtering && root.active-section == 5;
+                            clicked => { root.jump-to-section(5); }
+                        }
+                        if root.native-settings-available : SectionNavButton {
+                            label: "Rendering";
+                            active: !root.filtering && root.active-section == 6;
+                            clicked => { root.jump-to-section(6); }
+                        }
+                        if root.agent-mode-available : SectionNavButton {
+                            label: "Agent mode";
+                            active: !root.filtering && root.active-section == 7;
+                            clicked => { root.jump-to-section(7); }
+                        }
+                        if root.native-settings-available : SectionNavButton {
+                            label: "Configuration file";
+                            active: !root.filtering && root.active-section == 8;
+                            clicked => { root.jump-to-section(8); }
+                        }
+                        SectionNavButton {
+                            label: "About";
+                            active: !root.filtering && root.active-section == 9;
+                            clicked => { root.jump-to-section(9); }
+                        }
+                        SectionNavButton {
+                            label: "Keyboard shortcuts";
+                            active: !root.filtering && root.active-section == 10;
+                            clicked => { root.jump-to-section(10); }
                         }
                     }
                 }
             }
 
-            // ════ CONFIGURATION FILE ═════════════════════════════════════
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-            SectionHeader { label: "CONFIGURATION FILE"; }
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-            VerticalLayout {
-                padding-left: root.content-padding; padding-right: root.content-padding;
-                padding-top: Theme.space-4; padding-bottom: Theme.space-2;
-                spacing: Theme.space-3;
-                Text {
-                    text: "Preferences are stored in an editable conman.ini text file.";
-                    color: Theme.color-text-secondary; font-size: Theme.font-sm;
-                    font-family: Theme.font-family; wrap: word-wrap;
-                }
-                if !root.narrow-layout : HorizontalLayout {
-                    spacing: Theme.space-2;
-                    Button {
-                        text: "Open config";
-                        accessible-label: "Open configuration file";
-                        clicked => { root.open-config(); }
-                    }
-                    Button {
-                        text: "Reload";
-                        accessible-label: "Reload configuration file";
-                        clicked => { root.reload-config(); }
-                    }
-                }
-                if root.narrow-layout : VerticalLayout {
-                    spacing: Theme.space-2;
-                    Button {
-                        min-width: 0px;
-                        text: "Open config";
-                        accessible-label: "Open configuration file";
-                        clicked => { root.open-config(); }
-                    }
-                    Button {
-                        min-width: 0px;
-                        text: "Reload";
-                        accessible-label: "Reload configuration file";
-                        clicked => { root.reload-config(); }
-                    }
-                }
+            if root.show-section-rail : Rectangle {
+                width: 1px;
+                background: Theme.color-stroke;
             }
 
-            // ════ ABOUT ══════════════════════════════════════════════════
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-            SectionHeader { label: "ABOUT"; }
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-            VerticalLayout {
-                padding-left: root.content-padding; padding-right: root.content-padding;
-                padding-top: Theme.space-4; padding-bottom: Theme.space-2;
-                spacing: Theme.space-2;
-                Text {
-                    text: "Connection Manager " + root.build-version;
-                    color: Theme.color-text; font-size: Theme.font-base;
-                    font-family: Theme.font-family; font-weight: 600;
-                    wrap: word-wrap;
-                }
-                Text {
-                    text: root.build-details;
-                    color: Theme.color-text-secondary; font-size: Theme.font-xs;
-                    font-family: Theme.font-family-mono; wrap: word-wrap;
-                }
-                Button {
-                    min-width: 0px;
-                    text: "Copy build details";
-                    accessible-label: "Copy build details";
-                    clicked => { root.copy-build-info(); }
-                }
-            }
+            settings-scroll := ScrollView {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                viewport-width: self.visible-width;
 
-            // ════ KEYBOARD SHORTCUTS ════════════════════════════════════
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-            SectionHeader { label: "KEYBOARD SHORTCUTS"; }
-            Rectangle { height: 1px; background: Theme.color-stroke; }
-
-            // Sub-header: Ctrl⇧ reserved app layer
-            settings-app-shortcuts-header := Rectangle {
-                height: 24px;
                 HorizontalLayout {
-                    padding-left: root.content-padding;
-                    padding-right: root.content-padding;
-                    Text {
-                        text: "Ctrl ⇧  —  app layer (never forwarded to the terminal)";
-                        color: Theme.color-text-disabled; font-size: Theme.font-xs;
-                        font-family: Theme.font-family; font-weight: 600;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                        overflow: elide;
+                    width: settings-scroll.visible-width;
+                    padding-left: root.content-h-pad;
+                    padding-right: root.content-h-pad + Theme.scrollbar-gutter;
+                    padding-top: Theme.space-4;
+                    padding-bottom: Theme.space-4;
+                    alignment: start;
+
+                    controls-col := VerticalLayout {
+                        width: root.controls-max-width;
+                        spacing: 0px;
+
+                        if root.filtering && !root.filter.any-match : settings-empty-state := EmptyState {
+                            glyph: "\u{F0349}";
+                            title: "No matching settings";
+                            subtitle: "Try searching by label or keyword (for example: theme, font, host key, padding).";
+                        }
+
+                        // ════ 0: APPEARANCE ═════════════════════════════════
+                        sec-appearance := VerticalLayout {
+                            if !root.filtering || root.filter.sec-appearance : VerticalLayout {
+                                padding-bottom: Theme.space-4;
+                                spacing: Theme.space-3;
+
+                                SectionHeader { label: "APPEARANCE"; }
+
+                                VerticalLayout {
+                                    padding-top: Theme.space-1;
+                                    spacing: Theme.space-4;
+
+                                    if !root.filtering || root.filter.row-theme : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Theme"; color: Theme.color-text; font-size: Theme.font-base;
+                                            font-family: Theme.font-family; font-weight: 600; }
+                                        Text { text: "Follows OS by default"; color: Theme.color-text-secondary;
+                                            font-size: Theme.font-sm; font-family: Theme.font-family;
+                                            wrap: word-wrap; }
+                                        if !root.narrow-layout : settings-theme-control-wide := SegmentedControl {
+                                            enabled: root.preferences-writable;
+                                            options: ["Dark", "Light", "System"];
+                                            selected <=> root.theme-mode;
+                                            changed(i) => { root.theme-changed(i); }
+                                        }
+                                        if root.narrow-layout : settings-theme-control-narrow := ComboBox {
+                                            enabled: root.preferences-writable;
+                                            min-width: 0px;
+                                            model: ["Dark", "Light", "System"];
+                                            current-index <=> root.theme-mode;
+                                            accessible-label: "Theme";
+                                            selected(value) => {
+                                                root.theme-mode = value == "Dark" ? 0 : value == "Light" ? 1 : 2;
+                                                root.theme-changed(root.theme-mode);
+                                            }
+                                        }
+                                    }
+
+                                    if !root.filtering || root.filter.row-accent : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Accent color"; color: Theme.color-text;
+                                            font-size: Theme.font-base; font-family: Theme.font-family;
+                                            font-weight: 600; }
+                                        Text { text: "Presets, or the live OS accent";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap; }
+                                        settings-accent-picker := HorizontalLayout {
+                                            spacing: Theme.space-1; alignment: start;
+                                            for c[idx] in Theme.accent-presets : accent-swatch := Rectangle {
+                                                width: root.accent-swatch-size;
+                                                height: root.accent-swatch-size;
+                                                border-radius: root.accent-swatch-size / 2;
+                                                background: c;
+                                                border-width: idx == root.accent-index ? 2px : 0px;
+                                                border-color: Theme.color-base;
+                                                accessible-role: radio-button;
+                                                accessible-label: "Accent preset " + (idx + 1);
+                                                accessible-checked: idx == root.accent-index;
+                                                accessible-item-index: idx;
+                                                accessible-item-count: Theme.accent-presets.length;
+                                                accessible-action-default => {
+                                                    if root.preferences-writable {
+                                                        root.accent-index = idx;
+                                                        Theme.accent = Theme.accent-presets[idx];
+                                                        root.accent-changed(idx);
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    width: 100%; height: 100%;
+                                                    border-radius: root.accent-swatch-size / 2;
+                                                    border-width: idx == root.accent-index ? 2px : 0px;
+                                                    border-color: c;
+                                                }
+                                                TouchArea { enabled: root.preferences-writable; clicked => {
+                                                    root.accent-index = idx;
+                                                    Theme.accent = Theme.accent-presets[idx];
+                                                    root.accent-changed(idx);
+                                                } }
+                                            }
+                                            os-accent-swatch := Rectangle {
+                                                width: root.accent-swatch-size;
+                                                height: root.accent-swatch-size;
+                                                border-radius: root.accent-swatch-size / 2;
+                                                background: Theme.os-accent-color;
+                                                border-width: root.accent-index == Theme.os-accent-index ? 2px : 1px;
+                                                border-color: root.accent-index == Theme.os-accent-index
+                                                    ? Theme.color-base : Theme.color-stroke;
+                                                accessible-role: radio-button;
+                                                accessible-label: "OS accent color";
+                                                accessible-checked: root.accent-index == Theme.os-accent-index;
+                                                accessible-action-default => {
+                                                    if root.preferences-writable {
+                                                        root.accent-index = Theme.os-accent-index;
+                                                        Theme.accent = Theme.os-accent-color;
+                                                        root.accent-changed(Theme.os-accent-index);
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    width: 100%; height: 100%;
+                                                    border-radius: root.accent-swatch-size / 2;
+                                                    border-width: root.accent-index == Theme.os-accent-index ? 2px : 0px;
+                                                    border-color: Theme.os-accent-color;
+                                                }
+                                                TouchArea { enabled: root.preferences-writable; clicked => {
+                                                    root.accent-index = Theme.os-accent-index;
+                                                    Theme.accent = Theme.os-accent-color;
+                                                    root.accent-changed(Theme.os-accent-index);
+                                                } }
+                                            }
+                                        }
+                                    }
+
+                                    if !root.filtering || root.filter.row-density : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Density"; color: Theme.color-text; font-size: Theme.font-base;
+                                            font-family: Theme.font-family; font-weight: 600; }
+                                        Text { text: "Row height and padding"; color: Theme.color-text-secondary;
+                                            font-size: Theme.font-sm; font-family: Theme.font-family;
+                                            wrap: word-wrap; }
+                                        if !root.narrow-layout : settings-density-control-wide := SegmentedControl {
+                                            enabled: root.preferences-writable;
+                                            options: ["Compact", "Cosy"];
+                                            selected <=> root.density;
+                                            changed(i) => {
+                                                Theme.density = i;
+                                                root.density-changed(i);
+                                            }
+                                        }
+                                        if root.narrow-layout : settings-density-control-narrow := ComboBox {
+                                            enabled: root.preferences-writable;
+                                            min-width: 0px;
+                                            model: ["Compact", "Cosy"];
+                                            current-index <=> root.density;
+                                            accessible-label: "Density";
+                                            selected(value) => {
+                                                root.density = value == "Cosy" ? 1 : 0;
+                                                Theme.density = root.density;
+                                                root.density-changed(root.density);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ════ 1: TERMINAL ═══════════════════════════════════
+                        sec-terminal := VerticalLayout {
+                            if !root.filtering || root.filter.sec-terminal : VerticalLayout {
+                                padding-bottom: Theme.space-4;
+                                spacing: Theme.space-3;
+
+                                SectionHeader { label: "TERMINAL"; }
+
+                                VerticalLayout {
+                                    padding-top: Theme.space-1;
+                                    spacing: Theme.space-4;
+
+                                    if !root.filtering || root.filter.row-terminal-theme : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Color scheme"; color: Theme.color-text;
+                                            font-size: Theme.font-base; font-family: Theme.font-family;
+                                            font-weight: 600; }
+                                        Text { text: "Independent from the application theme";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap; }
+                                        if !root.narrow-layout : settings-terminal-theme-control-wide := SegmentedControl {
+                                            enabled: root.preferences-writable;
+                                            options: ["Dark terminal", "Light terminal"];
+                                            selected <=> root.terminal-theme;
+                                            changed(i) => { root.terminal-theme-changed(i); }
+                                        }
+                                        if root.narrow-layout : settings-terminal-theme-control-narrow := ComboBox {
+                                            enabled: root.preferences-writable;
+                                            min-width: 0px;
+                                            model: ["Dark terminal", "Light terminal"];
+                                            current-index <=> root.terminal-theme;
+                                            accessible-label: "Terminal color scheme";
+                                            selected(value) => {
+                                                root.terminal-theme = value == "Light terminal" ? 1 : 0;
+                                                root.terminal-theme-changed(root.terminal-theme);
+                                            }
+                                        }
+                                    }
+
+                                    if root.native-settings-available && (!root.filtering || root.filter.row-font-family) : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Font family"; color: Theme.color-text;
+                                            font-size: Theme.font-base; font-family: Theme.font-family;
+                                            font-weight: 600; }
+                                        terminal-font-family-combo := ComboBox {
+                                            min-width: 0px;
+                                            model: root.font-families;
+                                            current-index <=> root.font-family-index;
+                                            accessible-label: "Terminal font family";
+                                            selected(value) => {
+                                                root.font-family = value;
+                                                root.font-family-changed(value);
+                                            }
+                                        }
+                                    }
+
+                                    if !root.filtering || root.filter.row-font-size : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Font size"; color: Theme.color-text;
+                                            font-size: Theme.font-base; font-family: Theme.font-family;
+                                            font-weight: 600; }
+                                        Text { text: "Terminal monospace size (pt)";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap; }
+                                        HorizontalLayout {
+                                            spacing: Theme.space-2; alignment: start;
+                                            Rectangle {
+                                                width: 28px; height: Theme.control-height;
+                                                border-radius: Theme.radius-sm;
+                                                background: dec-ta.has-hover ? Theme.color-hover : Theme.color-card;
+                                                border-width: 1px; border-color: Theme.color-stroke;
+                                                Text { text: "−"; color: Theme.color-text; font-size: Theme.font-lg;
+                                                    font-family: Theme.font-family; horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                    width: parent.width; height: parent.height; }
+                                                dec-ta := TouchArea {
+                                                    enabled: root.preferences-writable;
+                                                    accessible-role: button;
+                                                    accessible-label: "Decrease font size";
+                                                    accessible-action-default => {
+                                                        if (root.font-size > 6) {
+                                                            root.font-size -= 1;
+                                                            root.font-size-changed(root.font-size);
+                                                        }
+                                                    }
+                                                    clicked => {
+                                                        if (root.font-size > 6) {
+                                                            root.font-size -= 1;
+                                                            root.font-size-changed(root.font-size);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            font-size-value := Rectangle {
+                                                width: 38px; height: Theme.control-height;
+                                                border-radius: Theme.radius-sm; background: Theme.color-card;
+                                                border-width: 1px; border-color: Theme.color-stroke;
+                                                accessible-role: spinbox;
+                                                accessible-label: "Terminal font size";
+                                                accessible-value: root.font-size + " pt";
+                                                accessible-value-minimum: 6;
+                                                accessible-value-maximum: 72;
+                                                accessible-value-step: 1;
+                                                Text { text: root.font-size; color: Theme.color-text;
+                                                    font-size: Theme.font-base; font-family: Theme.font-family-mono;
+                                                    horizontal-alignment: center; vertical-alignment: center;
+                                                    width: parent.width; height: parent.height; }
+                                            }
+                                            Rectangle {
+                                                width: 28px; height: Theme.control-height;
+                                                border-radius: Theme.radius-sm;
+                                                background: inc-ta.has-hover ? Theme.color-hover : Theme.color-card;
+                                                border-width: 1px; border-color: Theme.color-stroke;
+                                                Text { text: "+"; color: Theme.color-text; font-size: Theme.font-lg;
+                                                    font-family: Theme.font-family; horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                    width: parent.width; height: parent.height; }
+                                                inc-ta := TouchArea {
+                                                    enabled: root.preferences-writable;
+                                                    accessible-role: button;
+                                                    accessible-label: "Increase font size";
+                                                    accessible-action-default => {
+                                                        if (root.font-size < 72) {
+                                                            root.font-size += 1;
+                                                            root.font-size-changed(root.font-size);
+                                                        }
+                                                    }
+                                                    clicked => {
+                                                        if (root.font-size < 72) {
+                                                            root.font-size += 1;
+                                                            root.font-size-changed(root.font-size);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.native-settings-available && (!root.filtering || root.filter.row-shell-path) : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Default shell"; color: Theme.color-text;
+                                            font-size: Theme.font-base; font-family: Theme.font-family;
+                                            font-weight: 600; }
+                                        Text { text: root.shell-path-hint;
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap; }
+                                        settings-shell-path-field := LineEdit {
+                                            min-width: 0px;
+                                            text <=> root.shell-path;
+                                            placeholder-text: root.shell-path-placeholder;
+                                            font-size: Theme.font-base;
+                                            accessible-label: "Default shell";
+                                            accepted(t) => { root.shell-path-changed(t); }
+                                            edited(t)   => { root.shell-path = t; root.shell-path-changed(t); }
+                                            changed has-focus => { EditableFocus.report(self.has-focus); }
+                                        }
+                                    }
+
+                                    if root.native-settings-available && (!root.filtering || root.filter.row-shell-args) : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Shell arguments"; color: Theme.color-text;
+                                            font-size: Theme.font-base; font-family: Theme.font-family;
+                                            font-weight: 600; }
+                                        settings-shell-args-field := LineEdit {
+                                            min-width: 0px;
+                                            text <=> root.shell-args;
+                                            placeholder-text: root.shell-args-placeholder;
+                                            font-size: Theme.font-base;
+                                            accessible-label: "Shell arguments";
+                                            accepted(t) => { root.shell-args-changed(t); }
+                                            edited(t)   => { root.shell-args = t; root.shell-args-changed(t); }
+                                            changed has-focus => { EditableFocus.report(self.has-focus); }
+                                        }
+                                    }
+
+                                    if root.native-settings-available && (!root.filtering || root.filter.row-shell-cwd) : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Working directory"; color: Theme.color-text;
+                                            font-size: Theme.font-base; font-family: Theme.font-family;
+                                            font-weight: 600; }
+                                        Text { text: "Empty defaults to the user home directory";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap; }
+                                        settings-shell-cwd-field := LineEdit {
+                                            min-width: 0px;
+                                            text <=> root.shell-cwd;
+                                            placeholder-text: root.shell-cwd-placeholder;
+                                            font-size: Theme.font-base;
+                                            accessible-label: "Working directory";
+                                            accepted(t) => { root.shell-cwd-changed(t); }
+                                            edited(t)   => { root.shell-cwd = t; root.shell-cwd-changed(t); }
+                                            changed has-focus => { EditableFocus.report(self.has-focus); }
+                                        }
+                                    }
+
+                                    if !root.filtering || root.filter.row-scrollback : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Scrollback limit"; color: Theme.color-text;
+                                            font-size: Theme.font-base; font-family: Theme.font-family;
+                                            font-weight: 600; }
+                                        Text { text: "Up to this many lines for new terminal sessions, also limited to 64 MiB per session (0 disables history)";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap; }
+                                        settings-scrollback-limit-field := LineEdit {
+                                            enabled: root.preferences-writable;
+                                            min-width: 0px;
+                                            text <=> root.scrollback-limit;
+                                            input-type: number;
+                                            accessible-label: "Scrollback line limit";
+                                            accepted(value) => { root.scrollback-limit-changed(value); }
+                                            changed has-focus => { EditableFocus.report(self.has-focus); }
+                                        }
+                                    }
+
+                                    if !root.filtering || root.filter.row-always-scrollbar : VerticalLayout {
+                                        spacing: Theme.space-1;
+                                        settings-always-show-scrollbar-check := CheckBox {
+                                            enabled: root.preferences-writable;
+                                            min-width: 0px;
+                                            text: "Always show terminal scrollbar";
+                                            checked <=> root.always-show-scrollbar;
+                                            toggled => { root.always-show-scrollbar-changed(self.checked); }
+                                        }
+                                        Text { text: "Keeps a subtle scrollbar visible when history is available. Turn off to fade it after scrolling.";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap; }
+                                    }
+
+                                    if !root.filtering || root.filter.row-plain-copy-paste : VerticalLayout {
+                                        spacing: Theme.space-1;
+                                        settings-plain-copy-paste-check := CheckBox {
+                                            enabled: root.preferences-writable;
+                                            min-width: 0px;
+                                            text: "Enable Ctrl+C / Ctrl+V aliases";
+                                            checked <=> root.plain-copy-paste;
+                                            toggled => { root.plain-copy-paste-changed(self.checked); }
+                                        }
+                                        Text { text: "Ctrl+C copies only when text is selected; otherwise it remains the shell interrupt key.";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap; }
+                                    }
+
+                                    if !root.filtering || root.filter.row-copy-on-select : VerticalLayout {
+                                        spacing: Theme.space-1;
+                                        settings-copy-on-select-check := CheckBox {
+                                            enabled: root.preferences-writable;
+                                            min-width: 0px;
+                                            text: "Copy on selection";
+                                            checked <=> root.copy-on-select;
+                                            toggled => { root.copy-on-select-changed(self.checked); }
+                                        }
+                                        Text { text: "Copies when selection finishes and clears it only after the clipboard write succeeds.";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap; }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ════ 2: STARTUP ════════════════════════════════════
+                        sec-startup := VerticalLayout {
+                            if root.native-settings-available && (!root.filtering || root.filter.sec-startup) : VerticalLayout {
+                                padding-bottom: Theme.space-4;
+                                spacing: Theme.space-3;
+
+                                SectionHeader { label: "STARTUP"; }
+
+                                VerticalLayout {
+                                    padding-top: Theme.space-1;
+                                    spacing: Theme.space-4;
+
+                                    if !root.filtering || root.filter.row-startup-behavior : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "On launch"; color: Theme.color-text; font-size: Theme.font-base;
+                                            font-family: Theme.font-family; font-weight: 600; }
+                                        Text { text: "What to do when ConMan opens"; color: Theme.color-text-secondary;
+                                            font-size: Theme.font-sm; font-family: Theme.font-family;
+                                            wrap: word-wrap; }
+                                        if !root.narrow-layout : settings-startup-control-wide := SegmentedControl {
+                                            options: ["Clean start", "Restore last"];
+                                            selected <=> root.startup-behavior;
+                                            changed(i) => { root.startup-behavior-changed(i); }
+                                        }
+                                        if root.narrow-layout : settings-startup-control-narrow := ComboBox {
+                                            min-width: 0px;
+                                            model: ["Clean start", "Restore last"];
+                                            current-index <=> root.startup-behavior;
+                                            accessible-label: "Startup behavior";
+                                            selected(value) => {
+                                                root.startup-behavior = value == "Restore last" ? 1 : 0;
+                                                root.startup-behavior-changed(root.startup-behavior);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ════ 3: UPDATES ════════════════════════════════════
+                        sec-updates := VerticalLayout {
+                            if root.native-settings-available && (!root.filtering || root.filter.sec-updates) : VerticalLayout {
+                                padding-bottom: Theme.space-4;
+                                spacing: Theme.space-3;
+
+                                SectionHeader { label: "UPDATES"; }
+
+                                VerticalLayout {
+                                    padding-top: Theme.space-1;
+                                    spacing: Theme.space-3;
+
+                                    if !root.filtering || root.filter.row-updates-status : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text {
+                                            text: root.update-version == "" ? "Software updates" : "Update " + root.update-version + " is available";
+                                            color: Theme.color-text; font-size: Theme.font-base;
+                                            font-family: Theme.font-family; font-weight: 600;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: root.update-status;
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap;
+                                        }
+                                        SecondaryButton {
+                                            text: "Check for updates now";
+                                            enabled: root.update-enabled;
+                                            clicked => { root.check-updates(); }
+                                            accessible-label: "Check for updates now";
+                                        }
+                                        if root.update-ready && root.update-action != 4 : PrimaryButton {
+                                            text: root.update-action == 0 ? "Restart to Complete Update"
+                                                : root.update-action == 1 ? "Finish in System Installer"
+                                                : root.update-action == 2 ? "Open Downloaded Update"
+                                                : "Open Release Page";
+                                            clicked => { root.update-primary(); }
+                                            accessible-label: self.text;
+                                        }
+                                        if root.update-can-download : SecondaryButton {
+                                            text: "Download update";
+                                            clicked => { root.update-primary(); }
+                                            accessible-label: "Download update";
+                                        }
+                                        if root.update-version != "" : Text {
+                                            text: root.update-progress > 0.0 ? "Download progress: " + round(root.update-progress * 100.0) + "%" : "A verified update is available.";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap;
+                                        }
+                                    }
+
+                                    if !root.filtering || root.filter.row-auto-check-updates : CheckBox {
+                                        text: "Check for updates automatically";
+                                        min-width: 0px;
+                                        checked <=> root.auto-check-updates;
+                                        toggled => { root.auto-check-updates-changed(self.checked); }
+                                        accessible-label: "Check for updates automatically";
+                                    }
+
+                                    if !root.filtering || root.filter.row-auto-download-updates : CheckBox {
+                                        text: "Download updates automatically";
+                                        min-width: 0px;
+                                        checked <=> root.auto-download-updates;
+                                        toggled => { root.auto-download-updates-changed(self.checked); }
+                                        accessible-label: "Download updates automatically";
+                                    }
+
+                                    if !root.filtering || root.filter.row-update-channel : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Release channel"; color: Theme.color-text-secondary;
+                                            font-size: Theme.font-sm; font-family: Theme.font-family; }
+                                        if !root.narrow-layout : SegmentedControl {
+                                            options: ["Stable", "Dev"];
+                                            selected <=> root.update-channel;
+                                            changed(i) => { root.update-channel-changed(i); }
+                                        }
+                                        if root.narrow-layout : ComboBox {
+                                            min-width: 0px;
+                                            model: ["Stable", "Dev"];
+                                            current-index <=> root.update-channel;
+                                            accessible-label: "Release channel";
+                                            selected(value) => {
+                                                root.update-channel = value == "Dev" ? 1 : 0;
+                                                root.update-channel-changed(root.update-channel);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ════ 4: CONFIRMATIONS ══════════════════════════════
+                        sec-confirmations := VerticalLayout {
+                            if !root.filtering || root.filter.sec-confirmations : VerticalLayout {
+                                padding-bottom: Theme.space-4;
+                                spacing: Theme.space-3;
+
+                                SectionHeader { label: "CONFIRMATIONS"; }
+
+                                VerticalLayout {
+                                    padding-top: Theme.space-1;
+                                    spacing: Theme.space-3;
+
+                                    if !root.filtering || root.filter.row-confirm-close-tab : VerticalLayout {
+                                        spacing: Theme.space-1;
+                                        settings-confirm-close-tab-check := CheckBox {
+                                            enabled: root.preferences-writable;
+                                            min-width: 0px;
+                                            text: "Confirm closing active sessions";
+                                            checked <=> root.confirm-close-active-tab;
+                                            toggled => { root.confirm-close-active-tab-changed(self.checked); }
+                                        }
+                                        Text { text: "Ask before closing or disconnecting a tab or pane with an active connection.";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap; }
+                                    }
+
+                                    if root.native-settings-available && (!root.filtering || root.filter.row-confirm-quit) : settings-confirm-quit-check := CheckBox {
+                                        min-width: 0px;
+                                        text: "Confirm quitting with active connections";
+                                        checked <=> root.confirm-quit-active-connections;
+                                        toggled => { root.confirm-quit-active-connections-changed(self.checked); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ════ 5: SECURITY ═══════════════════════════════════
+                        sec-security := VerticalLayout {
+                            if root.native-settings-available && (!root.filtering || root.filter.sec-security) : VerticalLayout {
+                                padding-bottom: Theme.space-4;
+                                spacing: Theme.space-3;
+
+                                SectionHeader { label: "SECURITY"; }
+
+                                VerticalLayout {
+                                    padding-top: Theme.space-1;
+                                    spacing: Theme.space-3;
+
+                                    if !root.filtering || root.filter.row-auto-accept-ssh : VerticalLayout {
+                                        spacing: Theme.space-1;
+                                        settings-auto-accept-ssh-check := CheckBox {
+                                            min-width: 0px;
+                                            text: "Auto-accept SSH host keys";
+                                            checked <=> root.auto-accept-ssh-host-keys;
+                                            toggled => { root.auto-accept-ssh-host-keys-changed(self.checked); }
+                                        }
+                                        Text {
+                                            text: "Automatically trust and remember unknown or changed SSH host keys. Use only on controlled networks.";
+                                            color: Theme.color-connecting-foreground; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap;
+                                        }
+                                    }
+
+                                    if !root.filtering || root.filter.row-auto-accept-rdp : VerticalLayout {
+                                        spacing: Theme.space-1;
+                                        settings-auto-accept-rdp-check := CheckBox {
+                                            min-width: 0px;
+                                            text: "Auto-accept RDP certificates";
+                                            checked <=> root.auto-accept-rdp-certificates;
+                                            toggled => { root.auto-accept-rdp-certificates-changed(self.checked); }
+                                        }
+                                        Text {
+                                            text: "Automatically trust and remember untrusted, invalid-for-host, expired, or changed RDP certificates. Use only on controlled networks.";
+                                            color: Theme.color-connecting-foreground; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "Turning these options off does not remove identities that were already trusted.";
+                                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                        font-family: Theme.font-family; wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        // ════ 6: RENDERING ══════════════════════════════════
+                        sec-rendering := VerticalLayout {
+                            if root.native-settings-available && (!root.filtering || root.filter.sec-rendering) : VerticalLayout {
+                                padding-bottom: Theme.space-4;
+                                spacing: Theme.space-3;
+
+                                SectionHeader { label: "RENDERING"; }
+
+                                VerticalLayout {
+                                    padding-top: Theme.space-1;
+                                    spacing: Theme.space-4;
+
+                                    if !root.filtering || root.filter.row-render-backend : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Text { text: "Renderer"; color: Theme.color-text; font-size: Theme.font-base;
+                                            font-family: Theme.font-family; font-weight: 600; }
+                                        Text { text: "Applied on restart"; color: Theme.color-text-secondary;
+                                            font-size: Theme.font-sm; font-family: Theme.font-family;
+                                            wrap: word-wrap; }
+                                        if !root.narrow-layout : settings-renderer-control-wide := SegmentedControl {
+                                            options: ["Auto", "Software", "Hardware"];
+                                            selected <=> root.render-backend;
+                                            changed(i) => { root.render-backend-changed(i); }
+                                        }
+                                        if root.narrow-layout : settings-renderer-control-narrow := ComboBox {
+                                            min-width: 0px;
+                                            model: ["Auto", "Software", "Hardware"];
+                                            current-index <=> root.render-backend;
+                                            accessible-label: "Renderer";
+                                            selected(value) => {
+                                                root.render-backend = value == "Software" ? 1
+                                                    : value == "Hardware" ? 2 : 0;
+                                                root.render-backend-changed(root.render-backend);
+                                            }
+                                        }
+                                        Text {
+                                            text: "Auto detects a working GPU on each launch. Software is the safe fallback for machines without one.";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ════ 7: AGENT MODE ═════════════════════════════════
+                        sec-agent-mode := VerticalLayout {
+                            if root.agent-mode-available && (!root.filtering || root.filter.sec-agent-mode) : VerticalLayout {
+                                padding-bottom: Theme.space-4;
+                                spacing: Theme.space-3;
+
+                                SectionHeader { label: "AGENT MODE"; }
+
+                                VerticalLayout {
+                                    padding-top: Theme.space-1;
+                                    spacing: Theme.space-4;
+
+                                    if !root.filtering || root.filter.row-agent-mode-enable : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        agent-mode-enable-check := CheckBox {
+                                            min-width: 0px;
+                                            text: "Enable agent mode";
+                                            checked <=> root.agent-mode-enabled;
+                                            toggled => { root.agent-mode-enabled-changed(self.checked); }
+                                        }
+                                        Text {
+                                            text: "Lets an AI agent connect over MCP (loopback only) and drive this app -- inspect the window, click things, and (if granted) open your saved connections. Off by default. Applied on restart.";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; wrap: word-wrap;
+                                        }
+                                    }
+
+                                    if !root.filtering || root.filter.row-agent-mode-scopes : VerticalLayout {
+                                        spacing: Theme.space-3;
+                                        Text {
+                                            text: "Granted scopes";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                            font-family: Theme.font-family; font-weight: 600;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-3;
+                                            agent-mode-read-check := CheckBox {
+                                                min-width: 0px;
+                                                text: "Read";
+                                                checked <=> root.agent-mode-scope-read;
+                                                toggled => { root.agent-mode-scope-read-changed(self.checked); }
+                                            }
+                                        }
+                                        Text {
+                                            text: "Read -- the agent can inspect the window: see what's on screen, read element properties and status text, take screenshots. It cannot change anything.";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-xs;
+                                            font-family: Theme.font-family; wrap: word-wrap;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-3;
+                                            agent-mode-write-check := CheckBox {
+                                                min-width: 0px;
+                                                text: "Write";
+                                                checked <=> root.agent-mode-scope-write;
+                                                toggled => { root.agent-mode-scope-write-changed(self.checked); }
+                                            }
+                                        }
+                                        Text {
+                                            text: "Write -- the agent can also click, type, and fill in fields: create/edit connections and credentials, change settings. It still cannot open a session by itself (that needs Execute too).";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-xs;
+                                            font-family: Theme.font-family; wrap: word-wrap;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space-3;
+                                            agent-mode-execute-check := CheckBox {
+                                                min-width: 0px;
+                                                text: "Execute";
+                                                checked <=> root.agent-mode-scope-execute;
+                                                toggled => { root.agent-mode-scope-execute-changed(self.checked); }
+                                            }
+                                        }
+                                        Text {
+                                            text: "Execute -- the agent can open remote sessions (including saved SSH, RDP, and Telnet connections) or broadcast input to one already open. Stored password/key material is never readable over MCP -- only its credential name -- even with every scope granted.";
+                                            color: Theme.color-text-secondary; font-size: Theme.font-xs;
+                                            font-family: Theme.font-family; wrap: word-wrap;
+                                        }
+                                    }
+
+                                    if root.agent-mode-connection-details != "" && (!root.filtering || root.filter.row-agent-mode-endpoint) : VerticalLayout {
+                                        spacing: Theme.space-1;
+                                        Text {
+                                            text: "Listening on " + root.agent-mode-connection-details + " (loopback only -- never reachable from another machine).";
+                                            color: Theme.color-text-disabled; font-size: Theme.font-xs;
+                                            font-family: Theme.font-family; wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ════ 8: CONFIGURATION FILE ═════════════════════════
+                        sec-config-file := VerticalLayout {
+                            if root.native-settings-available && (!root.filtering || root.filter.sec-config-file) : VerticalLayout {
+                                padding-bottom: Theme.space-4;
+                                spacing: Theme.space-3;
+
+                                SectionHeader { label: "CONFIGURATION FILE"; }
+
+                                if !root.filtering || root.filter.row-config-actions : VerticalLayout {
+                                    padding-top: Theme.space-1;
+                                    spacing: Theme.space-3;
+                                    Text {
+                                        text: "Preferences are stored in an editable conman.ini text file.";
+                                        color: Theme.color-text-secondary; font-size: Theme.font-sm;
+                                        font-family: Theme.font-family; wrap: word-wrap;
+                                    }
+                                    if !root.narrow-layout : HorizontalLayout {
+                                        spacing: Theme.space-2;
+                                        Button {
+                                            text: "Open config";
+                                            accessible-label: "Open configuration file";
+                                            clicked => { root.open-config(); }
+                                        }
+                                        Button {
+                                            text: "Reload";
+                                            accessible-label: "Reload configuration file";
+                                            clicked => { root.reload-config(); }
+                                        }
+                                    }
+                                    if root.narrow-layout : VerticalLayout {
+                                        spacing: Theme.space-2;
+                                        Button {
+                                            min-width: 0px;
+                                            text: "Open config";
+                                            accessible-label: "Open configuration file";
+                                            clicked => { root.open-config(); }
+                                        }
+                                        Button {
+                                            min-width: 0px;
+                                            text: "Reload";
+                                            accessible-label: "Reload configuration file";
+                                            clicked => { root.reload-config(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ════ 9: ABOUT ══════════════════════════════════════
+                        sec-about := VerticalLayout {
+                            if !root.filtering || root.filter.sec-about : VerticalLayout {
+                                padding-bottom: Theme.space-4;
+                                spacing: Theme.space-3;
+
+                                SectionHeader { label: "ABOUT"; }
+
+                                if !root.filtering || root.filter.row-about : VerticalLayout {
+                                    padding-top: Theme.space-1;
+                                    spacing: Theme.space-2;
+                                    Text {
+                                        text: "Connection Manager " + root.build-version;
+                                        color: Theme.color-text; font-size: Theme.font-base;
+                                        font-family: Theme.font-family; font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: root.build-details;
+                                        color: Theme.color-text-secondary; font-size: Theme.font-xs;
+                                        font-family: Theme.font-family-mono; wrap: word-wrap;
+                                    }
+                                    if root.native-settings-available : Button {
+                                        min-width: 0px;
+                                        text: "Copy build details";
+                                        accessible-label: "Copy build details";
+                                        clicked => { root.copy-build-info(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ════ 10: KEYBOARD SHORTCUTS ════════════════════════
+                        sec-shortcuts := VerticalLayout {
+                            if !root.filtering || root.filter.sec-shortcuts : VerticalLayout {
+                                padding-bottom: Theme.space-2;
+                                spacing: Theme.space-2;
+
+                                SectionHeader { label: "KEYBOARD SHORTCUTS"; }
+
+                                if !root.filtering || root.filter.row-shortcuts : VerticalLayout {
+                                    spacing: 0px;
+
+                                    settings-app-shortcuts-header := Rectangle {
+                                        height: 24px;
+                                        HorizontalLayout {
+                                            padding-left: Theme.space-2;
+                                            padding-right: Theme.space-2;
+                                            Text {
+                                                text: "Ctrl ⇧  —  app layer (never forwarded to the terminal)";
+                                                color: Theme.color-text-disabled; font-size: Theme.font-xs;
+                                                font-family: Theme.font-family; font-weight: 600;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+
+                                    ShortcutRow { keys: "Ctrl ⇧ \\";   action: "Split right"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl ⇧ −";    action: "Split down"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl ⇧ W";    action: "Close focused pane"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl ⇧ D";    action: "Detach session (keep alive)"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl ⇧ B";    action: "Toggle broadcast to all panes"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl ⇧ ←/→";  action: "Focus prev / next pane (H-split)"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl ⇧ ↑/↓";  action: "Focus prev / next pane (V-split)"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl ⇧ T";    action: "Open new local tab"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl ⇧ E";    action: "Toggle the side panel"; narrow: root.narrow-layout; }
+
+                                    settings-global-shortcuts-header := Rectangle {
+                                        height: 24px;
+                                        HorizontalLayout {
+                                            padding-left: Theme.space-2;
+                                            padding-right: Theme.space-2;
+                                            Text {
+                                                text: "Global  —  work from any focus";
+                                                color: Theme.color-text-disabled; font-size: Theme.font-xs;
+                                                font-family: Theme.font-family; font-weight: 600;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+
+                                    ShortcutRow { keys: "Ctrl ,"; action: "Open settings"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl Tab"; action: "Switch to next tab"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl ⇧ Tab"; action: "Switch to previous tab"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl 0"; action: "Jump to Home"; narrow: root.narrow-layout; }
+                                    ShortcutRow { keys: "Ctrl 1-9"; action: "Jump to connection N"; narrow: root.narrow-layout; }
+                                    global-ctrl-k-shortcut := ShortcutRow { keys: "Ctrl K"; action: "Open command palette"; narrow: root.narrow-layout; }
+                                }
+                            }
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
                     }
                 }
-            }
-
-            ShortcutRow { keys: "Ctrl ⇧ \\";   action: "Split right"; }
-            ShortcutRow { keys: "Ctrl ⇧ −";    action: "Split down"; }
-            ShortcutRow { keys: "Ctrl ⇧ W";    action: "Close focused pane"; }
-            ShortcutRow { keys: "Ctrl ⇧ D";    action: "Detach session (keep alive)"; }
-            ShortcutRow { keys: "Ctrl ⇧ B";    action: "Toggle broadcast to all panes"; }
-            ShortcutRow { keys: "Ctrl ⇧ ←/→";  action: "Focus prev / next pane (H-split)"; }
-            ShortcutRow { keys: "Ctrl ⇧ ↑/↓";  action: "Focus prev / next pane (V-split)"; }
-            // Direct shortcuts on the reserved Ctrl⇧ layer.
-            ShortcutRow { keys: "Ctrl ⇧ T";    action: "Open new local tab"; }
-            ShortcutRow { keys: "Ctrl ⇧ E";    action: "Toggle the side panel"; }
-
-            // Sub-header: global shortcuts
-            settings-global-shortcuts-header := Rectangle {
-                height: 24px;
-                HorizontalLayout {
-                    padding-left: root.content-padding;
-                    padding-right: root.content-padding;
-                    Text {
-                        text: "Global  —  work from any focus";
-                        color: Theme.color-text-disabled; font-size: Theme.font-xs;
-                        font-family: Theme.font-family; font-weight: 600;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                        overflow: elide;
-                    }
-                }
-            }
-
-            global-ctrl-k-shortcut := ShortcutRow { keys: "Ctrl K"; action: "Open command palette"; }
-            ShortcutRow { keys: "Ctrl Tab"; action: "Switch to next tab"; }
-            ShortcutRow { keys: "Ctrl ⇧ Tab"; action: "Switch to previous tab"; }
-            ShortcutRow { keys: "Ctrl 0"; action: "Jump to Home"; }
-            ShortcutRow { keys: "Ctrl 1-9"; action: "Jump to connection N"; }
-
-            Rectangle { vertical-stretch: 1; }
             }
         }
     }

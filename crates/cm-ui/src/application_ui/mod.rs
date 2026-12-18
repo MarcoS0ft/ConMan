@@ -672,15 +672,30 @@ mod tests {
     fn shared_panel_navigation_and_sidebar_controls_are_wired() {
         let (_app, window, _controller) = attach_for_test();
         assert_eq!(window.get_active_panel(), 0);
+        assert!(!window.get_settings_page_open());
 
         window.invoke_select_panel(1);
         assert_eq!(window.get_active_panel(), 1);
+        assert!(!window.get_settings_page_open());
 
+        // Legacy panel index 2 opens the full-page Settings overlay without
+        // mutating the side panel's active Connections/Credentials index.
         window.invoke_select_panel(2);
-        assert_eq!(window.get_active_panel(), 2);
+        assert_eq!(window.get_active_panel(), 1);
+        assert!(window.get_settings_page_open());
+
+        // Search filter is wired in browser mode and gates native-only rows.
+        window.invoke_settings_search_edited("padding".into());
+        assert!(window.get_settings_filter().row_density);
+        assert!(window.get_settings_filter().any_match);
+        window.invoke_settings_search_edited("host key".into());
+        assert!(!window.get_settings_filter().any_match);
+
+        window.invoke_toggle_settings_page();
+        assert!(!window.get_settings_page_open());
 
         window.invoke_select_panel(3);
-        assert_eq!(window.get_active_panel(), 2);
+        assert_eq!(window.get_active_panel(), 1);
 
         assert!(!window.get_sidebar_collapsed());
         window.invoke_toggle_sidebar();

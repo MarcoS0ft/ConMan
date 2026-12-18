@@ -50,6 +50,9 @@ pub(super) fn defer_focus_active_session(ui: &AppWindow) {
         if ui.get_close_confirm_open()
             || ui.get_palette_open()
             || ui.get_tab_rename_open()
+            || ui.get_settings_page_open()
+            || ui.get_blocking_modal_open()
+            || ui.get_launchpad_open()
             || (ui.get_editable_focus_active() && ui.get_editable_focus_revision() != editable_rev)
         {
             return;
@@ -642,6 +645,7 @@ pub(super) fn push_tab(
         can_duplicate: !is_empty && (origin_connection_id.is_some() || !is_remote),
         move_targets: Default::default(),
     });
+    ui.invoke_dismiss_settings_page();
     ui.set_active_tab(active as i32);
     ui.set_tab_scroll_reveal_rev(ui.get_tab_scroll_reveal_rev().wrapping_add(1));
     ui.set_pane_layout(0);
@@ -833,6 +837,7 @@ pub(super) fn open_or_focus_home_tab(
             move_targets: Default::default(),
         },
     );
+    ui.invoke_dismiss_settings_page();
     ui.set_active_tab(0);
     ui.set_tab_scroll_reveal_rev(ui.get_tab_scroll_reveal_rev().wrapping_add(1));
     ui.set_pane_layout(0);
@@ -921,6 +926,7 @@ fn spawn_local_tab(
 }
 
 pub(super) fn select_tab(state: &Rc<RefCell<State>>, ui: &AppWindow, idx: i32) {
+    ui.invoke_dismiss_settings_page();
     let mut st = state.borrow_mut();
     let idx = idx.max(0) as usize;
     if idx >= st.tabs.len() {

@@ -24,9 +24,14 @@ fn wire_select_panel(ctx: &Ctx) {
         let app_state = ctx.app_state.clone();
         move |idx| {
             if let Some(ui) = weak.upgrade() {
-                ui.set_active_panel(idx);
+                if idx == 2 {
+                    ui.invoke_open_settings_page();
+                    return;
+                }
+                let clamped = idx.clamp(0, 1);
+                ui.set_active_panel(clamped);
                 let svc = AppStateService::new(app_state.as_ref());
-                if let Err(e) = svc.save_active_panel(idx) {
+                if let Err(e) = svc.save_active_panel(clamped) {
                     tracing::warn!("save active_panel: {e}");
                 }
                 if ui.get_sidebar_collapsed() {

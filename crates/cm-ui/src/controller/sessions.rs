@@ -79,6 +79,19 @@ fn wire_key_input(ctx: &Ctx) {
                 // modifier snapshots cannot leak through menu navigation.
                 return;
             }
+            if ui.get_blocking_modal_open() {
+                return;
+            }
+            if input::is_ctrl_comma_shortcut(text.as_str(), special, mods) {
+                ui.invoke_toggle_settings_page();
+                return;
+            }
+            if ui.get_settings_page_open() {
+                if special == 4 {
+                    ui.invoke_close_settings_page();
+                }
+                return;
+            }
             // while the terminal search overlay is open, the terminal
             // FocusScope still forwards keys here — route them to the query
             // box instead of the session/Ctrl+Shift dispatch below. `Ctrl⇧F` closes it (handled
@@ -276,12 +289,22 @@ fn wire_global_ctrl_shift_key(ctx: &Ctx) {
                 return false;
             };
             if close::guard_terminal_key(&state, &ui, special)
+                || ui.get_blocking_modal_open()
                 || ui.get_session_actions_open()
                 || ui.get_tab_list_open()
             {
                 return false;
             }
             let action = classify_ctrl_shift_shortcut(special, text.as_str());
+            if ui.get_settings_page_open() {
+                return match action {
+                    CtrlShiftAction::NewTab | CtrlShiftAction::ToggleSidebar => {
+                        dispatch_ctrl_shift_shortcut(&state, &tab_model, &ui, action)
+                    }
+                    CtrlShiftAction::None => false,
+                    _ => true,
+                };
+            }
             // Let Ctrl+Shift+Arrow and Ctrl+Shift+Enter pass through on Home /
             // editable inputs for standard text editing and Launchpad submit.
             if matches!(
@@ -580,7 +603,8 @@ fn wire_session_actions(ctx: &Ctx) {
                 let st = state.borrow();
                 let kind = focused_session_kind(&st);
                 let is_session_tab = st.tabs.get(st.active).is_some_and(|tab| !tab.is_empty)
-                    && !ui.get_launchpad_open();
+                    && !ui.get_launchpad_open()
+                    && !ui.get_settings_page_open();
                 panes::refresh_has_move_target_tabs(&st, &ui);
                 (kind, is_session_tab)
             };
@@ -1971,6 +1995,48 @@ fn wire_rdp_key_down(ctx: &Ctx) {
             if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 return;
             }
+            if ui.get_blocking_modal_open() {
+                if let Some(scancode) = input::rdp_scancode_for_key(text.as_str(), special) {
+                    state
+                        .borrow_mut()
+                        .suppressed_rdp_shortcut_keys
+                        .insert(scancode);
+                }
+                return;
+            }
+            if input::is_ctrl_comma_shortcut(text.as_str(), special, mods) {
+                if state.borrow().rdp_modifiers_held {
+                    ui.invoke_rdp_release_keys();
+                }
+                ui.invoke_toggle_settings_page();
+                // Record comma scancode (0x33) AFTER invoke_rdp_release_keys()
+                // and invoke_toggle_settings_page() because rdp_release_keys
+                // clears suppressed_rdp_shortcut_keys.
+                if let Some(scancode) = input::char_to_ps2_scancode(",", 0) {
+                    state
+                        .borrow_mut()
+                        .suppressed_rdp_shortcut_keys
+                        .insert(scancode);
+                }
+                return;
+            }
+            if ui.get_settings_page_open() {
+                if special == 4 {
+                    ui.invoke_close_settings_page();
+                    state
+                        .borrow_mut()
+                        .suppressed_rdp_shortcut_keys
+                        .insert((0x01, false));
+                    return;
+                }
+                if let Some(scancode) = input::rdp_scancode_for_key(text.as_str(), special) {
+                    state
+                        .borrow_mut()
+                        .suppressed_rdp_shortcut_keys
+                        .insert(scancode);
+                }
+                return;
+            }
             let action = classify_reserved_shortcut(special, text.as_str(), mods);
             if action != CtrlShiftAction::None {
                 let release_modifiers = state.borrow().rdp_modifiers_held;
@@ -2016,12 +2082,15 @@ fn wire_rdp_key_up(ctx: &Ctx) {
             if close::guard_rdp_key_up(&state, &ui, text.as_str(), special) {
                 return;
             }
-            if let Some(scancode) = input::char_to_ps2_scancode(text.as_str(), special)
+            if let Some(scancode) = input::rdp_scancode_for_key(text.as_str(), special)
                 && state
                     .borrow_mut()
                     .suppressed_rdp_shortcut_keys
                     .remove(&scancode)
             {
+                return;
+            }
+            if ui.get_settings_page_open() || ui.get_blocking_modal_open() {
                 return;
             }
             if ui.get_session_actions_open() || ui.get_tab_list_open() {

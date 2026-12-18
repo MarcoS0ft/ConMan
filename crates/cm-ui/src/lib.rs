@@ -33,6 +33,7 @@ mod input;
 pub mod keys;
 pub mod launchpad_query;
 mod selection;
+pub mod settings_search;
 pub mod shortcuts;
 pub mod terminal_renderer;
 pub mod tree;
@@ -67,7 +68,7 @@ pub use application_ui::{
 };
 pub use generated_ui::{
     AppWindow, ConnRow, CredRow, KbdPromptRow, PaletteAction, PaneCell, PaneDivider, RecentItem,
-    RemoteCursor, ShortcutRefItem, TabItem, Theme, ToastEntry,
+    RemoteCursor, SettingsFilterMask, ShortcutRefItem, TabItem, Theme, ToastEntry,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -4249,6 +4249,10 @@ fn wire_tab_dock_drag(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |tab_idx, pointer_x, pointer_y, area_w, area_h| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_settings_page_open() {
+                clear_drop_overlay(&state, &ui);
+                return;
+            }
             let Ok(src_tab) = usize::try_from(tab_idx) else {
                 clear_drop_overlay(&state, &ui);
                 return;
@@ -4284,6 +4288,10 @@ fn wire_tab_dock_drag(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |tab_idx, pointer_x, pointer_y, area_w, area_h| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_settings_page_open() {
+                clear_drop_overlay(&state, &ui);
+                return;
+            }
             let (_, split_gutter) = split_pane_metrics(&ui);
             let drop_plan = {
                 let mut st = state.borrow_mut();
@@ -4515,6 +4523,10 @@ fn wire_tree_session_drag(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |conn_id_str, pointer_x, pointer_y, area_w, area_h| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_settings_page_open() {
+                clear_drop_overlay(&state, &ui);
+                return;
+            }
             let Ok(conn_id) = crate::domain_ui_id::parse_connection_id(conn_id_str.as_str()) else {
                 clear_drop_overlay(&state, &ui);
                 return;
@@ -4561,6 +4573,10 @@ fn wire_tree_session_drag(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |conn_id_str, pointer_x, pointer_y, area_w, area_h| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_settings_page_open() {
+                clear_drop_overlay(&state, &ui);
+                return;
+            }
             let (_, split_gutter) = split_pane_metrics(&ui);
             enum DropOutcome {
                 None,

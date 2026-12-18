@@ -9,7 +9,7 @@ import {
 import { CheckBox, ListView, Palette, LineEdit, ScrollView } from "std-widgets.slint";
 import { Modal, QuickConnectForm, HostKeyDialog, CertDialog, KbdInteractiveDialog, KbdPromptRow, ImportPasswordDialog, BrowserImportExportDialog, DeleteConfirmationDialog } from "screens/dialogs.slint";
 import { CommandPalette, PaletteAction } from "screens/command_palette.slint";
-import { SettingsPanel } from "screens/settings_panel.slint";
+import { SettingsPanel, SettingsFilterMask } from "screens/settings_panel.slint";
 import { ConnectingOverlay, ErrorOverlay, SearchOverlay } from "screens/session_overlays.slint";
 import { Launchpad, RecentItem, ShortcutRefItem } from "screens/launchpad.slint";
 import {
@@ -2875,6 +2875,14 @@ export component AppWindow inherits Window {
         root.resolved-window-width = round(self.width / 1px);
     }
     background: Theme.color-base;
+    // Snapshot the OS color scheme once at startup before manual Dark/Light
+    // overrides write `Palette.color-scheme`, so switching back to "System"
+    // restores the OS dark/light preference faithfully.
+    property <bool> os-dark-mode: true;
+    init => {
+        root.os-dark-mode = (Palette.color-scheme != ColorScheme.light);
+        global-shortcuts.focus();
+    }
     // Note: forward-focus is intentionally NOT set here because the active session
     // surface (terminal or RDP) is conditional. Each surface's FocusScope grabs focus
     // on the first pointer click via fs.focus / rdp-fs.focus.
@@ -3272,7 +3280,8 @@ export component AppWindow inherits Window {
         root.active-tab >= 0
         && root.active-tab < root.tabs.length
         && !root.tabs[root.active-tab].is-home
-        && !root.launchpad-open;
+        && !root.launchpad-open
+        && !root.settings-page-open;
     property <bool> can-split-active-tab:
         root.active-tab-is-session && root.active-pane-count < root.max-panes;
     // Set by the browser adapter from the active gateway bootstrap and
@@ -3414,6 +3423,108 @@ export component AppWindow inherits Window {
             reject
         }
     }
+    // Single canonical blocking-modal truth shared by Slint shortcuts and Rust
+    // surface handlers. Async host-key/cert/kbd prompts and close/rename/editor
+    // modals all suppress global `Ctrl+,` / `Ctrl+K` while open.
+    out property <bool> blocking-modal-open:
+        root.close-confirm-open
+        || root.close-confirm-key-guard-active
+        || root.host-key-open
+        || root.cert-dialog-open
+        || root.kbd-open
+        || root.import-password-open
+        || root.browser-import-export-open
+        || root.delete-confirm-open
+        || root.quick-connect-open
+        || root.profile-editor-open
+        || root.group-editor-open
+        || root.cred-editor-open
+        || root.cred-folder-editor-open
+        || root.recovery-summary-open
+        || root.recovery-confirm-open
+        || root.tab-rename-open;
+
+    // ── Settings page overlay (Decision C3) ──────────────────────────
+    in-out property <bool> settings-page-open: false;
+    in-out property <int> settings-active-section: 0;
+    in-out property <int> settings-open-revision: 0;
+    in-out property <int> settings-scroll-revision: 0;
+    in-out property <string> settings-search-query: "";
+    in property <SettingsFilterMask> settings-filter;
+    in property <bool> native-settings-available: false;
+    property <bool> settings-escape-swallowed: false;
+    property <bool> settings-comma-release-swallowed: false;
+    property <bool> settings-ctrl-release-swallowed: false;
+
+    callback settings-search-edited(string);
+    callback settings-page-closed();
+
+    // Silent dismissal used when switching tabs / opening Home / launching a
+    // session (caller manages destination focus). Moves focus off SettingsPanel
+    // synchronously BEFORE unmounting so any focused LineEdit fires
+    // has-focus(false) cleanly and never strands EditableFocus.owner-count > 0.
+    callback dismiss-settings-page();
+    dismiss-settings-page => {
+        if (root.settings-page-open) {
+            global-shortcuts.focus();
+            root.settings-page-open = false;
+        }
+    }
+
+    // User-initiated close (Esc, Ctrl+, toggle-off, header Close button).
+    callback close-settings-page();
+    close-settings-page => {
+        if (root.settings-page-open) {
+            root.dismiss-settings-page();
+            root.settings-page-closed();
+        }
+    }
+
+    callback open-settings-page();
+    open-settings-page => {
+        if (!root.blocking-modal-open) {
+            if (root.tab-drag-active || root.tree-drag-active || root.drop-drag-active) {
+                root.cancel-active-drags();
+            }
+            root.tab-list-open = false;
+            root.session-actions-open = false;
+            root.broadcast-target-open = false;
+            if (!root.settings-page-open) {
+                // Moving focus to `global-shortcuts` triggers `RdpSurface::focus-lost`
+                // (releasing any held RDP modifiers) if an RDP surface held focus,
+                // without emitting spurious modifier key-ups when opening Settings
+                // from another surface such as CommandPalette.
+                global-shortcuts.focus();
+                root.settings-page-open = true;
+            }
+            root.settings-open-revision += 1;
+        }
+    }
+
+    callback open-settings-page-section(int);
+    open-settings-page-section(sec) => {
+        if (!root.blocking-modal-open) {
+            if (root.settings-search-query != "") {
+                root.settings-search-query = "";
+                root.settings-search-edited("");
+            }
+            root.settings-active-section = sec;
+            root.open-settings-page();
+            root.settings-scroll-revision += 1;
+        }
+    }
+
+    callback toggle-settings-page();
+    toggle-settings-page => {
+        if (!root.blocking-modal-open) {
+            if (root.settings-page-open) {
+                root.close-settings-page();
+            } else {
+                root.open-settings-page();
+            }
+        }
+    }
+
     callback close-palette();
     close-palette => {
         root.palette-open = false;
@@ -3421,8 +3532,8 @@ export component AppWindow inherits Window {
         root.palette-selected = 0;
         root.palette-placeholder = "Type a host, action, or setting…";
         root.palette-hint = "";
-        root.palette-closed();
         global-shortcuts.focus();
+        root.palette-closed();
     }
     // 0 = Don't ask again, 1 = Cancel, 2 = destructive action. The modal
     // explicitly owns traversal because the top-level capture must prevent
@@ -3632,6 +3743,17 @@ export component AppWindow inherits Window {
     callback palette-edited(string);
     callback palette-activated(int);
     callback theme-changed(int);
+    callback apply-theme-mode(int);
+    apply-theme-mode(mode) => {
+        root.theme-mode = mode;
+        if (mode == 0) {
+            Theme.dark-mode = true;
+        } else if (mode == 1) {
+            Theme.dark-mode = false;
+        } else {
+            Theme.dark-mode = root.os-dark-mode;
+        }
+    }
     callback density-changed(int);
     callback accent-changed(int);
     // fix: restore persisted accent color at launch (called from Rust startup).
@@ -3755,6 +3877,13 @@ export component AppWindow inherits Window {
                 root.tab-rename-enter-swallowed = false;
                 root.tab-rename-escape-swallowed = false;
             }
+            if (e.text != Key.Escape) {
+                root.settings-escape-swallowed = false;
+            }
+            if (e.text != "," && e.text != "<" && e.text != Key.Control && e.text != Key.ControlR) {
+                root.settings-comma-release-swallowed = false;
+                root.settings-ctrl-release-swallowed = false;
+            }
             if (root.close-confirm-open || root.close-confirm-key-guard-active) {
                 root.close-confirm-key-down(
                     e.text,
@@ -3788,13 +3917,37 @@ export component AppWindow inherits Window {
                 if (e.text == Key.Escape) {
                     root.tab-list-open = false;
                     root.tab-list-escape-swallowed = true;
-                } else if (e.modifiers.control &&
+                } else if (!root.blocking-modal-open && e.modifiers.control &&
                     (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
                     root.tab-list-open = false;
                     root.open-palette();
+                } else if (!root.blocking-modal-open
+                    && e.modifiers.control
+                    && !e.modifiers.shift
+                    && !e.modifiers.alt
+                    && !e.modifiers.meta
+                    && e.text == ",") {
+                    root.tab-list-open = false;
+                    root.settings-comma-release-swallowed = true;
+                    root.settings-ctrl-release-swallowed = true;
+                    root.toggle-settings-page();
                 }
                 accept
-            } else if (e.modifiers.control &&
+            } else if (!root.blocking-modal-open
+                && e.modifiers.control
+                && !e.modifiers.shift
+                && !e.modifiers.alt
+                && !e.modifiers.meta
+                && e.text == ",") {
+                root.settings-comma-release-swallowed = true;
+                root.settings-ctrl-release-swallowed = true;
+                root.toggle-settings-page();
+                accept
+            } else if (!root.blocking-modal-open && root.settings-page-open && e.text == Key.Escape) {
+                root.settings-escape-swallowed = true;
+                root.close-settings-page();
+                accept
+            } else if (!root.blocking-modal-open && e.modifiers.control &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
                 root.tab-list-open = false;
                 root.open-palette();
@@ -3803,7 +3956,8 @@ export component AppWindow inherits Window {
                 accept
             } else if (root.tab-shortcut-chord-active) {
                 accept
-            } else if (root.launchpad-open && !root.session-actions-open && !root.tab-list-open
+            } else if ((root.launchpad-open || root.settings-page-open)
+                && !root.session-actions-open && !root.tab-list-open
                 && root.is-ctrl-shift-chord(e)
                 && root.global-ctrl-shift-key(e.text, root.ctrl-shift-special(e.text))) {
                 accept
@@ -3829,6 +3983,16 @@ export component AppWindow inherits Window {
                 accept
             } else if (root.tab-rename-enter-swallowed && e.text == Key.Return) {
                 root.tab-rename-enter-swallowed = false;
+                accept
+            } else if (root.settings-escape-swallowed && e.text == Key.Escape) {
+                root.settings-escape-swallowed = false;
+                accept
+            } else if (root.settings-comma-release-swallowed && (e.text == "," || e.text == "<")) {
+                root.settings-comma-release-swallowed = false;
+                accept
+            } else if (root.settings-ctrl-release-swallowed
+                && (e.text == Key.Control || e.text == Key.ControlR)) {
+                root.settings-ctrl-release-swallowed = false;
                 accept
             } else if (root.tab-list-open || root.tab-rename-open) {
                 accept
@@ -3869,9 +4033,9 @@ export component AppWindow inherits Window {
                     }
                     Rectangle { vertical-stretch: 1; }
                     settings-panel-btn := ActivityBarButton {
-                        glyph: "\u{F0493}"; active: !root.sidebar-collapsed && active-panel == 2;
+                        glyph: "\u{F0493}"; active: root.settings-page-open;
                         tooltip: "Settings";
-                        clicked => { root.select-panel(2); }
+                        clicked => { root.toggle-settings-page(); }
                     }
                     // Sidebar toggle is an action, never an active panel.
                     sidebar-toggle-btn := ActivityBarButton {
@@ -4524,87 +4688,6 @@ export component AppWindow inherits Window {
                         subtitle: "No credentials match your filter.";
                     }
                 }
-
-                // ── Settings panel ──────────────────────────
-                if active-panel == 2 : SettingsPanel {
-                    preferences-writable: root.workspace-writable;
-                    theme-mode          <=> root.theme-mode;
-                    density             <=> root.density;
-                    accent-index        <=> root.accent-index;
-                    font-families       : root.settings-font-families;
-                    font-family         <=> root.settings-font-family;
-                    font-family-index   <=> root.settings-font-family-index;
-                    font-size           <=> root.settings-font-size;
-                    terminal-theme      <=> root.settings-terminal-theme;
-                    scrollback-limit    <=> root.settings-scrollback-limit;
-                    always-show-scrollbar <=> root.settings-always-show-scrollbar;
-                    plain-copy-paste    <=> root.settings-plain-copy-paste;
-                    copy-on-select      <=> root.settings-copy-on-select;
-                    shell-path          <=> root.settings-shell-path;
-                    shell-args          <=> root.settings-shell-args;
-                    shell-cwd           <=> root.settings-shell-cwd;
-                    shell-path-hint              : root.settings-shell-path-hint;
-                    shell-path-placeholder       : root.settings-shell-path-placeholder;
-                    shell-args-placeholder       : root.settings-shell-args-placeholder;
-                    shell-cwd-placeholder        : root.settings-shell-cwd-placeholder;
-                    startup-behavior    <=> root.startup-behavior;
-                    render-backend      <=> root.render-backend;
-                    confirm-close-active-tab <=> root.settings-confirm-close-active-tab;
-                    confirm-quit-active-connections <=> root.settings-confirm-quit-active-connections;
-                    auto-accept-ssh-host-keys <=> root.settings-auto-accept-ssh-host-keys;
-                    auto-accept-rdp-certificates <=> root.settings-auto-accept-rdp-certificates;
-                    build-version       : root.settings-build-version;
-                    build-details       : root.settings-build-details;
-                    auto-check-updates  <=> root.settings-auto-check-updates;
-                    auto-download-updates <=> root.settings-auto-download-updates;
-                    update-channel      <=> root.settings-update-channel;
-                    update-status       : root.update-status;
-                    update-version      : root.update-version;
-                    update-progress     : root.update-progress;
-                    update-ready        : root.update-ready;
-                    update-enabled      : root.update-enabled;
-                    update-can-download : root.update-can-download;
-                    update-action       : root.update-action;
-                    agent-mode-available            : root.agent-mode-available;
-                    agent-mode-enabled               <=> root.agent-mode-enabled;
-                    agent-mode-scope-read             <=> root.agent-mode-scope-read;
-                    agent-mode-scope-write            <=> root.agent-mode-scope-write;
-                    agent-mode-scope-execute          <=> root.agent-mode-scope-execute;
-                    agent-mode-connection-details    : root.agent-mode-connection-details;
-                    // theme-changed is also handled inside SettingsPanel (live recolor);
-                    // the callback here persists the choice to the DB.
-                    theme-changed(i)    => { root.theme-changed(i); }
-                    density-changed(i)  => { root.density-changed(i); }
-                    accent-changed(i)   => { root.accent-changed(i); }
-                    font-family-changed(v)       => { root.settings-font-family-changed(v); }
-                    font-size-changed(v)         => { root.settings-font-size-changed(v); }
-                    terminal-theme-changed(v)    => { root.settings-terminal-theme-changed(v); }
-                    scrollback-limit-changed(v)  => { root.settings-scrollback-limit-changed(v); }
-                    always-show-scrollbar-changed(v) => { root.settings-always-show-scrollbar-changed(v); }
-                    plain-copy-paste-changed(v)  => { root.settings-plain-copy-paste-changed(v); }
-                    copy-on-select-changed(v)    => { root.settings-copy-on-select-changed(v); }
-                    shell-path-changed(v)        => { root.settings-shell-path-changed(v); }
-                    shell-args-changed(v)        => { root.settings-shell-args-changed(v); }
-                    shell-cwd-changed(v)         => { root.settings-shell-cwd-changed(v); }
-                    startup-behavior-changed(v)  => { root.startup-behavior-changed(v); }
-                    render-backend-changed(v)    => { root.render-backend-changed(v); }
-                    confirm-close-active-tab-changed(v) => { root.settings-confirm-close-active-tab-changed(v); }
-                    confirm-quit-active-connections-changed(v) => { root.settings-confirm-quit-active-connections-changed(v); }
-                    auto-accept-ssh-host-keys-changed(v) => { root.settings-auto-accept-ssh-host-keys-changed(v); }
-                    auto-accept-rdp-certificates-changed(v) => { root.settings-auto-accept-rdp-certificates-changed(v); }
-                    open-config() => { root.settings-open-config(); }
-                    reload-config() => { root.settings-reload-config(); }
-                    copy-build-info() => { root.settings-copy-build-info(); }
-                    check-updates() => { root.settings-check-updates(); }
-                    update-primary() => { root.update-primary(); }
-                    auto-check-updates-changed(v) => { root.settings-auto-check-updates-changed(v); }
-                    auto-download-updates-changed(v) => { root.settings-auto-download-updates-changed(v); }
-                    update-channel-changed(v) => { root.settings-update-channel-changed(v); }
-                    agent-mode-enabled-changed(v)       => { root.agent-mode-enabled-changed(v); }
-                    agent-mode-scope-read-changed(v)    => { root.agent-mode-scope-read-changed(v); }
-                    agent-mode-scope-write-changed(v)   => { root.agent-mode-scope-write-changed(v); }
-                    agent-mode-scope-execute-changed(v) => { root.agent-mode-scope-execute-changed(v); }
-                }
             }
 
             // Side-panel drag handle. Live-resizes `sidebar-width`
@@ -5188,6 +5271,102 @@ export component AppWindow inherits Window {
                 close => { root.search-close(); }
                 retry => { root.search-retry(); }
             }
+            // ── Full-page Settings overlay (Decision C3) ───────────────────
+            // Mounted above live sessions, Launchpad, and SearchOverlay, and
+            // below drop-zone-overlay, transient menus, CommandPalette, and
+            // blocking modals. Live sessions stay mounted and running beneath.
+            if root.settings-page-open : settings-page := SettingsPanel {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                preferences-writable: root.workspace-writable;
+                native-settings-available: root.native-settings-available;
+                active-section      <=> root.settings-active-section;
+                open-revision       : root.settings-open-revision;
+                scroll-revision     : root.settings-scroll-revision;
+                search-query        <=> root.settings-search-query;
+                filter              : root.settings-filter;
+                theme-mode          <=> root.theme-mode;
+                density             <=> root.density;
+                accent-index        <=> root.accent-index;
+                font-families       : root.settings-font-families;
+                font-family         <=> root.settings-font-family;
+                font-family-index   <=> root.settings-font-family-index;
+                font-size           <=> root.settings-font-size;
+                terminal-theme      <=> root.settings-terminal-theme;
+                scrollback-limit    <=> root.settings-scrollback-limit;
+                always-show-scrollbar <=> root.settings-always-show-scrollbar;
+                plain-copy-paste    <=> root.settings-plain-copy-paste;
+                copy-on-select      <=> root.settings-copy-on-select;
+                shell-path          <=> root.settings-shell-path;
+                shell-args          <=> root.settings-shell-args;
+                shell-cwd           <=> root.settings-shell-cwd;
+                shell-path-hint              : root.settings-shell-path-hint;
+                shell-path-placeholder       : root.settings-shell-path-placeholder;
+                shell-args-placeholder       : root.settings-shell-args-placeholder;
+                shell-cwd-placeholder        : root.settings-shell-cwd-placeholder;
+                startup-behavior    <=> root.startup-behavior;
+                render-backend      <=> root.render-backend;
+                confirm-close-active-tab <=> root.settings-confirm-close-active-tab;
+                confirm-quit-active-connections <=> root.settings-confirm-quit-active-connections;
+                auto-accept-ssh-host-keys <=> root.settings-auto-accept-ssh-host-keys;
+                auto-accept-rdp-certificates <=> root.settings-auto-accept-rdp-certificates;
+                build-version       : root.settings-build-version;
+                build-details       : root.settings-build-details;
+                auto-check-updates  <=> root.settings-auto-check-updates;
+                auto-download-updates <=> root.settings-auto-download-updates;
+                update-channel      <=> root.settings-update-channel;
+                update-status       : root.update-status;
+                update-version      : root.update-version;
+                update-progress     : root.update-progress;
+                update-ready        : root.update-ready;
+                update-enabled      : root.update-enabled;
+                update-can-download : root.update-can-download;
+                update-action       : root.update-action;
+                agent-mode-available            : root.agent-mode-available;
+                agent-mode-enabled               <=> root.agent-mode-enabled;
+                agent-mode-scope-read             <=> root.agent-mode-scope-read;
+                agent-mode-scope-write            <=> root.agent-mode-scope-write;
+                agent-mode-scope-execute          <=> root.agent-mode-scope-execute;
+                agent-mode-connection-details    : root.agent-mode-connection-details;
+                search-edited(q)    => { root.settings-search-edited(q); }
+                close-requested()   => { root.close-settings-page(); }
+                theme-changed(i)    => {
+                    root.apply-theme-mode(i);
+                    root.theme-changed(i);
+                }
+                density-changed(i)  => { root.density-changed(i); }
+                accent-changed(i)   => { root.accent-changed(i); }
+                font-family-changed(v)       => { root.settings-font-family-changed(v); }
+                font-size-changed(v)         => { root.settings-font-size-changed(v); }
+                terminal-theme-changed(v)    => { root.settings-terminal-theme-changed(v); }
+                scrollback-limit-changed(v)  => { root.settings-scrollback-limit-changed(v); }
+                always-show-scrollbar-changed(v) => { root.settings-always-show-scrollbar-changed(v); }
+                plain-copy-paste-changed(v)  => { root.settings-plain-copy-paste-changed(v); }
+                copy-on-select-changed(v)    => { root.settings-copy-on-select-changed(v); }
+                shell-path-changed(v)        => { root.settings-shell-path-changed(v); }
+                shell-args-changed(v)        => { root.settings-shell-args-changed(v); }
+                shell-cwd-changed(v)         => { root.settings-shell-cwd-changed(v); }
+                startup-behavior-changed(v)  => { root.startup-behavior-changed(v); }
+                render-backend-changed(v)    => { root.render-backend-changed(v); }
+                confirm-close-active-tab-changed(v) => { root.settings-confirm-close-active-tab-changed(v); }
+                confirm-quit-active-connections-changed(v) => { root.settings-confirm-quit-active-connections-changed(v); }
+                auto-accept-ssh-host-keys-changed(v) => { root.settings-auto-accept-ssh-host-keys-changed(v); }
+                auto-accept-rdp-certificates-changed(v) => { root.settings-auto-accept-rdp-certificates-changed(v); }
+                open-config() => { root.settings-open-config(); }
+                reload-config() => { root.settings-reload-config(); }
+                copy-build-info() => { root.settings-copy-build-info(); }
+                check-updates() => { root.settings-check-updates(); }
+                update-primary() => { root.update-primary(); }
+                auto-check-updates-changed(v) => { root.settings-auto-check-updates-changed(v); }
+                auto-download-updates-changed(v) => { root.settings-auto-download-updates-changed(v); }
+                update-channel-changed(v) => { root.settings-update-channel-changed(v); }
+                agent-mode-enabled-changed(v)       => { root.agent-mode-enabled-changed(v); }
+                agent-mode-scope-read-changed(v)    => { root.agent-mode-scope-read-changed(v); }
+                agent-mode-scope-write-changed(v)   => { root.agent-mode-scope-write-changed(v); }
+                agent-mode-scope-execute-changed(v) => { root.agent-mode-scope-execute-changed(v); }
+            }
             // ── Drag-to-split & intra-tab pane rearrange drop-zone overlay ──
             // Single top-level session-area layer active only while a drag is
             // in progress: blocks pointer input from reaching terminal/RDP
@@ -5385,8 +5564,8 @@ export component AppWindow inherits Window {
                         agent-mode-badge-btn := TouchArea {
                             accessible-role: button;
                             accessible-label: "Agent mode active on " + root.agent-mode-connection-details + " -- open Settings";
-                            accessible-action-default => { root.select-panel(2); }
-                            clicked => { root.select-panel(2); }
+                            accessible-action-default => { root.open-settings-page-section(7); }
+                            clicked => { root.open-settings-page-section(7); }
                         }
                     }
                     Rectangle {
@@ -6077,6 +6256,12 @@ export component AppWindow inherits Window {
             selected-index <=> root.palette-selected;
             edited(q) => { root.palette-edited(q); }
             dismissed => { palette-modal.dismissed(); }
+            open-settings => {
+                root.settings-comma-release-swallowed = true;
+                root.settings-ctrl-release-swallowed = true;
+                root.close-palette();
+                root.open-settings-page();
+            }
             activated(idx) => {
                 root.close-palette();
                 root.palette-activated(idx);

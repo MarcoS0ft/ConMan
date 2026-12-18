@@ -70,14 +70,30 @@ pub(super) fn install_workspace_models(ui: &crate::AppWindow, workspace: &Worksp
 pub(super) fn wire_workspace(ui: &crate::AppWindow, shared: &SharedUiState) {
     let weak = ui.as_weak();
     ui.on_select_panel(move |index| {
-        if (0..=2).contains(&index)
-            && let Some(ui) = weak.upgrade()
-        {
+        let Some(ui) = weak.upgrade() else { return };
+        if index == 2 {
+            ui.invoke_open_settings_page();
+            return;
+        }
+        if (0..=1).contains(&index) {
             ui.set_active_panel(index);
             if ui.get_sidebar_collapsed() {
                 ui.set_sidebar_collapsed(false);
             }
         }
+    });
+    let weak = ui.as_weak();
+    ui.on_settings_page_closed(move || {
+        let weak = weak.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(1), move || {
+            if let Some(ui) = weak.upgrade()
+                && !ui.get_settings_page_open()
+                && !ui.get_launchpad_open()
+                && !ui.get_blocking_modal_open()
+            {
+                ui.invoke_focus_active_session();
+            }
+        });
     });
     let weak = ui.as_weak();
     ui.on_toggle_sidebar(move || {

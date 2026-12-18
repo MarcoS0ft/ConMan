@@ -1276,7 +1276,13 @@ fn assemble(
             cm_core::AppState::default()
         }
     };
+    let migrated_legacy_settings_panel = stored_app_state.active_panel == 2;
     settings_ctl::apply_settings_to_ui(&stored_settings, &stored_app_state, &ui);
+    if migrated_legacy_settings_panel
+        && let Err(error) = AppStateService::new(app_state.as_ref()).save_active_panel(0)
+    {
+        tracing::warn!("migrate legacy active_panel=2: {error}");
+    }
     #[cfg(feature = "agent-mode")]
     settings_ctl::apply_agent_mode_to_ui(config_store.as_ref(), agent_mode.as_ref(), &ui);
     util::apply_early_env_overrides(&ui);
@@ -1486,6 +1492,10 @@ fn assemble(
 
     if let Some(snap) = restore_snapshot {
         startup::restore_session_tabs(&ctx, snap);
+    }
+
+    if migrated_legacy_settings_panel {
+        ctx.ui.invoke_open_settings_page();
     }
 
     let ui_out = ctx.ui.clone_strong();

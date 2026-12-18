@@ -393,6 +393,9 @@ pub(crate) struct SessionUiState {
     /// Exact accepted RDP key-down transitions, retained per session so
     /// changing active tabs can balance all keys without cross-target input.
     pressed_rdp_keys: HashMap<SessionKey, HashSet<(u8, bool)>>,
+    /// PS/2 scancodes suppressed while Settings or a blocking modal handled
+    /// their key-down so the matching key-up never leaks to RDP after close.
+    suppressed_rdp_shortcut_keys: HashSet<(u8, bool)>,
     terminal_search: TerminalSearchUiState,
 }
 
@@ -414,6 +417,7 @@ impl SessionUiState {
             rdp_pointer_capture: None,
             rdp_input_batches: HashMap::new(),
             pressed_rdp_keys: HashMap::new(),
+            suppressed_rdp_shortcut_keys: HashSet::new(),
             terminal_search: TerminalSearchUiState::default(),
         }
     }
@@ -1426,16 +1430,52 @@ fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
 }
 
 fn request_session_tab_select(ui: &AppWindow, shared: &SharedUiState, index: i32) {
+    ui.invoke_dismiss_settings_page();
     select_session_tab(ui, shared, index);
     let weak = ui.as_weak();
     // The selected session surface is conditional. Focus it only after its
     // bindings have mounted the destination surface; resolve the active one
     // when the timer fires so rapid tab changes focus the latest selection.
     slint::Timer::single_shot(std::time::Duration::from_millis(1), move || {
-        if let Some(ui) = weak.upgrade() {
+        if let Some(ui) = weak.upgrade()
+            && !ui.get_settings_page_open()
+            && !ui.get_launchpad_open()
+            && !ui.get_blocking_modal_open()
+        {
             ui.invoke_focus_active_session();
         }
     });
+}
+
+pub(super) fn apply_terminal_theme(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    theme: cm_core::TerminalTheme,
+) {
+    let palette = match theme {
+        cm_core::TerminalTheme::Dark => TerminalTheme::dark(),
+        cm_core::TerminalTheme::Light => TerminalTheme::light(),
+    };
+    let keys: Vec<SessionKey> = {
+        let mut state = shared.borrow_mut();
+        let mut keys = Vec::new();
+        if let Some(view) = state.sessions.current.as_mut()
+            && view.kind != ConnectionKind::Rdp
+        {
+            view.renderer.set_theme(palette.clone());
+            keys.push(view.key);
+        }
+        for view in state.sessions.background.values_mut() {
+            if view.kind != ConnectionKind::Rdp {
+                view.renderer.set_theme(palette.clone());
+                keys.push(view.key);
+            }
+        }
+        keys
+    };
+    for key in keys {
+        repaint_terminal_frame(ui, shared, key);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1474,6 +1514,14 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
             request_session_tab_select(&ui, &shared, index);
+        }
+    });
+    ui.on_open_home_tab({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_dismiss_settings_page();
+            }
         }
     });
 
@@ -1808,6 +1856,19 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 }
                 return;
             }
+            if ui.get_blocking_modal_open() {
+                return;
+            }
+            if crate::input::is_ctrl_comma_shortcut(text.as_str(), special, mods) {
+                ui.invoke_toggle_settings_page();
+                return;
+            }
+            if ui.get_settings_page_open() {
+                if special == 4 {
+                    ui.invoke_close_settings_page();
+                }
+                return;
+            }
             if ui.get_terminal_search_open() {
                 handle_terminal_search_key(&ui, &shared, text.as_str(), special, mods);
                 return;
@@ -2138,6 +2199,10 @@ fn wire_session_actions(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_settings_page_open() {
+                ui.set_session_actions_open(false);
+                return;
+            }
             refresh_session_actions(&ui, &shared);
             if ui.get_session_actions_rdp() || ui.get_session_actions_terminal() {
                 ui.set_session_actions_open(true);
@@ -3684,6 +3749,7 @@ fn open_quick_connect_session(
     title: String,
     kind: ConnectionKind,
 ) {
+    ui.invoke_dismiss_settings_page();
     let (count, rdp_count, limits) = {
         let state = shared.borrow();
         let live: Vec<_> = state
@@ -3826,6 +3892,47 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
             if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 return;
             }
+            if ui.get_blocking_modal_open() {
+                if let Some(scancode) = crate::input::rdp_scancode_for_key(text.as_str(), special) {
+                    shared
+                        .borrow_mut()
+                        .sessions
+                        .suppressed_rdp_shortcut_keys
+                        .insert(scancode);
+                }
+                return;
+            }
+            if crate::input::is_ctrl_comma_shortcut(text.as_str(), special, mods) {
+                ui.invoke_rdp_release_keys();
+                ui.invoke_toggle_settings_page();
+                if let Some(scancode) = crate::input::char_to_ps2_scancode(",", 0) {
+                    shared
+                        .borrow_mut()
+                        .sessions
+                        .suppressed_rdp_shortcut_keys
+                        .insert(scancode);
+                }
+                return;
+            }
+            if ui.get_settings_page_open() {
+                if special == 4 {
+                    ui.invoke_close_settings_page();
+                    shared
+                        .borrow_mut()
+                        .sessions
+                        .suppressed_rdp_shortcut_keys
+                        .insert((0x01, false));
+                    return;
+                }
+                if let Some(scancode) = crate::input::rdp_scancode_for_key(text.as_str(), special) {
+                    shared
+                        .borrow_mut()
+                        .sessions
+                        .suppressed_rdp_shortcut_keys
+                        .insert(scancode);
+                }
+                return;
+            }
             let events = crate::input::map_rdp_key_down(text.as_str(), special, mods);
             submit_rdp_events(&ui, &shared, events);
         }
@@ -3835,6 +3942,18 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |text, special, mods| {
             let Some(ui) = weak.upgrade() else { return };
+            if let Some(scancode) = crate::input::rdp_scancode_for_key(text.as_str(), special)
+                && shared
+                    .borrow_mut()
+                    .sessions
+                    .suppressed_rdp_shortcut_keys
+                    .remove(&scancode)
+            {
+                return;
+            }
+            if ui.get_settings_page_open() || ui.get_blocking_modal_open() {
+                return;
+            }
             if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 if special == 4 {
                     ui.set_session_actions_open(false);
@@ -3852,6 +3971,11 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
+            shared
+                .borrow_mut()
+                .sessions
+                .suppressed_rdp_shortcut_keys
+                .clear();
             submit_rdp_events(&ui, &shared, crate::input::rdp_modifier_key_ups().into());
         }
     });
@@ -4093,6 +4217,7 @@ fn open_saved_connection(
     id: ConnectionId,
     placement: OpenPlacement,
 ) {
+    ui.invoke_dismiss_settings_page();
     let connection = shared
         .borrow()
         .workspace
