@@ -965,8 +965,12 @@ fn activity_bar_accessible_checked_tracks_active_panel_and_sidebar() {
     assert!(!checked("AppWindow::settings-panel-btn"));
 
     find_by_id(&h.ui, "AppWindow::settings-panel-btn").invoke_accessible_default_action();
-    assert!(!checked("AppWindow::keys-panel-btn"));
+    assert!(
+        checked("AppWindow::keys-panel-btn"),
+        "opening Settings overlay must preserve the active Credentials side panel"
+    );
     assert!(checked("AppWindow::settings-panel-btn"));
+    assert!(h.ui.get_settings_page_open());
 
     let toggle = find_by_id(&h.ui, "AppWindow::sidebar-toggle-btn");
     assert!(!checked("AppWindow::sidebar-toggle-btn"));
@@ -987,6 +991,14 @@ fn activity_bar_accessible_checked_tracks_active_panel_and_sidebar() {
     );
     assert!(!checked("AppWindow::connections-panel-btn"));
     assert!(!checked("AppWindow::keys-panel-btn"));
+    assert!(
+        checked("AppWindow::settings-panel-btn"),
+        "Settings overlay remains active even when the side panel is collapsed"
+    );
+
+    // Toggling the Settings button again closes the overlay.
+    find_by_id(&h.ui, "AppWindow::settings-panel-btn").invoke_accessible_default_action();
+    assert!(!h.ui.get_settings_page_open());
     assert!(!checked("AppWindow::settings-panel-btn"));
 
     // Clicking a panel button while collapsed expands the sidebar to that panel.

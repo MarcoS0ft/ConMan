@@ -38,6 +38,12 @@ fn settings_suite() {
     build_identity_is_exposed();
     #[cfg(feature = "agent-mode")]
     agent_mode_section_toggles_persist();
+    settings_overlay_open_close_and_navigation_mutual_exclusion();
+    legacy_active_panel_2_migrates_to_connections_plus_settings_page();
+    settings_search_filters_rows_clears_and_section_anchors_jump();
+    palette_settings_deep_links_and_quick_theme_toggles_apply_and_persist();
+    settings_editable_focus_teardown_and_palette_escape_over_settings();
+    terminal_and_rdp_ctrl_comma_and_escape_have_zero_key_leakage();
 }
 
 fn platform_shell_placeholders_are_truthful() {
@@ -235,42 +241,64 @@ fn settings_body_scrolls_beneath_fixed_header() {
     }
 }
 
-/// The Settings `ScrollView` is vertical-only in practice at both
-/// supported sidebar boundaries. This drives its real wheel route in both
-/// horizontal directions and checks the dense controls that previously set an
-/// oversized intrinsic content width.
+/// The Settings `ScrollView` is vertical-only across both standard (`1280x760`
+/// two-column rail) and compact (`520x400` single-column, sidebar collapsed and
+/// expanded) window geometries. This drives its real wheel route in both
+/// horizontal directions and verifies zero horizontal overflow.
 fn settings_content_does_not_scroll_horizontally() {
-    for sidebar_width in [252, 180] {
+    let cases = [
+        (1280.0_f32, 760.0_f32, 252, false, true, "wide"),
+        (520.0_f32, 400.0_f32, 252, true, false, "wide"),
+        (520.0_f32, 400.0_f32, 252, false, false, "narrow"),
+    ];
+    for (win_w, win_h, sidebar_width, sidebar_collapsed, expect_rail, control_suffix) in cases {
         let (h, _repo, _provider) = harness();
         h.ui.window()
-            .set_size(slint::LogicalSize::new(900.0, 600.0));
+            .set_size(slint::LogicalSize::new(win_w, win_h));
         h.ui.set_sidebar_width(sidebar_width);
+        h.ui.set_sidebar_collapsed(sidebar_collapsed);
         open_settings(&h);
         pump_ticks(1);
 
         let panel = find_singleton(&h.ui, "SettingsPanel");
         let scroll = find_by_id(&h.ui, "SettingsPanel::settings-scroll");
+        let has_rail =
+            ElementHandle::find_by_element_id(&h.ui, "SettingsPanel::settings-section-rail")
+                .next()
+                .is_some();
+        assert_eq!(
+            has_rail, expect_rail,
+            "section rail visibility mismatch at {win_w}x{win_h} (collapsed={sidebar_collapsed})"
+        );
         assert!(
-            (panel.size().width - sidebar_width as f32).abs() <= 0.5,
-            "SettingsPanel width must follow the {sidebar_width}px sidebar boundary, got {}",
+            panel.size().width > 0.0 && panel.size().width <= win_w,
+            "SettingsPanel must fill session-area at {win_w}x{win_h}, got {}",
             panel.size().width
         );
 
-        let control_suffix = if sidebar_width < 220 {
-            "narrow"
-        } else {
-            "wide"
+        let scroll_to_find = |id: &str| -> ElementHandle {
+            for _ in 0..10 {
+                if let Some(found) = ElementHandle::find_by_element_id(&h.ui, id).next() {
+                    return found;
+                }
+                scroll.scroll(0.0, -120.0);
+                pump_ticks(1);
+            }
+            panic!("{id} must be vertically reachable at {win_w}x{win_h}");
         };
+
         for id in [
             format!("SettingsPanel::settings-theme-control-{control_suffix}"),
-            format!("SettingsPanel::settings-density-control-{control_suffix}"),
             "SettingsPanel::settings-accent-picker".to_owned(),
+            format!("SettingsPanel::settings-density-control-{control_suffix}"),
             "SettingsPanel::terminal-font-family-combo".to_owned(),
         ] {
-            let element = find_by_id(&h.ui, &id);
+            let element = scroll_to_find(&id);
             assert_horizontally_contained(&element, &scroll, sidebar_width, &id);
         }
 
+        scroll.scroll(0.0, 10_000.0);
+        pump_ticks(1);
         let anchor = find_by_id(&h.ui, "SettingsPanel::settings-accent-picker");
         let initial_x = anchor.absolute_position().x;
         scroll.scroll(-10_000.0, 0.0);
@@ -286,21 +314,18 @@ fn settings_content_does_not_scroll_horizontally() {
         assert_eq!(
             [initial_x, after_right, after_left],
             [initial_x; 3],
-            "real horizontal scrolling must not move Settings content at {sidebar_width}px"
+            "real horizontal scrolling must not move Settings content at {win_w}x{win_h}"
         );
 
-        // Exercise the stacked/elided shortcut rows at the other end of the
-        // same real scroll boundary. Only viewport-resident Slint elements are
-        // present in the testing tree, so geometry is checked after scrolling.
         scroll.scroll(0.0, -10_000.0);
         pump_ticks(1);
-        for id in [
-            "SettingsPanel::settings-global-shortcuts-header",
+        let ctrl_k = find_by_id(&h.ui, "SettingsPanel::global-ctrl-k-shortcut");
+        assert_horizontally_contained(
+            &ctrl_k,
+            &scroll,
+            sidebar_width,
             "SettingsPanel::global-ctrl-k-shortcut",
-        ] {
-            let element = find_by_id(&h.ui, id);
-            assert_horizontally_contained(&element, &scroll, sidebar_width, id);
-        }
+        );
         for id in [
             format!("ShortcutRow::shortcut-key-badge-{control_suffix}"),
             format!("ShortcutRow::shortcut-action-{control_suffix}"),
@@ -308,12 +333,32 @@ fn settings_content_does_not_scroll_horizontally() {
             let elements: Vec<_> = ElementHandle::find_by_element_id(&h.ui, &id).collect();
             assert!(
                 !elements.is_empty(),
-                "at least one {id} must be viewport-resident at {sidebar_width}px"
+                "at least one {id} must be viewport-resident at {win_w}x{win_h}"
             );
             for element in elements {
                 assert_horizontally_contained(&element, &scroll, sidebar_width, &id);
             }
         }
+        let global_hdr = (0..6)
+            .find_map(|_| {
+                let found = ElementHandle::find_by_element_id(
+                    &h.ui,
+                    "SettingsPanel::settings-global-shortcuts-header",
+                )
+                .next();
+                if found.is_none() {
+                    scroll.scroll(0.0, 100.0);
+                    pump_ticks(1);
+                }
+                found
+            })
+            .expect("settings-global-shortcuts-header must be reachable");
+        assert_horizontally_contained(
+            &global_hdr,
+            &scroll,
+            sidebar_width,
+            "SettingsPanel::settings-global-shortcuts-header",
+        );
     }
 }
 
@@ -347,16 +392,19 @@ fn open_settings(h: &cm_ui::TestHarness) {
     row.invoke_accessible_default_action();
 }
 
-/// Just proves the palette route reaches the Settings panel (`active-panel`
-/// == 2, per `app.slint`'s activity-bar indexing) before the more specific
-/// scenarios below drive its controls.
+/// Proves the palette route opens the full-page Settings overlay while
+/// keeping the side panel on Connections (`active-panel == 0`).
 fn open_settings_panel() {
     let (h, _repo, _provider) = harness();
     open_settings(&h);
+    assert!(
+        h.ui.get_settings_page_open(),
+        "palette must open the Settings page overlay"
+    );
     assert_eq!(
         h.ui.get_active_panel(),
-        2,
-        "palette must switch to Settings"
+        0,
+        "opening Settings must leave the side panel on Connections"
     );
     find_singleton(&h.ui, "SettingsPanel");
 }
@@ -712,4 +760,503 @@ fn scroll_until_element(
         pump_ticks(1);
     }
     panic!("{element_id} must be reachable through the Settings scroll viewport");
+}
+
+fn dispatch_ctrl_comma(ui: &cm_ui::AppWindow) {
+    use slint::platform::{Key, WindowEvent};
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: ",".into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: ",".into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+}
+
+fn dispatch_key_pair(ui: &cm_ui::AppWindow, key: slint::platform::Key) {
+    use slint::platform::WindowEvent;
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+}
+
+fn settings_overlay_open_close_and_navigation_mutual_exclusion() {
+    // 1. Opening Settings over Home keeps Launchpad underneath and preserves
+    // active-panel; closing via gear, Esc, Ctrl+, or Close button reveals Home.
+    let (h, _repo, _provider) = support::harness_with(false);
+    assert!(h.ui.get_launchpad_open());
+    assert!(!h.ui.get_settings_page_open());
+
+    // Switch side panel to Credentials (1), then toggle Settings via gear.
+    find_by_id(&h.ui, "AppWindow::keys-panel-btn").invoke_accessible_default_action();
+    assert_eq!(h.ui.get_active_panel(), 1);
+    find_by_id(&h.ui, "AppWindow::settings-panel-btn").invoke_accessible_default_action();
+    assert!(h.ui.get_settings_page_open());
+    assert!(
+        h.ui.get_launchpad_open(),
+        "Home must stay mounted underneath"
+    );
+    assert_eq!(
+        h.ui.get_active_panel(),
+        1,
+        "side panel must remain Credentials"
+    );
+
+    // Close via Close settings button.
+    find_by_id(&h.ui, "SettingsPanel::settings-close-btn").invoke_accessible_default_action();
+    assert!(!h.ui.get_settings_page_open());
+    assert!(h.ui.get_launchpad_open());
+
+    // Open via global Ctrl+, and close via Esc.
+    dispatch_ctrl_comma(&h.ui);
+    assert!(h.ui.get_settings_page_open());
+    dispatch_key_pair(&h.ui, slint::platform::Key::Escape);
+    assert!(!h.ui.get_settings_page_open());
+    assert!(h.ui.get_launchpad_open());
+
+    // Open via Ctrl+, and toggle off via Ctrl+,.
+    dispatch_ctrl_comma(&h.ui);
+    assert!(h.ui.get_settings_page_open());
+    dispatch_ctrl_comma(&h.ui);
+    assert!(!h.ui.get_settings_page_open());
+
+    // 2. Switching tabs, opening Home, or spawning a new tab dismisses Settings.
+    let (h2, _repo2, _provider2) = harness();
+    h2.ui.invoke_new_tab();
+    assert_eq!(h2.ui.get_tabs().row_count(), 2);
+    dispatch_ctrl_comma(&h2.ui);
+    assert!(h2.ui.get_settings_page_open());
+    h2.ui.invoke_request_tab_select(0);
+    assert!(
+        !h2.ui.get_settings_page_open(),
+        "selecting a tab must dismiss Settings"
+    );
+
+    dispatch_ctrl_comma(&h2.ui);
+    assert!(h2.ui.get_settings_page_open());
+    h2.ui.invoke_open_home_tab();
+    assert!(
+        !h2.ui.get_settings_page_open(),
+        "opening Home must dismiss Settings"
+    );
+    assert!(h2.ui.get_launchpad_open());
+
+    dispatch_ctrl_comma(&h2.ui);
+    assert!(h2.ui.get_settings_page_open());
+    h2.ui.invoke_new_tab();
+    assert!(
+        !h2.ui.get_settings_page_open(),
+        "spawning a new tab must dismiss Settings"
+    );
+
+    // 3. Agent-mode status badge jumps directly to Agent mode section (7).
+    h2.ui.set_agent_mode_available(true);
+    h2.ui.set_agent_mode_enabled(true);
+    h2.ui
+        .set_agent_mode_connection_details("127.0.0.1:4242".into());
+    pump_ticks(1);
+    find_by_id(&h2.ui, "AppWindow::agent-mode-badge-btn").invoke_accessible_default_action();
+    assert!(h2.ui.get_settings_page_open());
+    assert_eq!(h2.ui.get_settings_active_section(), 7);
+}
+
+fn legacy_active_panel_2_migrates_to_connections_plus_settings_page() {
+    use std::sync::Arc;
+
+    use cm_core::{AppConfigStore, AppStateRepository, AppStateService, ConnectionRepository};
+    use cm_storage::SqliteRepository;
+    use support::{MemoryConfigStore, MockSessionProvider, NullCredentialStore};
+
+    let sqlite = Arc::new(SqliteRepository::open_in_memory().expect("open in-memory repository"));
+    let app_state: Arc<dyn AppStateRepository> = sqlite.clone();
+    AppStateService::new(app_state.as_ref())
+        .save_active_panel(2)
+        .expect("seed legacy active_panel=2");
+
+    let repo: Arc<dyn ConnectionRepository> = sqlite.clone();
+    let import_repo: Arc<dyn cm_storage::AtomicImportRepository> = sqlite;
+    let config_store: Arc<dyn AppConfigStore> = Arc::new(MemoryConfigStore::default());
+    let provider = MockSessionProvider::new(support::test_terminal_staging_budget());
+
+    let h = cm_ui::build_for_test(cm_ui::AppConfig {
+        repo,
+        import_repo,
+        config_store,
+        config_path: std::path::PathBuf::from("conman.ini"),
+        app_state: app_state.clone(),
+        build_identity: cm_ui::BuildIdentity::default(),
+        secrets: Arc::new(NullCredentialStore),
+        session_provider: provider,
+        secure_clipboard_root: None,
+        activation_rx: None,
+        first_launch: true,
+        agent_mode: None,
+        update: None,
+    });
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    pump_ticks(1);
+
+    assert_eq!(
+        h.ui.get_active_panel(),
+        0,
+        "legacy active_panel=2 must migrate side panel to Connections (0)"
+    );
+    assert!(
+        h.ui.get_settings_page_open(),
+        "legacy active_panel=2 must open the Settings page overlay on startup"
+    );
+    assert_eq!(
+        AppStateService::new(app_state.as_ref())
+            .load()
+            .expect("load migrated app state")
+            .active_panel,
+        0,
+        "migrated active_panel=0 must be persisted so later reloads do not reopen Settings"
+    );
+
+    // Closing Settings and reloading config must keep Settings closed.
+    h.ui.invoke_close_settings_page();
+    assert!(!h.ui.get_settings_page_open());
+    h.ui.invoke_settings_reload_config();
+    assert!(!h.ui.get_settings_page_open());
+}
+
+fn settings_search_filters_rows_clears_and_section_anchors_jump() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    open_settings(&h);
+    pump_ticks(1);
+
+    let search = find_by_id(&h.ui, "SettingsPanel::settings-search-input");
+    // Filter by helper/label keywords: "host key" hides Appearance and shows Security.
+    search.set_accessible_value("host key");
+    h.ui.invoke_settings_search_edited("host key".into());
+    pump_ticks(1);
+    assert!(
+        ElementHandle::find_by_element_id(&h.ui, "SettingsPanel::settings-theme-control-wide")
+            .next()
+            .is_none(),
+        "Appearance theme row must be filtered out for 'host key'"
+    );
+    assert!(
+        ElementHandle::find_by_element_id(&h.ui, "SettingsPanel::settings-auto-accept-ssh-check")
+            .next()
+            .is_some(),
+        "Security SSH host key checkbox must match 'host key'"
+    );
+
+    // Unmatched query renders the EmptyState.
+    search.set_accessible_value("zzzz-no-match");
+    h.ui.invoke_settings_search_edited("zzzz-no-match".into());
+    pump_ticks(1);
+    assert!(
+        ElementHandle::find_by_element_id(&h.ui, "SettingsPanel::settings-empty-state")
+            .next()
+            .is_some(),
+        "unmatched search must display empty state"
+    );
+
+    // Clear button restores controls.
+    find_by_id(&h.ui, "SettingsPanel::settings-search-clear-btn")
+        .invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_settings_search_query().as_str(), "");
+    assert!(
+        ElementHandle::find_by_element_id(&h.ui, "SettingsPanel::settings-theme-control-wide")
+            .next()
+            .is_some()
+    );
+
+    // Clicking a left-rail section anchor clears any active search and jumps to that section.
+    h.ui.set_settings_search_query("padding".into());
+    h.ui.invoke_settings_search_edited("padding".into());
+    pump_ticks(1);
+    let panel = find_singleton(&h.ui, "SettingsPanel");
+    find_descendant_by_label(&panel, "Section: Rendering").invoke_accessible_default_action();
+    pump_ticks(2);
+    assert_eq!(h.ui.get_settings_search_query().as_str(), "");
+    assert_eq!(h.ui.get_settings_active_section(), 6);
+    assert!(
+        ElementHandle::find_by_element_id(&h.ui, "SettingsPanel::settings-renderer-control-wide")
+            .next()
+            .is_some(),
+        "jumping to Section: Rendering must scroll Rendering into the viewport"
+    );
+}
+
+fn palette_settings_deep_links_and_quick_theme_toggles_apply_and_persist() {
+    use cm_core::{SettingsService, TerminalTheme, ThemeMode};
+
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+
+    // 1. Quick theme toggle: Theme: Light applies & persists without opening Settings.
+    find_by_id(&h.ui, "AppWindow::palette-badge-btn").invoke_accessible_default_action();
+    let input = find_by_id(&h.ui, "CommandPalette::input");
+    input.set_accessible_value("theme light");
+    let palette = find_singleton(&h.ui, "CommandPalette");
+    find_descendant_by_label(
+        &palette,
+        "Theme: Light — Switch application chrome to light mode",
+    )
+    .invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(!h.ui.get_dark_mode(), "Theme: Light must clear dark-mode");
+    assert!(!h.ui.get_settings_page_open());
+    assert_eq!(
+        SettingsService::new(h.config_store.as_ref())
+            .load()
+            .expect("load theme")
+            .theme,
+        ThemeMode::Light
+    );
+
+    // 2. Quick terminal theme toggle: Terminal theme: Light applies & persists.
+    find_by_id(&h.ui, "AppWindow::palette-badge-btn").invoke_accessible_default_action();
+    let input = find_by_id(&h.ui, "CommandPalette::input");
+    input.set_accessible_value("terminal theme light");
+    let palette = find_singleton(&h.ui, "CommandPalette");
+    find_descendant_by_label(
+        &palette,
+        "Terminal theme: Light — Use the light terminal palette across all terminals",
+    )
+    .invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_settings_terminal_theme(), 1);
+    assert_eq!(
+        SettingsService::new(h.config_store.as_ref())
+            .load()
+            .expect("load terminal theme")
+            .terminal_theme,
+        TerminalTheme::Light
+    );
+
+    // 3. SETTINGS deep-link by keyword ("settings host key") opens Settings at Security (5).
+    find_by_id(&h.ui, "AppWindow::palette-badge-btn").invoke_accessible_default_action();
+    let input = find_by_id(&h.ui, "CommandPalette::input");
+    input.set_accessible_value("settings host key");
+    let palette = find_singleton(&h.ui, "CommandPalette");
+    find_descendant_by_label(
+        &palette,
+        "Settings: Security — SSH host key and RDP certificate trust policies",
+    )
+    .invoke_accessible_default_action();
+    pump_ticks(2);
+    assert!(h.ui.get_settings_page_open());
+    assert_eq!(h.ui.get_settings_active_section(), 5);
+}
+
+fn settings_editable_focus_teardown_and_palette_escape_over_settings() {
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+
+    let (h, _repo, _provider) = harness();
+    h.ui.invoke_new_tab();
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(h.ui.get_active_tab(), 1);
+
+    // Open Settings and focus the Search LineEdit so EditableFocus is active.
+    dispatch_ctrl_comma(&h.ui);
+    assert!(h.ui.get_settings_page_open());
+    find_by_id(&h.ui, "SettingsPanel::settings-search-input")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(
+        h.ui.get_editable_focus_active(),
+        "focusing Search settings must activate EditableFocus"
+    );
+
+    // Open Ctrl+K over Settings, then press Esc: closes ONLY Ctrl+K, Settings stays open.
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "k".into() });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: "k".into() });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    assert!(h.ui.get_palette_open());
+    assert!(h.ui.get_settings_page_open());
+    dispatch_key_pair(&h.ui, Key::Escape);
+    assert!(!h.ui.get_palette_open());
+    assert!(
+        h.ui.get_settings_page_open(),
+        "Esc inside Ctrl+K over Settings must close only Ctrl+K"
+    );
+
+    // Now close Settings via Esc: EditableFocus must cleanly return to false so
+    // Ctrl+Tab still switches tabs afterward.
+    dispatch_key_pair(&h.ui, Key::Escape);
+    pump_ticks(2);
+    assert!(!h.ui.get_settings_page_open());
+    assert!(
+        !h.ui.get_editable_focus_active(),
+        "closing Settings must never strand EditableFocus.owner-count > 0"
+    );
+
+    // Ctrl+Tab switches tab cleanly proving EditableFocus is unstranded.
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Tab.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Tab.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    pump_ticks(2);
+    assert_eq!(
+        h.ui.get_active_tab(),
+        0,
+        "Ctrl+Tab must switch tabs cleanly"
+    );
+}
+
+fn terminal_and_rdp_ctrl_comma_and_escape_have_zero_key_leakage() {
+    use cm_core::RdpInputEvent;
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+
+    const MOD_CTRL: i32 = 1;
+
+    // ── Part A: Terminal surface direct callbacks + blocking modal guard ────
+    let (h, _repo, provider) = harness();
+    let before_term = provider.terminal_key_input_count();
+
+    // Blocking modal suppresses Ctrl+, on both Terminal callback and global shortcuts.
+    h.ui.set_host_key_open(true);
+    assert!(h.ui.get_blocking_modal_open());
+    h.ui.invoke_key_input(",".into(), 0, MOD_CTRL);
+    dispatch_ctrl_comma(&h.ui);
+    assert!(
+        !h.ui.get_settings_page_open(),
+        "blocking modal must suppress Ctrl+,"
+    );
+    assert_eq!(provider.terminal_key_input_count(), before_term);
+    h.ui.set_host_key_open(false);
+    assert!(!h.ui.get_blocking_modal_open());
+
+    // Direct Terminal Ctrl+, opens Settings and emits 0 terminal bytes.
+    h.ui.invoke_key_input(",".into(), 0, MOD_CTRL);
+    assert!(h.ui.get_settings_page_open());
+    assert_eq!(provider.terminal_key_input_count(), before_term);
+
+    // Printable keys while Settings is open emit 0 terminal bytes.
+    h.ui.invoke_key_input("x".into(), 0, 0);
+    assert_eq!(provider.terminal_key_input_count(), before_term);
+
+    // Direct Escape closes Settings and emits 0 terminal bytes.
+    h.ui.invoke_key_input("".into(), 4, 0);
+    assert!(!h.ui.get_settings_page_open());
+    assert_eq!(provider.terminal_key_input_count(), before_term);
+
+    // ── Part B: RDP surface direct callbacks + 3-latch window key release ───
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1); // RDP
+    h.ui.set_qc_host("rdp-settings-leak.example.invalid".into());
+    h.ui.set_qc_username("operator".into());
+    h.ui.set_qc_secret("synthetic-password".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(1);
+    assert_eq!(provider.rdp_connect_count(), 1);
+
+    // Direct RDP path: hold Ctrl, then press Ctrl+, -> releases held Ctrl,
+    // opens Settings, emits ZERO 0x33 KeyDown or KeyUp PDUs.
+    h.ui.invoke_rdp_key_down("".into(), 29, MOD_CTRL);
+    let rdp_before_comma = provider.rdp_keyboard_events().len();
+    h.ui.invoke_rdp_key_down(",".into(), 0, MOD_CTRL);
+    assert!(h.ui.get_settings_page_open());
+    let after_open = provider.rdp_keyboard_events();
+    assert!(
+        after_open[rdp_before_comma..].iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyUp {
+                scancode: 0x1D,
+                extended: false
+            }
+        )),
+        "Ctrl+, from RDP must release held Ctrl modifier"
+    );
+    assert!(
+        !after_open[rdp_before_comma..].iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyDown { scancode: 0x33, .. }
+                | RdpInputEvent::KeyUp { scancode: 0x33, .. }
+        )),
+        "Ctrl+, must never emit comma (0x33) KeyDown/KeyUp PDUs to RDP"
+    );
+
+    // Comma KeyUp after opening Settings must be suppressed (zero 0x33 KeyUp).
+    let rdp_before_comma_up = provider.rdp_keyboard_events().len();
+    h.ui.invoke_rdp_key_up(",".into(), 0, MOD_CTRL);
+    assert_eq!(
+        provider.rdp_keyboard_events().len(),
+        rdp_before_comma_up,
+        "comma KeyUp after Ctrl+, must be suppressed"
+    );
+
+    // Direct Escape closes Settings; even after pumping past the 1ms focus-return
+    // timer, Escape KeyUp must emit ZERO 0x01 KeyUp PDUs to RDP.
+    let rdp_before_esc = provider.rdp_keyboard_events().len();
+    h.ui.invoke_rdp_key_down("".into(), 4, 0);
+    assert!(!h.ui.get_settings_page_open());
+    pump_ticks(2); // Past 1ms defer_focus_active_session timer!
+    h.ui.invoke_rdp_key_up("".into(), 4, 0);
+    assert_eq!(
+        provider.rdp_keyboard_events().len(),
+        rdp_before_esc,
+        "Escape KeyDown and delayed KeyUp must emit zero RDP PDUs"
+    );
+
+    // Window-level 3-latch test with focused RdpSurface across BOTH release orders:
+    // Order 1: Ctrl+, opens -> Esc closes with delayed Esc KeyReleased after 1ms timer.
+    find_by_id(&h.ui, "RdpSurface::rdp-ta").mock_single_click(PointerEventButton::Left);
+    pump_ticks(1);
+    dispatch_ctrl_comma(&h.ui);
+    assert!(h.ui.get_settings_page_open());
+    let rdp_before_win_esc = provider.rdp_keyboard_events().len();
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    assert!(!h.ui.get_settings_page_open());
+    pump_ticks(2); // Focus returns to RdpSurface before finger lifts Escape!
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    assert_eq!(
+        provider.rdp_keyboard_events().len(),
+        rdp_before_win_esc,
+        "delayed Escape KeyReleased after focus handoff must not leak to RDP"
+    );
+
+    // Order 2: Open Settings, close with Ctrl+, and release Ctrl BEFORE comma after 1ms timer.
+    dispatch_ctrl_comma(&h.ui);
+    assert!(h.ui.get_settings_page_open());
+    let rdp_before_win_comma_close = provider.rdp_keyboard_events().len();
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: ",".into() });
+    assert!(!h.ui.get_settings_page_open());
+    pump_ticks(2); // Focus returns to RdpSurface while user still holds Ctrl and comma!
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: ",".into() });
+    assert_eq!(
+        provider.rdp_keyboard_events().len(),
+        rdp_before_win_comma_close,
+        "Ctrl-then-comma release after Ctrl+, close must leak zero RDP KeyUp PDUs"
+    );
 }

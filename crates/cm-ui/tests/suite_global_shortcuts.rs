@@ -37,6 +37,14 @@ fn ctrl_k_is_global_across_settings_and_rdp_focus() {
     assert_eq!(settings.ui.get_palette_query().as_str(), "open settings");
     assert_eq!(settings.ui.get_settings_shell_path(), shell_path_before);
     dismiss_palette_with_escape(&settings.ui);
+    assert!(
+        settings.ui.get_settings_page_open(),
+        "Escape inside CommandPalette over Settings must keep Settings open"
+    );
+    // Close the Settings overlay before clicking the terminal surface beneath it.
+    dispatch_key_pair(&settings.ui, Key::Escape);
+    assert!(!settings.ui.get_settings_page_open());
+    pump_ticks(1);
 
     // The same contract must hold when the terminal surface owned focus.
     // Return is captured by the palette and dispatches its selected action;
@@ -109,7 +117,7 @@ fn ctrl_k_is_global_across_settings_and_rdp_focus() {
     );
     focus_element_without_advancing_session_timer(
         &settings.ui,
-        &find_by_id(&settings.ui, "SettingsPanel::settings-shell-path-field"),
+        &find_by_id(&settings.ui, "AppWindow::conn-filter-field"),
     );
     assert!(
         provider.rdp_keyboard_events().iter().any(|event| matches!(
@@ -130,12 +138,18 @@ fn ctrl_k_is_global_across_settings_and_rdp_focus() {
     assert_eq!(settings.ui.get_palette_query().as_str(), "open settings");
     dispatch_key_pair(&settings.ui, Key::Return);
     assert!(!settings.ui.get_palette_open());
-    assert_eq!(settings.ui.get_active_panel(), 2);
+    assert!(settings.ui.get_settings_page_open());
+    assert_eq!(settings.ui.get_active_panel(), 0);
     assert_eq!(
         provider.rdp_keyboard_events().len(),
         before_palette_keys,
         "palette text/Return must not leak to the RDP destination"
     );
+
+    // Dismiss Settings overlay before returning to RDP focus.
+    dispatch_key_pair(&settings.ui, Key::Escape);
+    assert!(!settings.ui.get_settings_page_open());
+    pump_ticks(1);
 
     focus_rdp_without_advancing_session_timer(&settings.ui);
     dispatch_ctrl_k(&settings.ui);

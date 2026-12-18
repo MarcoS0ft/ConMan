@@ -142,6 +142,88 @@ fn all_interactive_elements_and_dialogs_are_labeled() {
     );
 }
 
+#[test]
+fn settings_page_overlay_elements_are_labeled_at_standard_and_compact_sizes() {
+    use slint::ComponentHandle;
+
+    i_slint_backend_testing::init_no_event_loop();
+
+    let app = cm_ui::AppWindow::new().expect("AppWindow::new() failed");
+    app.set_native_settings_available(true);
+    app.set_agent_mode_available(true);
+    app.set_settings_page_open(true);
+
+    let must_label = roles_requiring_label();
+    let shared_interactive = known_shared_interactive_types();
+    let allowlist = allowlisted_ids();
+    assert!(
+        allowlist.is_empty(),
+        "Settings page must add zero a11y allowlist entries"
+    );
+
+    for (w, h, label) in [
+        (1280.0_f32, 760.0_f32, "1280x760"),
+        (520.0, 400.0, "520x400"),
+    ] {
+        app.window().set_size(slint::LogicalSize::new(w, h));
+        let mut violations: Vec<String> = Vec::new();
+        let mut saw_settings_panel = false;
+
+        app.root_element().visit_descendants(|elem: ElementHandle| {
+            if elem.type_name().as_deref() == Some("SettingsPanel") {
+                saw_settings_panel = true;
+            }
+            let id = elem.id().map(|s| s.to_string());
+            let id_str = id.as_deref().unwrap_or("<no id>");
+
+            if allowlist.contains(id_str) {
+                return ControlFlow::<()>::Continue(());
+            }
+
+            if let Some(role) = elem.accessible_role()
+                && must_label.contains(&role)
+            {
+                let label_empty = match elem.accessible_label() {
+                    Some(l) => l.is_empty(),
+                    None => true,
+                };
+                if label_empty {
+                    violations.push(format!(
+                        "[{label}] unlabeled element: id={id_str} role={role:?} type={:?}",
+                        elem.type_name().map(|t| t.to_string())
+                    ));
+                }
+            }
+
+            let type_name = elem.type_name().map(|t| t.to_string());
+            let inherits_shared = type_name
+                .as_deref()
+                .is_some_and(|t| shared_interactive.contains(t))
+                || elem
+                    .bases()
+                    .is_some_and(|mut bases| bases.any(|b| shared_interactive.contains(b.as_str())));
+            if inherits_shared && elem.accessible_role().is_none() {
+                violations.push(format!(
+                    "[{label}] shared interactive component with no accessible-role: id={id_str} type={type_name:?}"
+                ));
+            }
+
+            ControlFlow::Continue(())
+        });
+
+        assert!(
+            saw_settings_panel,
+            "SettingsPanel must be mounted at {label}"
+        );
+        assert!(
+            violations.is_empty(),
+            "Settings page a11y audit found {} violation(s) at {label}:\n{}",
+            violations.len(),
+            violations.join("\n")
+        );
+    }
+}
+
 /// Password `FormField`s must not leak cleartext through
 /// `accessible-value` (or any sibling accessibility sink) to introspection.
 ///
