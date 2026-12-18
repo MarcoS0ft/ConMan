@@ -15,9 +15,9 @@ use cm_core::application::{
     UnknownOutcomeReason, WorkspaceDto, WorkspaceMutation, WorkspaceRevision,
 };
 use cm_core::{
-    AccentColor, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential,
-    CredentialFolder, CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose,
-    CredentialRef, CredentialSource, Density, Group, GroupId, Key as CoreKey,
+    AccentColor, ColorLabel, Connection, ConnectionId, ConnectionKind, ConnectionSettings,
+    Credential, CredentialFolder, CredentialFolderId, CredentialId, CredentialKind,
+    CredentialPurpose, CredentialRef, CredentialSource, Density, Group, GroupId, Key as CoreKey,
     KeyEvent as CoreKeyEvent, KeyModifiers as CoreKeyModifiers, LocalSettings,
     MAX_WORKSPACE_RECOVERY_REFS, MouseAction as CoreMouseAction, MouseButton as CoreMouseButton,
     MouseEvent as CoreMouseEvent, RdpInputEvent as CoreRdpInputEvent,
@@ -26,15 +26,15 @@ use cm_core::{
 };
 use cm_web_protocol::{
     AccentColorDto, AppFieldDto, AuthenticatedDto, BootstrapResultDto, BuildId, BundledFontDto,
-    CanonicalUuid, CapabilityDto, CommandDto, CommandEnvelope, ConnectionDto, ConnectionKindDto,
-    ConnectionSettingsDto, ControlStateDto, CredentialDto, CredentialFolderDto, CredentialKindDto,
-    CredentialRefDto, CredentialSecretIntentDto, CredentialSourceDto, DecimalI64, DecimalU64,
-    DensityDto, ErrorDetailsDto, ErrorDto, GatewayPreferencesDto, GroupDto, InlineCredentialDto,
-    InlineSecretIntentDto, LocalSettingsDto, MutationOutcomeDto, MutationResultDto, ProtocolError,
-    QuickConnectAuthDto, QuickConnectTargetDto, RequiredNullable, ResultDto, SecretChangeDto,
-    SecretOwnerDto, SecretPurposeDto, SshAuthMethodDto, SshSettingsDto, TerminalThemeDto,
-    ThemeModeDto, WireErrorCode, WorkspaceDto as WireWorkspaceDto, WorkspaceSnapshotPayload,
-    validate_command_authority,
+    CanonicalUuid, CapabilityDto, ColorLabelDto, CommandDto, CommandEnvelope, ConnectionDto,
+    ConnectionKindDto, ConnectionSettingsDto, ControlStateDto, CredentialDto, CredentialFolderDto,
+    CredentialKindDto, CredentialRefDto, CredentialSecretIntentDto, CredentialSourceDto,
+    DecimalI64, DecimalU64, DensityDto, ErrorDetailsDto, ErrorDto, GatewayPreferencesDto, GroupDto,
+    InlineCredentialDto, InlineSecretIntentDto, LocalSettingsDto, MutationOutcomeDto,
+    MutationResultDto, ProtocolError, QuickConnectAuthDto, QuickConnectTargetDto, RequiredNullable,
+    ResultDto, SecretChangeDto, SecretOwnerDto, SecretPurposeDto, SshAuthMethodDto, SshSettingsDto,
+    TerminalThemeDto, ThemeModeDto, WireErrorCode, WorkspaceDto as WireWorkspaceDto,
+    WorkspaceSnapshotPayload, validate_command_authority,
 };
 use uuid::Uuid;
 
@@ -767,6 +767,7 @@ fn map_connection(value: ConnectionDto) -> Result<Connection, MappingError> {
         .0
         .map(map_credential_source)
         .transpose()?;
+    let color = value.color.0.map(color_label_from_wire);
     Connection::new(
         ConnectionId::new(value.id.0),
         value.group_id.0.map(|id| GroupId::new(id.0)),
@@ -778,11 +779,38 @@ fn map_connection(value: ConnectionDto) -> Result<Connection, MappingError> {
         value.created_at.0,
         value.updated_at.0,
     )
+    .map(|connection| connection.with_color(color))
     .map_err(|_| {
         MappingError::Application(AppError::Validation {
             field: AppField::Settings,
         })
     })
+}
+
+fn color_label_from_wire(value: ColorLabelDto) -> ColorLabel {
+    match value {
+        ColorLabelDto::Red => ColorLabel::Red,
+        ColorLabelDto::Orange => ColorLabel::Orange,
+        ColorLabelDto::Yellow => ColorLabel::Yellow,
+        ColorLabelDto::Green => ColorLabel::Green,
+        ColorLabelDto::Teal => ColorLabel::Teal,
+        ColorLabelDto::Blue => ColorLabel::Blue,
+        ColorLabelDto::Purple => ColorLabel::Purple,
+        ColorLabelDto::Gray => ColorLabel::Gray,
+    }
+}
+
+fn color_label_to_wire(value: ColorLabel) -> ColorLabelDto {
+    match value {
+        ColorLabel::Red => ColorLabelDto::Red,
+        ColorLabel::Orange => ColorLabelDto::Orange,
+        ColorLabel::Yellow => ColorLabelDto::Yellow,
+        ColorLabel::Green => ColorLabelDto::Green,
+        ColorLabel::Teal => ColorLabelDto::Teal,
+        ColorLabel::Blue => ColorLabelDto::Blue,
+        ColorLabel::Purple => ColorLabelDto::Purple,
+        ColorLabel::Gray => ColorLabelDto::Gray,
+    }
 }
 
 fn map_credential_source(value: CredentialSourceDto) -> Result<CredentialSource, MappingError> {
@@ -825,6 +853,7 @@ fn map_group(value: GroupDto) -> Group {
         name: value.name,
         sort: value.sort.0,
         default_credential: value.default_credential.0.map(|id| CredentialId::new(id.0)),
+        color: value.color.0.map(color_label_from_wire),
     }
 }
 
@@ -1574,6 +1603,7 @@ fn map_connection_to_wire(value: Connection) -> Result<ConnectionDto, MappingErr
         kind: connection_kind_to_wire(value.kind),
         settings,
         credential_source: RequiredNullable(value.credential_source.map(credential_source_to_wire)),
+        color: RequiredNullable(value.color.map(color_label_to_wire)),
         sort: DecimalI64(value.sort),
         created_at: DecimalI64(value.created_at),
         updated_at: DecimalI64(value.updated_at),
@@ -1637,6 +1667,7 @@ fn map_group_to_wire(value: Group) -> GroupDto {
         default_credential: RequiredNullable(
             value.default_credential.map(|id| DecimalI64(id.get())),
         ),
+        color: RequiredNullable(value.color.map(color_label_to_wire)),
     }
 }
 
@@ -2330,6 +2361,7 @@ mod tests {
                     name: "group".to_owned(),
                     sort: DecimalI64(0),
                     default_credential: RequiredNullable(None),
+                    color: RequiredNullable(None),
                 },
             },
         });
@@ -2364,6 +2396,7 @@ mod tests {
             name: "wire group".to_string(),
             sort: DecimalI64(2),
             default_credential: RequiredNullable(None),
+            color: RequiredNullable(None),
         }
     }
 
@@ -3035,6 +3068,7 @@ mod tests {
                         auth_method: SshAuthMethodDto::Agent {},
                     }),
                     credential_source: RequiredNullable(None),
+                    color: RequiredNullable(None),
                     sort: DecimalI64(0),
                     created_at: DecimalI64(0),
                     updated_at: DecimalI64(0),
@@ -3076,6 +3110,7 @@ mod tests {
                         auth_method: SshAuthMethodDto::KeyboardInteractive {},
                     }),
                     credential_source: RequiredNullable(Some(CredentialSourceDto::Prompt)),
+                    color: RequiredNullable(None),
                     sort: DecimalI64(0),
                     created_at: DecimalI64(0),
                     updated_at: DecimalI64(0),
@@ -3115,6 +3150,7 @@ mod tests {
                     kind: ConnectionKindDto::Local,
                     settings: ConnectionSettingsDto::Local(LocalSettingsDto {}),
                     credential_source: RequiredNullable(None),
+                    color: RequiredNullable(None),
                     sort: DecimalI64(0),
                     created_at: DecimalI64(0),
                     updated_at: DecimalI64(0),
@@ -3222,6 +3258,7 @@ mod tests {
                     name: "actual".to_string(),
                     sort: 0,
                     default_credential: None,
+                    color: None,
                 }],
                 credentials: Vec::new(),
                 credential_folders: Vec::new(),
@@ -3607,6 +3644,7 @@ mod tests {
                     kind: ConnectionKind::LocalTerminal,
                     settings: ConnectionSettings::Local(LocalSettings::default()),
                     credential_source: None,
+                    color: None,
                     sort: 0,
                     created_at: 1,
                     updated_at: 1,
@@ -3683,5 +3721,121 @@ mod tests {
         assert_eq!(error.retry, error.code.retry_hint());
         assert_eq!(error.details.0, None);
         error.validate().unwrap();
+    }
+
+    #[test]
+    fn connection_and_group_color_round_trip_through_gateway_wire_mapping() {
+        for label in ColorLabel::ALL {
+            let wire_label = color_label_to_wire(label);
+            assert_eq!(color_label_from_wire(wire_label), label);
+
+            // Command path: UpsertGroup
+            let mut group = group_dto();
+            group.color = RequiredNullable(Some(wire_label));
+            let mapped_group_cmd = map_command(
+                envelope(CommandDto::Mutate {
+                    operation: cm_web_protocol::WorkspaceMutationDto::UpsertGroup { value: group },
+                }),
+                context(ControlStateDto::ControlledByThisBrowser),
+            )
+            .expect("colored group command maps");
+            let AppCommand::Mutate {
+                operation: WorkspaceMutation::UpsertGroup { value: core_group },
+                ..
+            } = mapped_group_cmd.command
+            else {
+                panic!("expected UpsertGroup");
+            };
+            assert_eq!(core_group.color, Some(label));
+
+            // Command path: UpsertConnection
+            let conn_dto = ConnectionDto {
+                id: DecimalI64(0),
+                group_id: RequiredNullable(None),
+                name: "colored".to_owned(),
+                kind: ConnectionKindDto::Local,
+                settings: ConnectionSettingsDto::Local(LocalSettingsDto {}),
+                credential_source: RequiredNullable(None),
+                color: RequiredNullable(Some(wire_label)),
+                sort: DecimalI64(0),
+                created_at: DecimalI64(0),
+                updated_at: DecimalI64(0),
+            };
+            let mapped_conn_cmd = map_command(
+                envelope(CommandDto::Mutate {
+                    operation: cm_web_protocol::WorkspaceMutationDto::UpsertConnection {
+                        value: conn_dto,
+                        secret_intent: InlineSecretIntentDto::Keep {},
+                    },
+                }),
+                context(ControlStateDto::ControlledByThisBrowser),
+            )
+            .expect("colored connection command maps");
+            let AppCommand::Mutate {
+                operation:
+                    WorkspaceMutation::UpsertConnection {
+                        value: core_conn, ..
+                    },
+                ..
+            } = mapped_conn_cmd.command
+            else {
+                panic!("expected UpsertConnection");
+            };
+            assert_eq!(core_conn.color, Some(label));
+
+            // Result path: Workspace snapshot payload preserves both explicit & None colors
+            let plain_group = Group {
+                id: GroupId::new(2),
+                parent_id: None,
+                name: "plain".to_owned(),
+                sort: 1,
+                default_credential: None,
+                color: None,
+            };
+            let plain_conn = Connection::new(
+                ConnectionId::new(2),
+                None,
+                "plain-conn".to_owned(),
+                ConnectionKind::LocalTerminal,
+                ConnectionSettings::Local(LocalSettings::default()),
+                None,
+                1,
+                0,
+                0,
+            )
+            .unwrap();
+            let mapped_result = map_result(
+                AppResult::Workspace(WorkspaceDto {
+                    revision: WorkspaceRevision(5),
+                    connections: vec![core_conn, plain_conn],
+                    groups: vec![core_group, plain_group],
+                    credentials: Vec::new(),
+                    credential_folders: Vec::new(),
+                    recovery_required: Vec::new().into_boxed_slice(),
+                }),
+                ResultContext {
+                    transfer_id: Some(uuid(99)),
+                    ..result_context(None)
+                },
+            )
+            .expect("workspace snapshot maps");
+            let MappedResult::WorkspaceTransfer { payload, .. } = mapped_result else {
+                panic!("expected workspace transfer");
+            };
+            let decoded: WorkspaceSnapshotPayload = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(
+                decoded.workspace.groups[0].color,
+                RequiredNullable(Some(wire_label))
+            );
+            assert_eq!(decoded.workspace.groups[1].color, RequiredNullable(None));
+            assert_eq!(
+                decoded.workspace.connections[0].color,
+                RequiredNullable(Some(wire_label))
+            );
+            assert_eq!(
+                decoded.workspace.connections[1].color,
+                RequiredNullable(None)
+            );
+        }
     }
 }

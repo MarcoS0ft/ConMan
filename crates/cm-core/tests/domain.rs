@@ -46,6 +46,7 @@ fn make_group(id: i64, parent_id: Option<i64>, default_credential: Option<i64>) 
         name: format!("group-{id}"),
         sort: 0,
         default_credential: default_credential.map(CredentialId::new),
+        color: None,
     }
 }
 
@@ -476,19 +477,23 @@ fn group_round_trips_through_json() {
         name: "root".to_string(),
         sort: 0,
         default_credential: Some(CredentialId::new(3)),
+        color: None,
     };
     let json = serde_json::to_string(&group).unwrap();
+    assert!(!json.contains("\"color\""));
     assert_eq!(serde_json::from_str::<Group>(&json).unwrap(), group);
 
-    // Group with no default credential.
+    // Group with no default credential, and with an explicit colour.
     let group_no_cred = Group {
         id: GroupId::new(2),
         parent_id: Some(GroupId::new(1)),
         name: "sub".to_string(),
         sort: 1,
         default_credential: None,
+        color: Some(cm_core::ColorLabel::Teal),
     };
     let json2 = serde_json::to_string(&group_no_cred).unwrap();
+    assert!(json2.contains("\"color\":\"teal\""));
     assert_eq!(
         serde_json::from_str::<Group>(&json2).unwrap(),
         group_no_cred
@@ -877,6 +882,7 @@ fn repository_is_object_safe_and_ergonomic() {
             name: "servers".to_string(),
             sort: 0,
             default_credential: None,
+            color: None,
         })
         .unwrap();
     assert_eq!(gid, GroupId::new(1));
@@ -911,4 +917,160 @@ fn repository_is_object_safe_and_ergonomic() {
 
     repo.delete_connection(cid).unwrap();
     assert!(repo.get_connection(cid).unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// ColorLabel & effective_color inheritance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn color_label_all_variants_round_trip_string_and_json() {
+    use cm_core::ColorLabel;
+
+    let expected = [
+        (ColorLabel::Red, "red"),
+        (ColorLabel::Orange, "orange"),
+        (ColorLabel::Yellow, "yellow"),
+        (ColorLabel::Green, "green"),
+        (ColorLabel::Teal, "teal"),
+        (ColorLabel::Blue, "blue"),
+        (ColorLabel::Purple, "purple"),
+        (ColorLabel::Gray, "gray"),
+    ];
+    assert_eq!(ColorLabel::ALL.len(), expected.len());
+    for (idx, (variant, text)) in expected.into_iter().enumerate() {
+        assert_eq!(ColorLabel::ALL[idx], variant);
+        assert_eq!(variant.as_str(), text);
+        assert_eq!(variant.to_string(), text);
+        assert_eq!(ColorLabel::from_str_lossy(text), Some(variant));
+        assert_eq!(text.parse::<ColorLabel>(), Ok(variant));
+        let json = serde_json::to_string(&variant).unwrap();
+        assert_eq!(json, format!("\"{text}\""));
+        assert_eq!(serde_json::from_str::<ColorLabel>(&json).unwrap(), variant);
+    }
+
+    for invalid in ["", "RED", "magenta", "grey", " red", "blue "] {
+        assert_eq!(ColorLabel::from_str_lossy(invalid), None);
+        assert!(invalid.parse::<ColorLabel>().is_err());
+        assert!(serde_json::from_str::<ColorLabel>(&format!("\"{invalid}\"")).is_err());
+    }
+}
+
+#[test]
+fn connection_and_group_color_o1_json_omission_and_builders() {
+    use cm_core::ColorLabel;
+
+    let plain = make_connection(None, None);
+    assert_eq!(plain.color, None);
+    let plain_json = serde_json::to_string(&plain).unwrap();
+    assert!(
+        !plain_json.contains("\"color\""),
+        "color: None must omit the JSON key for O1 v1 compatibility: {plain_json}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Connection>(&plain_json).unwrap(),
+        plain
+    );
+
+    let colored = plain.clone().with_color(Some(ColorLabel::Purple));
+    assert_eq!(colored.color, Some(ColorLabel::Purple));
+    let colored_json = serde_json::to_string(&colored).unwrap();
+    assert!(colored_json.contains("\"color\":\"purple\""));
+    assert_eq!(
+        serde_json::from_str::<Connection>(&colored_json).unwrap(),
+        colored
+    );
+    assert_eq!(colored.with_color(None).color, None);
+
+    let null_color_json = colored_json.replace("\"purple\"", "null");
+    assert_eq!(
+        serde_json::from_str::<Connection>(&null_color_json)
+            .unwrap()
+            .color,
+        None
+    );
+
+    let bad_color_json = colored_json.replace("\"purple\"", "\"magenta\"");
+    assert!(serde_json::from_str::<Connection>(&bad_color_json).is_err());
+
+    let g = make_group(1, None, None).with_color(Some(ColorLabel::Orange));
+    assert_eq!(g.color, Some(ColorLabel::Orange));
+    let g_json = serde_json::to_string(&g).unwrap();
+    assert!(g_json.contains("\"color\":\"orange\""));
+    assert_eq!(serde_json::from_str::<Group>(&g_json).unwrap(), g);
+    let g_cleared_json = serde_json::to_string(&g.with_color(None)).unwrap();
+    assert!(!g_cleared_json.contains("\"color\""));
+}
+
+#[test]
+fn effective_color_precedence_nesting_and_cycle_safety() {
+    use cm_core::{ColorLabel, effective_color, effective_group_color};
+
+    let grandparent = make_group(1, None, None).with_color(Some(ColorLabel::Blue));
+    let parent = make_group(2, Some(1), None);
+    let child = make_group(3, Some(2), None).with_color(Some(ColorLabel::Green));
+    let child_plain = make_group(4, Some(2), None);
+    let uncolored_root = make_group(5, None, None);
+    let groups = [grandparent, parent, child, child_plain, uncolored_root];
+
+    // 1. Explicit connection colour overrides direct and ancestor group colours.
+    let explicit = make_connection(Some(3), None).with_color(Some(ColorLabel::Red));
+    assert_eq!(effective_color(&explicit, &groups), Some(ColorLabel::Red));
+
+    // 2. Inherit from direct group.
+    let direct = make_connection(Some(3), None);
+    assert_eq!(effective_color(&direct, &groups), Some(ColorLabel::Green));
+
+    // 3. Inherit from grandparent through uncoloured intermediate groups.
+    let deep = make_connection(Some(4), None);
+    assert_eq!(effective_color(&deep, &groups), Some(ColorLabel::Blue));
+    assert_eq!(
+        effective_group_color(GroupId::new(4), &groups),
+        Some(ColorLabel::Blue)
+    );
+
+    // 4. None when neither connection nor ancestors have a colour, or root/missing group.
+    assert_eq!(
+        effective_color(&make_connection(Some(5), None), &groups),
+        None
+    );
+    assert_eq!(effective_color(&make_connection(None, None), &groups), None);
+    assert_eq!(
+        effective_color(&make_connection(Some(999), None), &groups),
+        None
+    );
+
+    // 5. Self-cycle terminates safely.
+    let self_cycle_none = [make_group(10, Some(10), None)];
+    assert_eq!(
+        effective_color(&make_connection(Some(10), None), &self_cycle_none),
+        None
+    );
+    let self_cycle_colored = [make_group(10, Some(10), None).with_color(Some(ColorLabel::Teal))];
+    assert_eq!(
+        effective_color(&make_connection(Some(10), None), &self_cycle_colored),
+        Some(ColorLabel::Teal)
+    );
+
+    // 6. Multi-node cycle terminates safely without infinite loop.
+    let cycle_none = [
+        make_group(1, Some(3), None),
+        make_group(2, Some(1), None),
+        make_group(3, Some(2), None),
+    ];
+    assert_eq!(
+        effective_color(&make_connection(Some(1), None), &cycle_none),
+        None
+    );
+
+    // Multi-node cycle where one node on the cycle carries a colour still resolves it.
+    let cycle_with_color = [
+        make_group(1, Some(2), None),
+        make_group(2, Some(3), None),
+        make_group(3, Some(1), None).with_color(Some(ColorLabel::Yellow)),
+    ];
+    assert_eq!(
+        effective_color(&make_connection(Some(1), None), &cycle_with_color),
+        Some(ColorLabel::Yellow)
+    );
 }

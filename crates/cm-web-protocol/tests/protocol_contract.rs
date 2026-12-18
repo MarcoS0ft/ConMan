@@ -647,3 +647,71 @@ fn transfer_kind_exposes_only_typed_size_policy() {
     assert_eq!(K::SecretSshKey.max_total_bytes(), 64 * 1024);
     assert_eq!(K::SecretSshPassphrase.max_total_bytes(), 64 * 1024);
 }
+
+#[test]
+fn connection_and_group_color_is_required_nullable_with_closed_labels() {
+    use cm_web_protocol::{ColorLabelDto, ConnectionDto, GroupDto, RequiredNullable};
+
+    let labels = [
+        (ColorLabelDto::Red, "red"),
+        (ColorLabelDto::Orange, "orange"),
+        (ColorLabelDto::Yellow, "yellow"),
+        (ColorLabelDto::Green, "green"),
+        (ColorLabelDto::Teal, "teal"),
+        (ColorLabelDto::Blue, "blue"),
+        (ColorLabelDto::Purple, "purple"),
+        (ColorLabelDto::Gray, "gray"),
+    ];
+
+    for (variant, name) in labels {
+        let group_json = format!(
+            r#"{{"id":"1","parent_id":null,"name":"Prod","sort":"0","default_credential":null,"color":"{name}"}}"#
+        );
+        let parsed_group: GroupDto = serde_json::from_str(&group_json).unwrap();
+        assert_eq!(parsed_group.color, RequiredNullable(Some(variant)));
+        assert_eq!(serde_json::to_string(&parsed_group).unwrap(), group_json);
+
+        let conn_json = format!(
+            r#"{{"id":"2","group_id":"1","name":"Web","kind":"local","settings":{{"type":"local","value":{{}}}},"credential_source":null,"color":"{name}","sort":"0","created_at":"0","updated_at":"0"}}"#
+        );
+        let parsed_conn: ConnectionDto = serde_json::from_str(&conn_json).unwrap();
+        assert_eq!(parsed_conn.color, RequiredNullable(Some(variant)));
+        assert_eq!(serde_json::to_string(&parsed_conn).unwrap(), conn_json);
+    }
+
+    // Explicit null is accepted.
+    let null_group = r#"{"id":"1","parent_id":null,"name":"Prod","sort":"0","default_credential":null,"color":null}"#;
+    let parsed_null_group: GroupDto = serde_json::from_str(null_group).unwrap();
+    assert_eq!(parsed_null_group.color, RequiredNullable(None));
+    assert_eq!(
+        serde_json::to_string(&parsed_null_group).unwrap(),
+        null_group
+    );
+
+    let null_conn = r#"{"id":"2","group_id":null,"name":"Web","kind":"local","settings":{"type":"local","value":{}},"credential_source":null,"color":null,"sort":"0","created_at":"0","updated_at":"0"}"#;
+    let parsed_null_conn: ConnectionDto = serde_json::from_str(null_conn).unwrap();
+    assert_eq!(parsed_null_conn.color, RequiredNullable(None));
+    assert_eq!(serde_json::to_string(&parsed_null_conn).unwrap(), null_conn);
+
+    // Missing color field is rejected (RequiredNullable).
+    assert!(
+        serde_json::from_str::<GroupDto>(
+            r#"{"id":"1","parent_id":null,"name":"Prod","sort":"0","default_credential":null}"#
+        )
+        .is_err()
+    );
+    assert!(serde_json::from_str::<ConnectionDto>(
+        r#"{"id":"2","group_id":null,"name":"Web","kind":"local","settings":{"type":"local","value":{}},"credential_source":null,"sort":"0","created_at":"0","updated_at":"0"}"#
+    )
+    .is_err());
+
+    // Unknown colour label is rejected.
+    assert!(serde_json::from_str::<GroupDto>(
+        r#"{"id":"1","parent_id":null,"name":"Prod","sort":"0","default_credential":null,"color":"magenta"}"#
+    )
+    .is_err());
+    assert!(serde_json::from_str::<ConnectionDto>(
+        r#"{"id":"2","group_id":null,"name":"Web","kind":"local","settings":{"type":"local","value":{}},"credential_source":null,"color":"magenta","sort":"0","created_at":"0","updated_at":"0"}"#
+    )
+    .is_err());
+}

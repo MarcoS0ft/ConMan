@@ -5,6 +5,84 @@ use crate::ids::{ConnectionId, CredentialId, GroupId};
 use crate::kind::ConnectionKind;
 use crate::settings::ConnectionSettings;
 
+// ColorLabel
+
+/// Named colour label for a [`Connection`] or [`Group`].
+///
+/// The UI maps each label to theme tokens (dark and light); status colours
+/// remain reserved for session status. Serialised as lowercase `snake_case`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorLabel {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Purple,
+    Gray,
+}
+
+impl ColorLabel {
+    /// All supported colour labels in canonical swatch order.
+    pub const ALL: [Self; 8] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Teal,
+        Self::Blue,
+        Self::Purple,
+        Self::Gray,
+    ];
+
+    /// Stable lowercase tag used in SQLite, JSON export, wire DTOs, and CLI.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Teal => "teal",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Gray => "gray",
+        }
+    }
+
+    /// Fail-soft parser for stored database text: unknown labels return `None`.
+    #[must_use]
+    pub fn from_str_lossy(value: &str) -> Option<Self> {
+        match value {
+            "red" => Some(Self::Red),
+            "orange" => Some(Self::Orange),
+            "yellow" => Some(Self::Yellow),
+            "green" => Some(Self::Green),
+            "teal" => Some(Self::Teal),
+            "blue" => Some(Self::Blue),
+            "purple" => Some(Self::Purple),
+            "gray" => Some(Self::Gray),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ColorLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ColorLabel {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::from_str_lossy(value).ok_or("unsupported ColorLabel value")
+    }
+}
+
 // CredentialSource
 
 /// How a [`Connection`] obtains its authentication credential.
@@ -58,6 +136,19 @@ pub struct Group {
     /// descendants unless overridden. `None` means no default (inherit from
     /// the parent group or leave unset).
     pub default_credential: Option<CredentialId>,
+    /// Optional named colour label inherited by child groups and connections
+    /// unless overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorLabel>,
+}
+
+impl Group {
+    /// Sets the optional colour label on this group.
+    #[must_use]
+    pub fn with_color(mut self, color: Option<ColorLabel>) -> Self {
+        self.color = color;
+        self
+    }
 }
 
 /// A saved connection profile. Carries kind-specific [`ConnectionSettings`]
@@ -83,6 +174,10 @@ pub struct Connection {
     /// creds, or explicitly prompt.
     #[serde(deserialize_with = "deserialize_credential_source")]
     pub credential_source: Option<CredentialSource>,
+    /// Optional named colour label. `None` inherits from the nearest ancestor
+    /// [`Group`] with a colour set (see [`effective_color`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorLabel>,
     /// Ordering among siblings.
     pub sort: i64,
     pub created_at: i64,
@@ -122,12 +217,20 @@ impl Connection {
             kind,
             settings,
             credential_source,
+            color: None,
             sort,
             created_at,
             updated_at,
         };
         conn.validate()?;
         Ok(conn)
+    }
+
+    /// Sets the optional colour label on this connection.
+    #[must_use]
+    pub fn with_color(mut self, color: Option<ColorLabel>) -> Self {
+        self.color = color;
+        self
     }
 
     /// Checks kind/settings and protocol-specific invariants. Use this to
@@ -189,6 +292,46 @@ pub fn resolve_effective_credential(conn: &Connection, groups: &[Group]) -> Opti
         current_group_id = group.parent_id;
     }
     None
+}
+
+/// Returns the effective colour label for a group, walking `parent_id` up to
+/// the nearest ancestor with `color: Some(...)`.
+///
+/// The walk is bounded by `groups.len()` to guarantee termination even on
+/// cyclic `groups` slices.
+#[must_use]
+pub fn effective_group_color(group_id: GroupId, groups: &[Group]) -> Option<ColorLabel> {
+    let max_depth = groups.len();
+    let mut current_group_id = Some(group_id);
+    for _ in 0..max_depth {
+        let gid = current_group_id?;
+        let group = groups.iter().find(|g| g.id == gid)?;
+        if let Some(color) = group.color {
+            return Some(color);
+        }
+        if group.parent_id == Some(gid) {
+            return None;
+        }
+        current_group_id = group.parent_id;
+    }
+    None
+}
+
+/// Returns the effective colour label for a [`Connection`]:
+///
+/// 1. `connection.color` if explicitly set, or
+/// 2. the `color` of the nearest ancestor [`Group`] in `groups` (walking
+///    `group_id -> parent_id`), or
+/// 3. `None` if neither the connection nor any ancestor group has one.
+///
+/// The ancestor walk is bounded by `groups.len()` to be cycle-safe.
+#[must_use]
+pub fn effective_color(connection: &Connection, groups: &[Group]) -> Option<ColorLabel> {
+    if let Some(color) = connection.color {
+        return Some(color);
+    }
+    let group_id = connection.group_id?;
+    effective_group_color(group_id, groups)
 }
 
 // Authentication resolution

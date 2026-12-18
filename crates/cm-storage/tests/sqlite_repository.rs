@@ -65,6 +65,7 @@ fn mk_group(name: &str, parent: Option<GroupId>, default_cred: Option<Credential
         name: name.to_string(),
         sort: 0,
         default_credential: default_cred,
+        color: None,
     }
 }
 
@@ -232,6 +233,7 @@ fn group_update() {
         name: "new".to_string(),
         sort: 5,
         default_credential: None,
+        color: None,
     };
     let id2 = db.upsert_group(&updated).expect("update");
     assert_eq!(id2, id.get_id());
@@ -669,6 +671,7 @@ fn upsert_group_cycle_rejected() {
         name: "A".to_string(),
         sort: 0,
         default_credential: None,
+        color: None,
     };
     assert!(matches!(
         db.upsert_group(&cyclic),
@@ -1125,6 +1128,95 @@ fn app_state_repository_is_object_safe() {
         state.get_state("key").expect("get").as_deref(),
         Some("value")
     );
+}
+
+#[test]
+fn color_round_trips_and_unknown_stored_text_fails_soft_without_rewriting() {
+    use cm_core::ColorLabel;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("colors.sqlite");
+    let db = SqliteRepository::open(&db_path).expect("open db");
+
+    // Insert & update group colour.
+    let gid = db
+        .upsert_group(&mk_group("prod", None, None).with_color(Some(ColorLabel::Red)))
+        .expect("insert colored group");
+    assert_eq!(
+        db.get_group(gid).expect("get group").unwrap().color,
+        Some(ColorLabel::Red)
+    );
+    let mut g = db.get_group(gid).expect("get group").unwrap();
+    g.color = Some(ColorLabel::Teal);
+    db.upsert_group(&g).expect("update group color");
+    assert_eq!(
+        db.get_group(gid).expect("get group").unwrap().color,
+        Some(ColorLabel::Teal)
+    );
+    assert_eq!(
+        db.list_groups().expect("list groups")[0].color,
+        Some(ColorLabel::Teal)
+    );
+
+    // Insert, update, and clear connection colour.
+    let cid = db
+        .upsert_connection(&mk_local_conn("web-1", Some(gid)).with_color(Some(ColorLabel::Blue)))
+        .expect("insert colored connection");
+    assert_eq!(
+        db.get_connection(cid).expect("get conn").unwrap().color,
+        Some(ColorLabel::Blue)
+    );
+    let mut c = db.get_connection(cid).expect("get conn").unwrap();
+    c.color = Some(ColorLabel::Gray);
+    db.upsert_connection(&c).expect("update conn color");
+    assert_eq!(
+        db.list_connections().expect("list conns")[0].color,
+        Some(ColorLabel::Gray)
+    );
+    c.color = None;
+    db.upsert_connection(&c).expect("clear conn color");
+    assert_eq!(
+        db.get_connection(cid).expect("get conn").unwrap().color,
+        None
+    );
+
+    // Inject unknown text directly in SQLite (simulating a future/corrupt label).
+    let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+    raw.execute(
+        "UPDATE groups SET color = 'ultraviolet' WHERE id = ?1",
+        [gid.get()],
+    )
+    .expect("inject unknown group color");
+    raw.execute(
+        "UPDATE connections SET color = 'infrared' WHERE id = ?1",
+        [cid.get()],
+    )
+    .expect("inject unknown connection color");
+
+    // Reads fail soft to None across both get_* and list_*.
+    assert_eq!(db.get_group(gid).expect("get group").unwrap().color, None);
+    assert_eq!(db.list_groups().expect("list groups")[0].color, None);
+    assert_eq!(
+        db.get_connection(cid).expect("get conn").unwrap().color,
+        None
+    );
+    assert_eq!(db.list_connections().expect("list conns")[0].color, None);
+
+    // Reading did NOT rewrite the unknown stored text.
+    let raw_group_color: Option<String> = raw
+        .query_row("SELECT color FROM groups WHERE id = ?1", [gid.get()], |r| {
+            r.get(0)
+        })
+        .expect("read raw group color");
+    let raw_conn_color: Option<String> = raw
+        .query_row(
+            "SELECT color FROM connections WHERE id = ?1",
+            [cid.get()],
+            |r| r.get(0),
+        )
+        .expect("read raw conn color");
+    assert_eq!(raw_group_color.as_deref(), Some("ultraviolet"));
+    assert_eq!(raw_conn_color.as_deref(), Some("infrared"));
 }
 
 // ---------------------------------------------------------------------------

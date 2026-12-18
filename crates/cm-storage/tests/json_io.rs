@@ -42,6 +42,7 @@ fn mk_group(name: &str, parent: Option<GroupId>, default_cred: Option<Credential
         name: name.to_string(),
         sort: 0,
         default_credential: default_cred,
+        color: None,
     }
 }
 
@@ -1425,6 +1426,121 @@ fn obsolete_settings_field_is_rejected() {
     let dst = repo();
     assert!(matches!(
         import_from_json(&json, &dst, None),
+        Err(ImportExportError::Json(_))
+    ));
+}
+
+#[test]
+fn color_labels_round_trip_and_follow_o1_v1_compatibility() {
+    use cm_core::ColorLabel;
+
+    // 1. O1: an export with no colours set keeps ENVELOPE_VERSION = 1 and omits "color" keys.
+    let uncolored_src = repo();
+    let gid = uncolored_src
+        .upsert_group(&mk_group("plain-group", None, None))
+        .expect("insert group");
+    uncolored_src
+        .upsert_connection(&mk_local_conn("plain-conn", Some(gid)))
+        .expect("insert conn");
+
+    let uncolored_json =
+        export_to_json(&uncolored_src, &ExportOptions::default(), None).expect("export");
+    assert_eq!(ENVELOPE_VERSION, 1);
+    assert!(
+        !uncolored_json.contains("\"color\""),
+        "new v1 export without colours must omit \"color\": {}",
+        uncolored_json.json
+    );
+
+    // 2. O1: an old v1 export without "color" keys imports cleanly with color == None.
+    let legacy_v1 = serde_json::json!({
+        "conman_export_version": 1,
+        "exported_at": 1_700_000_000,
+        "credential_folders": [],
+        "credentials": [],
+        "groups": [{
+            "id": 10,
+            "parent_id": null,
+            "name": "legacy-group",
+            "sort": 0,
+            "default_credential": null
+        }],
+        "connections": [{
+            "id": 20,
+            "group_id": 10,
+            "name": "legacy-conn",
+            "kind": "local",
+            "settings": { "local": { "program": null, "args": [], "working_dir": null, "env": [] } },
+            "credential_source": null,
+            "sort": 0,
+            "created_at": 0,
+            "updated_at": 0
+        }]
+    })
+    .to_string();
+    let legacy_dst = repo();
+    let stats = import_from_json(&legacy_v1, &legacy_dst, None).expect("import legacy v1");
+    assert_eq!(stats.groups_imported, 1);
+    assert_eq!(stats.connections_imported, 1);
+    assert_eq!(legacy_dst.list_groups().unwrap()[0].color, None);
+    assert_eq!(legacy_dst.list_connections().unwrap()[0].color, None);
+
+    // 3. Round-trip with explicit colours on groups and connections.
+    let colored_src = repo();
+    let g_red = colored_src
+        .upsert_group(&mk_group("red-group", None, None).with_color(Some(ColorLabel::Red)))
+        .expect("insert red group");
+    let g_none = colored_src
+        .upsert_group(&mk_group("plain-child", Some(g_red), None))
+        .expect("insert plain group");
+    colored_src
+        .upsert_connection(
+            &mk_local_conn("teal-conn", Some(g_red)).with_color(Some(ColorLabel::Teal)),
+        )
+        .expect("insert teal conn");
+    colored_src
+        .upsert_connection(&mk_local_conn("inherited-conn", Some(g_none)))
+        .expect("insert inherited conn");
+
+    let colored_json =
+        export_to_json(&colored_src, &ExportOptions::default(), None).expect("export colored");
+    assert!(colored_json.contains("\"color\": \"red\""));
+    assert!(colored_json.contains("\"color\": \"teal\""));
+
+    let colored_dst = repo();
+    import_from_json(&colored_json, &colored_dst, None).expect("import colored");
+    let groups = colored_dst.list_groups().unwrap();
+    let conns = colored_dst.list_connections().unwrap();
+    assert_eq!(
+        groups.iter().find(|g| g.name == "red-group").unwrap().color,
+        Some(ColorLabel::Red)
+    );
+    assert_eq!(
+        groups
+            .iter()
+            .find(|g| g.name == "plain-child")
+            .unwrap()
+            .color,
+        None
+    );
+    assert_eq!(
+        conns.iter().find(|c| c.name == "teal-conn").unwrap().color,
+        Some(ColorLabel::Teal)
+    );
+    assert_eq!(
+        conns
+            .iter()
+            .find(|c| c.name == "inherited-conn")
+            .unwrap()
+            .color,
+        None
+    );
+
+    // 4. Unknown colour label in JSON import is rejected cleanly.
+    let bad_json = colored_json.json.replace("\"teal\"", "\"magenta\"");
+    let bad_dst = repo();
+    assert!(matches!(
+        import_from_json(&bad_json, &bad_dst, None),
         Err(ImportExportError::Json(_))
     ));
 }

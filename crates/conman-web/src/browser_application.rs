@@ -23,12 +23,12 @@ use cm_core::{StagingCredit, StagingReservation, StreamStagingBudget};
 use cm_web_protocol::{
     AppFieldDto, ApplicationFailureKindDto, CanonicalUuid, CommandDto, CommandEnvelope,
     CredentialDto, CredentialFolderDto, CredentialRefDto, CredentialSecretIntentDto, DecimalI64,
-    DecimalU64, ErrorDetailsDto, GroupDto, InlineSecretIntentDto, MutationOutcomeDto,
-    MutationResultDto, NotificationDto, NotificationEnvelope, RdpInputEventDto, RdpMouseButtonDto,
-    RdpResyncReasonDto, ReplyEnvelope, RequiredNullable, ResultDto, SecretChangeDto,
-    TransferConsumer, TransferDirection, TransferKindDto, TransferPermit, TransferRegistry,
-    TransferSessionBinding, TransferSocketContext, TransferSocketId, WorkspaceMutationDto,
-    parse_notification, parse_reply, parse_strict, serialize_control,
+    DecimalU64, ErrorDetailsDto, InlineSecretIntentDto, MutationOutcomeDto, MutationResultDto,
+    NotificationDto, NotificationEnvelope, RdpInputEventDto, RdpMouseButtonDto, RdpResyncReasonDto,
+    ReplyEnvelope, RequiredNullable, ResultDto, SecretChangeDto, TransferConsumer,
+    TransferDirection, TransferKindDto, TransferPermit, TransferRegistry, TransferSessionBinding,
+    TransferSocketContext, TransferSocketId, WorkspaceMutationDto, parse_notification, parse_reply,
+    parse_strict, serialize_control,
 };
 
 mod import_export;
@@ -6716,15 +6716,7 @@ fn mutation_to_wire(
             }
         }
         WorkspaceMutation::UpsertGroup { value } => WorkspaceMutationDto::UpsertGroup {
-            value: GroupDto {
-                id: DecimalI64(value.id.get()),
-                parent_id: RequiredNullable(value.parent_id.map(|id| DecimalI64(id.get()))),
-                name: value.name,
-                sort: DecimalI64(value.sort),
-                default_credential: RequiredNullable(
-                    value.default_credential.map(|id| DecimalI64(id.get())),
-                ),
-            },
+            value: application_mapping::to_group_dto(value),
         },
         WorkspaceMutation::DeleteGroup { id } => WorkspaceMutationDto::DeleteGroup {
             id: DecimalI64(id.get()),

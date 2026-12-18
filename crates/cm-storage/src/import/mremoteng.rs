@@ -422,6 +422,7 @@ fn walk_nodes(
                     name,
                     sort: 0,
                     default_credential: None,
+                    color: None,
                 });
                 let child_context = resolve_inheritable(node, inherited);
                 walk_nodes(&node.children, Some(group_id), &child_context, ctx)?;

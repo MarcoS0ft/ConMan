@@ -2,11 +2,11 @@
 use std::{mem::size_of, str};
 
 use cm_core::{
-    Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential, CredentialFolder,
-    CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose, CredentialRef,
-    CredentialSource, Group, GroupId, MAX_WORKSPACE_RECORDS, MAX_WORKSPACE_ROW_DECODE_BYTES,
-    RepositoryError, SshAuthMethod, WorkspaceDto, WorkspaceRecordCounts, WorkspaceResultOverhead,
-    WorkspaceRevision, WorkspaceSnapshotBuilder,
+    ColorLabel, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential,
+    CredentialFolder, CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose,
+    CredentialRef, CredentialSource, Group, GroupId, MAX_WORKSPACE_RECORDS,
+    MAX_WORKSPACE_ROW_DECODE_BYTES, RepositoryError, SshAuthMethod, WorkspaceDto,
+    WorkspaceRecordCounts, WorkspaceResultOverhead, WorkspaceRevision, WorkspaceSnapshotBuilder,
 };
 use rusqlite::{Row, TransactionBehavior, types::ValueRef};
 
@@ -16,15 +16,16 @@ const MAX_TEXT_CELL_BYTES: usize = 256 * 1024;
 const MAX_SETTINGS_JSON_BYTES: usize = 128 * 1024;
 const MAX_SNAPSHOT_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
-const CONNECTION_SELECT: &str = "SELECT id, group_id, kind, name, settings_json, credential_id, cred_source_kind, inline_username, inline_domain, inline_has_secret, sort, created_at, updated_at FROM connections ORDER BY group_id, sort, id";
-const GROUP_SELECT: &str = "SELECT id, parent_id, name, sort, default_credential_id FROM groups ORDER BY parent_id, sort, id";
+const CONNECTION_SELECT: &str = "SELECT id, group_id, kind, name, settings_json, credential_id, cred_source_kind, inline_username, inline_domain, inline_has_secret, sort, created_at, updated_at, color FROM connections ORDER BY group_id, sort, id";
+const GROUP_SELECT: &str = "SELECT id, parent_id, name, sort, default_credential_id, color FROM groups ORDER BY parent_id, sort, id";
 const CREDENTIAL_SELECT: &str =
     "SELECT id, folder_id, name, kind, username FROM credentials ORDER BY folder_id, id";
 const FOLDER_SELECT: &str =
     "SELECT id, parent_id, name, sort FROM credential_folders ORDER BY parent_id, sort, id";
 
-const CONNECTION_TEXT_SUM: &str = "COALESCE(length(CAST(kind AS BLOB)),0)+COALESCE(length(CAST(name AS BLOB)),0)+COALESCE(length(CAST(host AS BLOB)),0)+COALESCE(length(CAST(settings_json AS BLOB)),0)+COALESCE(length(CAST(cred_source_kind AS BLOB)),0)+COALESCE(length(CAST(inline_username AS BLOB)),0)+COALESCE(length(CAST(inline_domain AS BLOB)),0)";
-const GROUP_TEXT_SUM: &str = "COALESCE(length(CAST(name AS BLOB)),0)";
+const CONNECTION_TEXT_SUM: &str = "COALESCE(length(CAST(kind AS BLOB)),0)+COALESCE(length(CAST(name AS BLOB)),0)+COALESCE(length(CAST(host AS BLOB)),0)+COALESCE(length(CAST(settings_json AS BLOB)),0)+COALESCE(length(CAST(cred_source_kind AS BLOB)),0)+COALESCE(length(CAST(inline_username AS BLOB)),0)+COALESCE(length(CAST(inline_domain AS BLOB)),0)+COALESCE(length(CAST(color AS BLOB)),0)";
+const GROUP_TEXT_SUM: &str =
+    "COALESCE(length(CAST(name AS BLOB)),0)+COALESCE(length(CAST(color AS BLOB)),0)";
 const CREDENTIAL_TEXT_SUM: &str = "COALESCE(length(CAST(name AS BLOB)),0)+COALESCE(length(CAST(kind AS BLOB)),0)+COALESCE(length(CAST(username AS BLOB)),0)";
 const FOLDER_TEXT_SUM: &str = "COALESCE(length(CAST(name AS BLOB)),0)";
 
@@ -121,8 +122,8 @@ fn read_count(
 
 fn preflight_source_sizes(tx: &rusqlite::Transaction<'_>) -> Result<(), WorkspaceSnapshotError> {
     let summaries = [
-        ("connections", "SELECT COALESCE(MAX(MAX(COALESCE(length(CAST(kind AS BLOB)),0),COALESCE(length(CAST(name AS BLOB)),0),COALESCE(length(CAST(host AS BLOB)),0),COALESCE(length(CAST(settings_json AS BLOB)),0),COALESCE(length(CAST(cred_source_kind AS BLOB)),0),COALESCE(length(CAST(inline_username AS BLOB)),0),COALESCE(length(CAST(inline_domain AS BLOB)),0))),0), COALESCE(MAX(length(CAST(settings_json AS BLOB))),0), COALESCE(SUM(".to_owned() + CONNECTION_TEXT_SUM + "),0) FROM connections"),
-        ("groups", format!("SELECT COALESCE(MAX(COALESCE(length(CAST(name AS BLOB)),0)),0), 0, COALESCE(SUM({GROUP_TEXT_SUM}),0) FROM groups")),
+        ("connections", "SELECT COALESCE(MAX(MAX(COALESCE(length(CAST(kind AS BLOB)),0),COALESCE(length(CAST(name AS BLOB)),0),COALESCE(length(CAST(host AS BLOB)),0),COALESCE(length(CAST(settings_json AS BLOB)),0),COALESCE(length(CAST(cred_source_kind AS BLOB)),0),COALESCE(length(CAST(inline_username AS BLOB)),0),COALESCE(length(CAST(inline_domain AS BLOB)),0),COALESCE(length(CAST(color AS BLOB)),0))),0), COALESCE(MAX(length(CAST(settings_json AS BLOB))),0), COALESCE(SUM(".to_owned() + CONNECTION_TEXT_SUM + "),0) FROM connections"),
+        ("groups", format!("SELECT COALESCE(MAX(MAX(COALESCE(length(CAST(name AS BLOB)),0),COALESCE(length(CAST(color AS BLOB)),0))),0), 0, COALESCE(SUM({GROUP_TEXT_SUM}),0) FROM groups")),
         ("credentials", format!("SELECT COALESCE(MAX(MAX(COALESCE(length(CAST(name AS BLOB)),0),COALESCE(length(CAST(kind AS BLOB)),0),COALESCE(length(CAST(username AS BLOB)),0))),0), 0, COALESCE(SUM({CREDENTIAL_TEXT_SUM}),0) FROM credentials")),
         ("credential_folders", format!("SELECT COALESCE(MAX(COALESCE(length(CAST(name AS BLOB)),0)),0), 0, COALESCE(SUM({FOLDER_TEXT_SUM}),0) FROM credential_folders")),
     ];
@@ -196,6 +197,7 @@ fn read_connections(
         let sort: i64 = row.get(10).map_err(sql_error)?;
         let created_at: i64 = row.get(11).map_err(sql_error)?;
         let updated_at: i64 = row.get(12).map_err(sql_error)?;
+        let color = optional_color(row, 13)?;
 
         if inline_has_secret != 0 && inline_has_secret != 1 {
             return Err(row_persistence(
@@ -276,6 +278,7 @@ fn read_connections(
             created_at,
             updated_at,
         )
+        .map(|connection| connection.with_color(color))
         .map_err(|_| {
             row_persistence("connections", "settings_json", id_raw, "invalid connection")
         })?;
@@ -302,6 +305,7 @@ fn read_groups(
         let id: i64 = row.get(0).map_err(sql_error)?;
         let parent: Option<i64> = row.get(1).map_err(sql_error)?;
         let name = required_text(row, 2, "name", id, MAX_TEXT_CELL_BYTES)?;
+        let color = optional_color(row, 5)?;
         let upper = row_text_bound(name.len())?;
         let permit = builder
             .reserve_group(upper)
@@ -315,6 +319,7 @@ fn read_groups(
                 .get::<_, Option<i64>>(4)
                 .map_err(sql_error)?
                 .map(CredentialId::new),
+            color,
         };
         permit
             .push_group(value)
@@ -500,6 +505,24 @@ fn optional_text<'r>(
                 .map_err(|_| row_persistence("row", column, id, "invalid UTF-8"))
         }
         _ => Err(row_persistence("row", column, id, "expected text or NULL")),
+    }
+}
+
+fn optional_color(
+    row: &Row<'_>,
+    index: usize,
+) -> Result<Option<ColorLabel>, WorkspaceSnapshotError> {
+    match row.get_ref(index).map_err(sql_error)? {
+        ValueRef::Null => Ok(None),
+        ValueRef::Text(bytes) => {
+            if bytes.len() > MAX_TEXT_CELL_BYTES {
+                return Err(WorkspaceSnapshotError::ResourceLimit);
+            }
+            Ok(str::from_utf8(bytes)
+                .ok()
+                .and_then(ColorLabel::from_str_lossy))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -1072,5 +1095,155 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn snapshot_round_trips_colors_and_fails_soft_on_unknown_stored_text() {
+        let repository = SqliteRepository::open_in_memory().unwrap();
+        let group_id = repository
+            .upsert_group(&Group {
+                id: GroupId::UNSAVED,
+                parent_id: None,
+                name: "colored-group".into(),
+                sort: 0,
+                default_credential: None,
+                color: Some(ColorLabel::Purple),
+            })
+            .unwrap();
+        let unknown_group_id = repository
+            .upsert_group(&Group {
+                id: GroupId::UNSAVED,
+                parent_id: None,
+                name: "unknown-group".into(),
+                sort: 1,
+                default_credential: None,
+                color: None,
+            })
+            .unwrap();
+        let conn_id = repository
+            .upsert_connection(
+                &Connection::new(
+                    ConnectionId::UNSAVED,
+                    Some(group_id),
+                    "colored-conn".into(),
+                    ConnectionKind::LocalTerminal,
+                    ConnectionSettings::Local(LocalSettings::default()),
+                    None,
+                    0,
+                    1,
+                    1,
+                )
+                .unwrap()
+                .with_color(Some(ColorLabel::Orange)),
+            )
+            .unwrap();
+        let unknown_conn_id = repository
+            .upsert_connection(
+                &Connection::new(
+                    ConnectionId::UNSAVED,
+                    Some(unknown_group_id),
+                    "unknown-conn".into(),
+                    ConnectionKind::LocalTerminal,
+                    ConnectionSettings::Local(LocalSettings::default()),
+                    None,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        {
+            let conn = repository.lock().unwrap();
+            conn.execute(
+                "UPDATE groups SET color = 'chartreuse' WHERE id = ?1",
+                [unknown_group_id.get()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE connections SET color = 'magenta' WHERE id = ?1",
+                [unknown_conn_id.get()],
+            )
+            .unwrap();
+        }
+
+        let snapshot = repository
+            .load_workspace_snapshot(
+                WorkspaceRevision(3),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
+            .expect("unknown color values must fail soft during snapshot load");
+
+        let g_colored = snapshot
+            .groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .expect("colored group present");
+        assert_eq!(g_colored.color, Some(ColorLabel::Purple));
+
+        let g_unknown = snapshot
+            .groups
+            .iter()
+            .find(|g| g.id == unknown_group_id)
+            .expect("unknown group present");
+        assert_eq!(g_unknown.color, None);
+
+        let c_colored = snapshot
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .expect("colored connection present");
+        assert_eq!(c_colored.color, Some(ColorLabel::Orange));
+
+        let c_unknown = snapshot
+            .connections
+            .iter()
+            .find(|c| c.id == unknown_conn_id)
+            .expect("unknown connection present");
+        assert_eq!(c_unknown.color, None);
+    }
+
+    #[test]
+    fn preflight_rejects_oversized_color_cells() {
+        let huge = "x".repeat(MAX_TEXT_CELL_BYTES + 1);
+
+        let repo_group = SqliteRepository::open_in_memory().unwrap();
+        {
+            let conn = repo_group.lock().unwrap();
+            conn.execute("INSERT INTO groups(name, color) VALUES ('g', ?1)", [&huge])
+                .unwrap();
+        }
+        assert!(matches!(
+            repo_group.load_workspace_snapshot(
+                WorkspaceRevision(0),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[]
+                }
+            ),
+            Err(WorkspaceSnapshotError::ResourceLimit)
+        ));
+
+        let repo_conn = SqliteRepository::open_in_memory().unwrap();
+        {
+            let conn = repo_conn.lock().unwrap();
+            let json = settings_json(&ConnectionSettings::Local(LocalSettings::default()));
+            conn.execute(
+                "INSERT INTO connections(kind, name, settings_json, color) VALUES ('local', 'c', ?1, ?2)",
+                params![json, &huge],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            repo_conn.load_workspace_snapshot(
+                WorkspaceRevision(0),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[]
+                }
+            ),
+            Err(WorkspaceSnapshotError::ResourceLimit)
+        ));
     }
 }

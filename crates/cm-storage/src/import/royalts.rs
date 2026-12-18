@@ -280,6 +280,7 @@ fn walk_nodes(nodes: &[Value], parent_group: Option<GroupId>, ctx: &mut ParseCtx
                     name,
                     sort: 0,
                     default_credential: None,
+                    color: None,
                 });
                 walk_nodes(children(node), Some(group_id), ctx);
             }

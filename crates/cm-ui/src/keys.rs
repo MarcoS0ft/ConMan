@@ -508,6 +508,7 @@ mod tests {
             name: "Lab".to_owned(),
             sort: 0,
             default_credential: Some(CredentialId::new(99)),
+            color: None,
         };
         let (id, inherited) = KeysPanel::resolve_effective(None, Some(GroupId::new(1)), &[group]);
         assert_eq!(id, Some(CredentialId::new(99)));
@@ -552,6 +553,7 @@ mod tests {
             name: "Root".to_owned(),
             sort: 0,
             default_credential: Some(CredentialId::new(42)),
+            color: None,
         };
         let child = Group {
             id: GroupId::new(2),
@@ -559,6 +561,7 @@ mod tests {
             name: "Child".to_owned(),
             sort: 0,
             default_credential: None,
+            color: None,
         };
         let (id, inherited) =
             KeysPanel::resolve_effective(None, Some(GroupId::new(2)), &[parent, child]);

@@ -13,10 +13,11 @@ use std::marker::PhantomData;
 use crate::json_io::ImportStats;
 use crate::repository::{AtomicImportRepository, ImportDatabaseCommitError, ImportTransaction};
 use cm_core::{
-    Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential, CredentialFolder,
-    CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose, CredentialRef,
-    CredentialSource, Group, GroupId, ImportCounts, ImportFormat, ImportWarningDto, LocalSettings,
-    RdpSettings, RepositoryError, Secret, SecretRefId, SshAuthMethod, SshSettings, TelnetSettings,
+    ColorLabel, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Credential,
+    CredentialFolder, CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose,
+    CredentialRef, CredentialSource, Group, GroupId, ImportCounts, ImportFormat, ImportWarningDto,
+    LocalSettings, RdpSettings, RepositoryError, Secret, SecretRefId, SshAuthMethod, SshSettings,
+    TelnetSettings,
 };
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -447,6 +448,7 @@ fn insert_remapped_rows(
                 name: row.name.clone(),
                 sort: row.sort,
                 default_credential,
+                color: row.color,
             })?;
             group_ids.insert(row.id, id);
         }
@@ -482,6 +484,7 @@ fn insert_remapped_rows(
             row.created_at,
             row.updated_at,
         )
+        .map(|connection| connection.with_color(row.color))
         .map_err(|_| invalid_remap_error())?;
         let id = transaction.insert_connection(&connection)?;
         connection_ids.insert(row.id, id);
@@ -1080,6 +1083,8 @@ struct StrictGroup {
     name: String,
     sort: i64,
     default_credential: Option<i64>,
+    #[serde(default)]
+    color: Option<ColorLabel>,
 }
 impl TryFrom<StrictGroup> for Group {
     type Error = &'static str;
@@ -1096,6 +1101,7 @@ impl TryFrom<StrictGroup> for Group {
             name: row.name,
             sort: row.sort,
             default_credential: row.default_credential.map(CredentialId::new),
+            color: row.color,
         })
     }
 }
@@ -1108,6 +1114,8 @@ struct StrictConnection {
     kind: ConnectionKind,
     settings: StrictSettings,
     credential_source: Option<StrictCredentialSource>,
+    #[serde(default)]
+    color: Option<ColorLabel>,
     sort: i64,
     created_at: i64,
     updated_at: i64,
@@ -1203,6 +1211,7 @@ impl TryFrom<StrictConnection> for Connection {
         let group_id = row.group_id;
         let name = row.name;
         let kind = row.kind;
+        let color = row.color;
         let sort = row.sort;
         let created_at = row.created_at;
         let updated_at = row.updated_at;
@@ -1276,6 +1285,7 @@ impl TryFrom<StrictConnection> for Connection {
             created_at,
             updated_at,
         )
+        .map(|connection| connection.with_color(color))
         .map_err(|_| "invalid connection")
     }
 }
@@ -2378,5 +2388,118 @@ mod tests {
         let valid = parse(local_settings_import(&[], &max_name))
             .expect("parser string cap is stricter than snapshot text-cell cap");
         assert!(valid.validate_workspace_snapshot_compatibility().is_ok());
+    }
+
+    #[test]
+    fn prepared_import_preserves_colors_accepts_o1_omission_and_rejects_unknown_labels() {
+        use crate::SqliteRepository;
+        use cm_core::ConnectionRepository as _;
+
+        let json = serde_json::json!({
+            "conman_export_version": 1,
+            "exported_at": 100,
+            "credential_folders": [],
+            "credentials": [],
+            "groups": [
+                {
+                    "id": 1,
+                    "parent_id": null,
+                    "name": "g-red",
+                    "sort": 0,
+                    "default_credential": null,
+                    "color": "red"
+                },
+                {
+                    "id": 2,
+                    "parent_id": 1,
+                    "name": "g-omitted",
+                    "sort": 1,
+                    "default_credential": null
+                },
+                {
+                    "id": 3,
+                    "parent_id": null,
+                    "name": "g-null",
+                    "sort": 2,
+                    "default_credential": null,
+                    "color": null
+                }
+            ],
+            "connections": [
+                {
+                    "id": 10,
+                    "group_id": 1,
+                    "name": "c-blue",
+                    "kind": "local",
+                    "settings": { "local": { "program": null, "args": [], "working_dir": null, "env": [] } },
+                    "credential_source": null,
+                    "color": "blue",
+                    "sort": 0,
+                    "created_at": 0,
+                    "updated_at": 0
+                },
+                {
+                    "id": 11,
+                    "group_id": 2,
+                    "name": "c-omitted",
+                    "kind": "local",
+                    "settings": { "local": { "program": null, "args": [], "working_dir": null, "env": [] } },
+                    "credential_source": null,
+                    "sort": 1,
+                    "created_at": 0,
+                    "updated_at": 0
+                },
+                {
+                    "id": 12,
+                    "group_id": 3,
+                    "name": "c-null",
+                    "kind": "local",
+                    "settings": { "local": { "program": null, "args": [], "working_dir": null, "env": [] } },
+                    "credential_source": null,
+                    "color": null,
+                    "sort": 2,
+                    "created_at": 0,
+                    "updated_at": 0
+                }
+            ]
+        })
+        .to_string();
+
+        let prepared = parse(json.clone()).expect("valid color import prepares");
+        let repo = SqliteRepository::open_in_memory().expect("open repo");
+        let stats = commit_prepared_import(prepared, &repo, None).expect("commit prepared import");
+        assert_eq!(stats.groups_imported, 3);
+        assert_eq!(stats.connections_imported, 3);
+
+        let groups = repo.list_groups().expect("list groups");
+        assert_eq!(
+            groups.iter().find(|g| g.name == "g-red").unwrap().color,
+            Some(ColorLabel::Red)
+        );
+        assert_eq!(
+            groups.iter().find(|g| g.name == "g-omitted").unwrap().color,
+            None
+        );
+        assert_eq!(
+            groups.iter().find(|g| g.name == "g-null").unwrap().color,
+            None
+        );
+
+        let conns = repo.list_connections().expect("list connections");
+        assert_eq!(
+            conns.iter().find(|c| c.name == "c-blue").unwrap().color,
+            Some(ColorLabel::Blue)
+        );
+        assert_eq!(
+            conns.iter().find(|c| c.name == "c-omitted").unwrap().color,
+            None
+        );
+        assert_eq!(
+            conns.iter().find(|c| c.name == "c-null").unwrap().color,
+            None
+        );
+
+        invalid(parse(json.replace("\"red\"", "\"chartreuse\"")));
+        invalid(parse(json.replace("\"blue\"", "\"neon\"")));
     }
 }

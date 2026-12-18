@@ -2525,9 +2525,21 @@ fn add_connection_settings(
     Ok(())
 }
 pub(super) fn add_connection(total: &mut usize, value: &Connection) -> Result<(), SubmitError> {
-    add_string(total, &value.name)?;
-    add_connection_settings(total, &value.settings)?;
-    match &value.credential_source {
+    let Connection {
+        id: _,
+        group_id: _,
+        name,
+        kind: _,
+        settings,
+        credential_source,
+        color: _,
+        sort: _,
+        created_at: _,
+        updated_at: _,
+    } = value;
+    add_string(total, name)?;
+    add_connection_settings(total, settings)?;
+    match credential_source {
         Some(CredentialSource::Inline {
             username, domain, ..
         }) => {
@@ -2541,7 +2553,15 @@ pub(super) fn add_connection(total: &mut usize, value: &Connection) -> Result<()
     Ok(())
 }
 pub(super) fn add_group(total: &mut usize, value: &Group) -> Result<(), SubmitError> {
-    add_string(total, &value.name)
+    let Group {
+        id: _,
+        parent_id: _,
+        name,
+        sort: _,
+        default_credential: _,
+        color: _,
+    } = value;
+    add_string(total, name)
 }
 pub(super) fn add_credential(total: &mut usize, value: &Credential) -> Result<(), SubmitError> {
     add_string(total, &value.name)?;

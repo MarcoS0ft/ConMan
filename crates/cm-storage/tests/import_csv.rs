@@ -212,6 +212,7 @@ fn json_extension_still_works_after_csv_registration() {
             name: "prod".to_string(),
             sort: 0,
             default_credential: None,
+            color: None,
         })
         .expect("upsert group");
     let cred_id = src_repo

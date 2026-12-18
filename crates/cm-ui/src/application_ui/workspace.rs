@@ -1063,6 +1063,7 @@ fn wire_group_save(ui: &crate::AppWindow, shared: &SharedUiState) {
                 &ws.credentials,
                 &ws.credential_folders,
             ),
+            color: None,
         };
         submit_editor_mutation(
             &ui,
@@ -2347,6 +2348,7 @@ mod tests {
                     name: "Root".into(),
                     sort: 0,
                     default_credential: None,
+                    color: None,
                 },
                 Group {
                     id: child,
@@ -2354,6 +2356,7 @@ mod tests {
                     name: "Child".into(),
                     sort: 0,
                     default_credential: None,
+                    color: None,
                 },
             ],
             credentials: vec![],
@@ -3016,6 +3019,7 @@ mod tests {
             name: "G1".into(),
             sort: 0,
             default_credential: None,
+            color: None,
         };
         let g2 = Group {
             id: GroupId::new(2),
@@ -3023,6 +3027,7 @@ mod tests {
             name: "G2".into(),
             sort: 1,
             default_credential: None,
+            color: None,
         };
         let c1 = Connection::new(
             ConnectionId::new(10),

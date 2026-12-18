@@ -38,8 +38,8 @@ pub use app_settings::{
     SettingWarning, SettingsService, StartupBehavior, TerminalTheme, ThemeMode, UpdateChannel,
 };
 pub use connection::{
-    Connection, CredentialSource, Group, ResolvedAuth, resolve_connection_auth,
-    resolve_effective_credential,
+    ColorLabel, Connection, CredentialSource, Group, ResolvedAuth, effective_color,
+    effective_group_color, resolve_connection_auth, resolve_effective_credential,
 };
 pub use credential::{
     Credential, CredentialFolder, CredentialKind, CredentialPurpose, CredentialRef, Secret,

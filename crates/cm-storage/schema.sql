@@ -1,12 +1,12 @@
--- ConMan pinned schema — version 4
+-- ConMan pinned schema — version 5
 -- This file documents the final schema produced by applying all migrations
--- (v1 through v4). It is the authoritative reference; do not execute it directly
+-- (v1 through v5). It is the authoritative reference; do not execute it directly
 -- (use SqliteRepository::open / open_in_memory which run migrations).
 
 -- ---------------------------------------------------------------------------
 -- schema_version — single-row version tracker
 -- ---------------------------------------------------------------------------
--- Managed by the migration framework; value == 4 after a fresh install.
+-- Managed by the migration framework; value == 5 after a fresh install.
 --   schema_version(version INTEGER NOT NULL)
 
 -- ---------------------------------------------------------------------------
@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS groups (
     parent_id             INTEGER REFERENCES groups(id) ON DELETE RESTRICT,
     name                  TEXT    NOT NULL,
     sort                  INTEGER NOT NULL DEFAULT 0,
-    default_credential_id INTEGER REFERENCES credentials(id) ON DELETE SET NULL
+    default_credential_id INTEGER REFERENCES credentials(id) ON DELETE SET NULL,
+    color                 TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_groups_parent ON groups(parent_id, sort);
 
@@ -79,7 +80,8 @@ CREATE TABLE IF NOT EXISTS connections (
     cred_source_kind  TEXT    NOT NULL DEFAULT 'inherit',
     inline_username   TEXT,
     inline_domain     TEXT,
-    inline_has_secret INTEGER NOT NULL DEFAULT 0
+    inline_has_secret INTEGER NOT NULL DEFAULT 0,
+    color             TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_conn_group ON connections(group_id, sort);
 

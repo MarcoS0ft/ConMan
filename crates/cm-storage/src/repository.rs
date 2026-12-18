@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cm_core::{
-    AppStateRepository, Connection, ConnectionId, ConnectionKind, ConnectionRepository,
+    AppStateRepository, ColorLabel, Connection, ConnectionId, ConnectionKind, ConnectionRepository,
     ConnectionSettings, Credential, CredentialFolder, CredentialFolderId, CredentialId,
     CredentialKind, CredentialPurpose, CredentialRef, CredentialSource, CredentialStore, Group,
     GroupId, RepositoryError,
@@ -323,7 +323,7 @@ impl ConnectionRepository for SqliteRepository {
             .prepare(
                 "SELECT id, group_id, kind, name, settings_json, credential_id, \
                  cred_source_kind, inline_username, inline_domain, inline_has_secret, \
-                 sort, created_at, updated_at \
+                 sort, created_at, updated_at, color \
                  FROM connections ORDER BY group_id, sort, id",
             )
             .map_err(map_err)?;
@@ -337,7 +337,7 @@ impl ConnectionRepository for SqliteRepository {
         conn.query_row(
             "SELECT id, group_id, kind, name, settings_json, credential_id, \
              cred_source_kind, inline_username, inline_domain, inline_has_secret, \
-             sort, created_at, updated_at \
+             sort, created_at, updated_at, color \
              FROM connections WHERE id = ?1",
             [id.get()],
             map_connection_row,
@@ -356,14 +356,15 @@ impl ConnectionRepository for SqliteRepository {
         let (host, port) = extract_host_port(&c.settings);
         let (cred_source_kind, credential_id, inline_username, inline_domain, inline_has_secret) =
             cred_source_columns(&c.credential_source);
+        let color = c.color.map(|label| label.as_str());
 
         if c.id.is_unsaved() {
             conn.execute(
                 "INSERT INTO connections \
                  (group_id, kind, name, host, port, settings_json, credential_id, \
                   cred_source_kind, inline_username, inline_domain, inline_has_secret, \
-                  sort, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                  sort, created_at, updated_at, color) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 rusqlite::params![
                     c.group_id.map(|g| g.get()),
                     kind_str,
@@ -379,6 +380,7 @@ impl ConnectionRepository for SqliteRepository {
                     c.sort,
                     c.created_at,
                     c.updated_at,
+                    color,
                 ],
             )
             .map_err(map_err)?;
@@ -390,8 +392,8 @@ impl ConnectionRepository for SqliteRepository {
                      group_id=?1, kind=?2, name=?3, host=?4, port=?5, \
                      settings_json=?6, credential_id=?7, cred_source_kind=?8, \
                      inline_username=?9, inline_domain=?10, inline_has_secret=?11, \
-                     sort=?12, updated_at=?13 \
-                     WHERE id=?14",
+                     sort=?12, updated_at=?13, color=?14 \
+                     WHERE id=?15",
                     rusqlite::params![
                         c.group_id.map(|g| g.get()),
                         kind_str,
@@ -406,6 +408,7 @@ impl ConnectionRepository for SqliteRepository {
                         inline_has_secret,
                         c.sort,
                         c.updated_at,
+                        color,
                         c.id.get(),
                     ],
                 )
@@ -459,7 +462,7 @@ impl ConnectionRepository for SqliteRepository {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, parent_id, name, sort, default_credential_id \
+                "SELECT id, parent_id, name, sort, default_credential_id, color \
                  FROM groups ORDER BY parent_id, sort, id",
             )
             .map_err(map_err)?;
@@ -470,7 +473,7 @@ impl ConnectionRepository for SqliteRepository {
     fn get_group(&self, id: GroupId) -> Result<Option<Group>, RepositoryError> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, parent_id, name, sort, default_credential_id \
+            "SELECT id, parent_id, name, sort, default_credential_id, color \
              FROM groups WHERE id = ?1",
             [id.get()],
             map_group_row,
@@ -481,16 +484,18 @@ impl ConnectionRepository for SqliteRepository {
 
     fn upsert_group(&self, group: &Group) -> Result<GroupId, RepositoryError> {
         let conn = self.lock()?;
+        let color = group.color.map(|label| label.as_str());
         if group.id.is_unsaved() {
             // New groups never have descendants, so no cycle is possible.
             conn.execute(
-                "INSERT INTO groups (parent_id, name, sort, default_credential_id) \
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO groups (parent_id, name, sort, default_credential_id, color) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![
                     group.parent_id.map(|p| p.get()),
                     group.name,
                     group.sort,
                     group.default_credential.map(|c| c.get()),
+                    color,
                 ],
             )
             .map_err(map_err)?;
@@ -506,12 +511,13 @@ impl ConnectionRepository for SqliteRepository {
             let rows = conn
                 .execute(
                     "UPDATE groups SET parent_id=?1, name=?2, sort=?3, \
-                     default_credential_id=?4 WHERE id=?5",
+                     default_credential_id=?4, color=?5 WHERE id=?6",
                     rusqlite::params![
                         group.parent_id.map(|p| p.get()),
                         group.name,
                         group.sort,
                         group.default_credential.map(|c| c.get()),
+                        color,
                         group.id.get(),
                     ],
                 )
@@ -978,13 +984,14 @@ impl ImportTransaction for SqliteImportTransaction<'_> {
     fn insert_group(&mut self, group: &Group) -> Result<GroupId, RepositoryError> {
         self.conn
             .execute(
-                "INSERT INTO groups (parent_id, name, sort, default_credential_id) \
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO groups (parent_id, name, sort, default_credential_id, color) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![
                     group.parent_id.map(|id| id.get()),
                     group.name,
                     group.sort,
                     group.default_credential.map(|id| id.get()),
+                    group.color.map(|label| label.as_str()),
                 ],
             )
             .map_err(map_err)?;
@@ -1005,8 +1012,8 @@ impl ImportTransaction for SqliteImportTransaction<'_> {
                 "INSERT INTO connections \
                  (group_id, kind, name, host, port, settings_json, credential_id, \
                   cred_source_kind, inline_username, inline_domain, inline_has_secret, \
-                  sort, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                  sort, created_at, updated_at, color) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 rusqlite::params![
                     connection.group_id.map(|id| id.get()),
                     connection_kind_str(connection.kind),
@@ -1022,6 +1029,7 @@ impl ImportTransaction for SqliteImportTransaction<'_> {
                     connection.sort,
                     connection.created_at,
                     connection.updated_at,
+                    connection.color.map(|label| label.as_str()),
                 ],
             )
             .map_err(map_err)?;
@@ -1120,7 +1128,7 @@ impl SecretMutationTransaction for SqliteSecretMutationTransaction<'_> {
             .query_row(
                 "SELECT id, group_id, kind, name, settings_json, credential_id, \
                  cred_source_kind, inline_username, inline_domain, inline_has_secret, \
-                 sort, created_at, updated_at \
+                 sort, created_at, updated_at, color \
                  FROM connections WHERE id = ?1",
                 [id.get()],
                 map_connection_row,
@@ -1142,6 +1150,7 @@ impl SecretMutationTransaction for SqliteSecretMutationTransaction<'_> {
         let (host, port) = extract_host_port(&connection.settings);
         let (source_kind, credential_id, inline_username, inline_domain, inline_has_secret) =
             cred_source_columns(&connection.credential_source);
+        let color = connection.color.map(|label| label.as_str());
 
         if connection.id.is_unsaved() {
             self.conn
@@ -1149,8 +1158,8 @@ impl SecretMutationTransaction for SqliteSecretMutationTransaction<'_> {
                     "INSERT INTO connections \
                      (group_id, kind, name, host, port, settings_json, credential_id, \
                       cred_source_kind, inline_username, inline_domain, inline_has_secret, \
-                      sort, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                      sort, created_at, updated_at, color) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     rusqlite::params![
                         connection.group_id.map(|group| group.get()),
                         kind,
@@ -1166,6 +1175,7 @@ impl SecretMutationTransaction for SqliteSecretMutationTransaction<'_> {
                         connection.sort,
                         connection.created_at,
                         connection.updated_at,
+                        color,
                     ],
                 )
                 .map_err(|_| secret_mutation_transaction_error())?;
@@ -1178,8 +1188,8 @@ impl SecretMutationTransaction for SqliteSecretMutationTransaction<'_> {
                      group_id=?1, kind=?2, name=?3, host=?4, port=?5, \
                      settings_json=?6, credential_id=?7, cred_source_kind=?8, \
                      inline_username=?9, inline_domain=?10, inline_has_secret=?11, \
-                     sort=?12, updated_at=?13 \
-                     WHERE id=?14",
+                     sort=?12, updated_at=?13, color=?14 \
+                     WHERE id=?15",
                     rusqlite::params![
                         connection.group_id.map(|group| group.get()),
                         kind,
@@ -1194,6 +1204,7 @@ impl SecretMutationTransaction for SqliteSecretMutationTransaction<'_> {
                         inline_has_secret,
                         connection.sort,
                         connection.updated_at,
+                        color,
                         connection.id.get(),
                     ],
                 )
@@ -1391,6 +1402,7 @@ struct ConnectionRow {
     sort: i64,
     created_at: i64,
     updated_at: i64,
+    color: Option<ColorLabel>,
 }
 
 impl ConnectionRow {
@@ -1428,6 +1440,7 @@ impl ConnectionRow {
             self.created_at,
             self.updated_at,
         )
+        .map(|connection| connection.with_color(self.color))
         .map_err(|e| {
             RepositoryError::Backend(format!(
                 "domain validation error for connection {}: {e}",
@@ -1452,7 +1465,19 @@ fn map_connection_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionRow
         sort: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+        color: parse_color_cell(row, 13)?,
     })
+}
+
+/// Fail-soft parser for a nullable `color TEXT` cell: unknown labels, non-UTF-8
+/// bytes, or non-text SQLite values load as `None` without failing the query.
+fn parse_color_cell(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<ColorLabel>> {
+    match row.get_ref(index)? {
+        ValueRef::Text(bytes) => Ok(std::str::from_utf8(bytes)
+            .ok()
+            .and_then(ColorLabel::from_str_lossy)),
+        _ => Ok(None),
+    }
 }
 
 /// Splits a [`CredentialSource`] into the 5 v4 columns that represent it:
@@ -1510,6 +1535,7 @@ fn map_group_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Group> {
         name: row.get(2)?,
         sort: row.get(3)?,
         default_credential: row.get::<_, Option<i64>>(4)?.map(CredentialId::new),
+        color: parse_color_cell(row, 5)?,
     })
 }
 
@@ -2009,6 +2035,7 @@ mod tests {
                 name: "group".to_owned(),
                 sort: 0,
                 default_credential: Some(credential_id),
+                color: None,
             })
             .expect("insert referencing group");
 
@@ -2254,6 +2281,7 @@ mod tests {
                     name: "persist-group".to_owned(),
                     sort: 0,
                     default_credential: None,
+                    color: None,
                 })
                 .expect("upsert group");
 

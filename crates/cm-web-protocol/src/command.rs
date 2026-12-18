@@ -409,6 +409,19 @@ pub struct CredentialSecretIntentDto {
     pub ssh_passphrase: SecretChangeDto,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorLabelDto {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Purple,
+    Gray,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionDto {
@@ -420,6 +433,8 @@ pub struct ConnectionDto {
     pub settings: ConnectionSettingsDto,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub credential_source: RequiredNullable<CredentialSourceDto>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub color: RequiredNullable<ColorLabelDto>,
     pub sort: DecimalI64,
     pub created_at: DecimalI64,
     pub updated_at: DecimalI64,
@@ -434,6 +449,8 @@ pub struct GroupDto {
     pub sort: DecimalI64,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub default_credential: RequiredNullable<DecimalI64>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub color: RequiredNullable<ColorLabelDto>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1020,6 +1037,7 @@ mod tests {
                 auth_method: SshAuthMethodDto::Agent {},
             }),
             credential_source: RequiredNullable(source),
+            color: RequiredNullable(None),
             sort: DecimalI64(0),
             created_at: DecimalI64(0),
             updated_at: DecimalI64(0),

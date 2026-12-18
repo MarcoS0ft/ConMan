@@ -2567,6 +2567,7 @@ mod tests {
             name: name.to_owned(),
             sort,
             default_credential: None,
+            color: None,
         }
     }
 

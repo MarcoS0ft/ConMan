@@ -399,6 +399,7 @@ fn ensure_group_path(ctx: &mut ParseCtx, path: &str) -> Option<GroupId> {
             name: segment.to_string(),
             sort: 0,
             default_credential: None,
+            color: None,
         });
         ctx.group_path_to_id.insert(acc.clone(), id);
         parent = Some(id);

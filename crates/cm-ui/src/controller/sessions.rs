@@ -6313,6 +6313,7 @@ mod tests {
             name: "group".to_owned(),
             sort: 0,
             default_credential: default_credential.map(CredentialId::new),
+            color: None,
         }
     }
 

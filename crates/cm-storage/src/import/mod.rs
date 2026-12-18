@@ -192,6 +192,7 @@ mod tests {
                 name: "prod".to_string(),
                 sort: 0,
                 default_credential: None,
+                color: None,
             })
             .expect("upsert group");
         let cred_id = src_repo

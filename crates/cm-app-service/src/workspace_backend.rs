@@ -4105,6 +4105,7 @@ mod tests {
                 },
             }),
             credential_source: source,
+            color: None,
             sort: 0,
             created_at: 0,
             updated_at: 0,
@@ -4129,6 +4130,7 @@ mod tests {
             name: "keys".into(),
             sort: 0,
             default_credential: Some(credential_id),
+            color: None,
         }];
         let mut inherited = make_connection(None, Some(group_id));
         canonicalize_ssh_public_key_ref(&mut inherited, &groups, &credentials).unwrap();
@@ -5140,6 +5142,7 @@ mod tests {
             name: name.to_owned(),
             sort: 0,
             default_credential: None,
+            color: None,
         }
     }
 
@@ -5156,6 +5159,7 @@ mod tests {
                 auth_method: SshAuthMethod::Password,
             }),
             credential_source: None,
+            color: None,
             sort: 0,
             created_at: 1,
             updated_at: 1,
@@ -5170,6 +5174,7 @@ mod tests {
             kind: ConnectionKind::LocalTerminal,
             settings: ConnectionSettings::Local(settings),
             credential_source: None,
+            color: None,
             sort: 0,
             created_at: 1,
             updated_at: 1,
@@ -5211,6 +5216,7 @@ mod tests {
             name: "parent".to_owned(),
             sort: 0,
             default_credential: Some(credential_id),
+            color: None,
         }];
         connection.group_id = Some(groups[0].id);
         assert_eq!(
@@ -5307,6 +5313,7 @@ mod tests {
                     },
                 }),
                 credential_source: Some(CredentialSource::Object(credential.id)),
+                color: None,
                 sort: 0,
                 created_at: 1,
                 updated_at: 1,
@@ -8421,6 +8428,7 @@ mod tests {
                         name: "root".to_owned(),
                         sort: 0,
                         default_credential: None,
+                        color: None,
                     },
                 },
             ),

@@ -152,6 +152,7 @@ fn make_group(id: i64, parent_id: Option<i64>, default_credential: Option<i64>) 
         name: format!("group-{id}"),
         sort: 0,
         default_credential: default_credential.map(CredentialId::new),
+        color: None,
     }
 }
 

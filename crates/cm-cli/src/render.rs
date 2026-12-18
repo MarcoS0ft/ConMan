@@ -101,6 +101,12 @@ fn render_table(payload: Payload) -> Result<String, CliError> {
                     "Group ID",
                     row.group_id.map_or_else(String::new, |id| id.to_string()),
                 ),
+                (
+                    "COLOR",
+                    connection
+                        .color
+                        .map_or_else(String::new, |color| color.as_str().to_owned()),
+                ),
             ])
         }
         Payload::ImportSummary(summary) => import_summary_table(&summary),
@@ -269,5 +275,108 @@ mod tests {
         )
         .unwrap();
         assert_eq!(output.stdout, "complete script\n");
+    }
+
+    #[test]
+    fn connections_list_output_is_unchanged_without_color_column() {
+        let row = ConnectionRow {
+            id: 7,
+            name: "prod-ssh".to_owned(),
+            kind: "ssh",
+            host: "10.0.0.1".to_owned(),
+            port: Some(22),
+            group_id: Some(3),
+        };
+        let table = render(
+            Execution::new(Payload::Connections(vec![row.clone()])),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert!(table.stdout.contains("ID"));
+        assert!(table.stdout.contains("NAME"));
+        assert!(table.stdout.contains("GROUP"));
+        assert!(
+            !table.stdout.contains("COLOR"),
+            "connections list must not add a COLOR column: {}",
+            table.stdout
+        );
+
+        let json = render(
+            Execution::new(Payload::Connections(vec![row])),
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+        assert!(parsed[0].get("color").is_none());
+    }
+
+    #[test]
+    fn connections_show_renders_color_row_in_table_and_o1_color_in_json() {
+        use cm_core::{
+            ColorLabel, Connection, ConnectionId, ConnectionKind, ConnectionSettings, LocalSettings,
+        };
+
+        let colored = Connection::new(
+            ConnectionId::new(42),
+            None,
+            "tagged".to_owned(),
+            ConnectionKind::LocalTerminal,
+            ConnectionSettings::Local(LocalSettings::default()),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap()
+        .with_color(Some(ColorLabel::Teal));
+
+        let table = render(
+            Execution::new(Payload::Connection(colored.clone())),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert!(
+            table.stdout.contains("COLOR") && table.stdout.contains("teal"),
+            "connections show table must display COLOR row with label: {}",
+            table.stdout
+        );
+
+        let json = render(
+            Execution::new(Payload::Connection(colored)),
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+        assert_eq!(parsed.get("color").and_then(|v| v.as_str()), Some("teal"));
+
+        let uncolored = Connection::new(
+            ConnectionId::new(43),
+            None,
+            "plain".to_owned(),
+            ConnectionKind::LocalTerminal,
+            ConnectionSettings::Local(LocalSettings::default()),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        let plain_table = render(
+            Execution::new(Payload::Connection(uncolored.clone())),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert!(
+            plain_table.stdout.contains("COLOR"),
+            "connections show table must include COLOR row even when unset: {}",
+            plain_table.stdout
+        );
+        let plain_json = render(
+            Execution::new(Payload::Connection(uncolored)),
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let parsed_plain: serde_json::Value = serde_json::from_str(&plain_json.stdout).unwrap();
+        assert!(parsed_plain.get("color").is_none());
     }
 }

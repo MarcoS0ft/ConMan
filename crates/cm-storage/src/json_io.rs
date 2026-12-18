@@ -515,6 +515,7 @@ fn import_groups(
             name: group.name.clone(),
             sort: group.sort,
             default_credential: new_default_cred,
+            color: group.color,
         })?;
         id_map.insert(group.id, new_id);
         stats.groups_imported += 1;
@@ -571,6 +572,7 @@ fn import_connections(
             conn.created_at,
             conn.updated_at,
         )
+        .map(|connection| connection.with_color(conn.color))
         .map_err(|e| {
             ImportExportError::Malformed(format!(
                 "connection '{}' failed domain validation: {e}",

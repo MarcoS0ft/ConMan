@@ -5,21 +5,21 @@
 
 use cm_core::application::{ApplicationControl, BundledFont};
 use cm_core::{
-    AccentColor, ApplicationSessionStatus, BootstrapDto, Capability, Connection, ConnectionId,
-    ConnectionKind, ConnectionSettings, Credential, CredentialFolder, CredentialFolderId,
-    CredentialId, CredentialKind, CredentialPurpose, CredentialRef, CredentialSource, Density,
-    EffectiveLimits, ExitStatus, GatewayPreferences, Group, GroupId, LocalSettings,
-    MAX_WORKSPACE_RECOVERY_REFS, RdpSettings, SecretRefId, SessionDto, SessionFailureKind,
-    SessionId, SshAuthMethod, SshSettings, TelnetSettings, TerminalTheme, ThemeMode, WorkspaceDto,
-    WorkspaceRevision,
+    AccentColor, ApplicationSessionStatus, BootstrapDto, Capability, ColorLabel, Connection,
+    ConnectionId, ConnectionKind, ConnectionSettings, Credential, CredentialFolder,
+    CredentialFolderId, CredentialId, CredentialKind, CredentialPurpose, CredentialRef,
+    CredentialSource, Density, EffectiveLimits, ExitStatus, GatewayPreferences, Group, GroupId,
+    LocalSettings, MAX_WORKSPACE_RECOVERY_REFS, RdpSettings, SecretRefId, SessionDto,
+    SessionFailureKind, SessionId, SshAuthMethod, SshSettings, TelnetSettings, TerminalTheme,
+    ThemeMode, WorkspaceDto, WorkspaceRevision,
 };
 use cm_web_protocol::{
-    AccentColorDto, BootstrapResultDto, BundledFontDto, CapabilityDto, ConnectionDto,
-    ConnectionKindDto, ConnectionSettingsDto, ControlStateDto, CredentialDto, CredentialFolderDto,
-    CredentialKindDto, CredentialRefDto, CredentialSourceDto, DensityDto, EffectiveLimitsDto,
-    GatewayPreferencesDto, GroupDto, SessionDto as WireSession, SessionFailureKindDto,
-    SessionKindDto, SessionStatusDto, SshAuthMethodDto, TerminalThemeDto, ThemeModeDto,
-    WorkspaceDto as WireWorkspace, WorkspaceSnapshotPayload,
+    AccentColorDto, BootstrapResultDto, BundledFontDto, CapabilityDto, ColorLabelDto,
+    ConnectionDto, ConnectionKindDto, ConnectionSettingsDto, ControlStateDto, CredentialDto,
+    CredentialFolderDto, CredentialKindDto, CredentialRefDto, CredentialSourceDto, DensityDto,
+    EffectiveLimitsDto, GatewayPreferencesDto, GroupDto, SessionDto as WireSession,
+    SessionFailureKindDto, SessionKindDto, SessionStatusDto, SshAuthMethodDto, TerminalThemeDto,
+    ThemeModeDto, WorkspaceDto as WireWorkspace, WorkspaceSnapshotPayload,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,7 +274,33 @@ pub(crate) fn challenge_kind(source: cm_web_protocol::ChallengeKindDto) -> cm_co
     }
 }
 
-fn group(source: GroupDto) -> Group {
+fn color_label_from_wire(source: ColorLabelDto) -> ColorLabel {
+    match source {
+        ColorLabelDto::Red => ColorLabel::Red,
+        ColorLabelDto::Orange => ColorLabel::Orange,
+        ColorLabelDto::Yellow => ColorLabel::Yellow,
+        ColorLabelDto::Green => ColorLabel::Green,
+        ColorLabelDto::Teal => ColorLabel::Teal,
+        ColorLabelDto::Blue => ColorLabel::Blue,
+        ColorLabelDto::Purple => ColorLabel::Purple,
+        ColorLabelDto::Gray => ColorLabel::Gray,
+    }
+}
+
+pub(crate) fn color_label_to_wire(source: ColorLabel) -> ColorLabelDto {
+    match source {
+        ColorLabel::Red => ColorLabelDto::Red,
+        ColorLabel::Orange => ColorLabelDto::Orange,
+        ColorLabel::Yellow => ColorLabelDto::Yellow,
+        ColorLabel::Green => ColorLabelDto::Green,
+        ColorLabel::Teal => ColorLabelDto::Teal,
+        ColorLabel::Blue => ColorLabelDto::Blue,
+        ColorLabel::Purple => ColorLabelDto::Purple,
+        ColorLabel::Gray => ColorLabelDto::Gray,
+    }
+}
+
+pub(crate) fn group(source: GroupDto) -> Group {
     Group {
         id: GroupId::new(source.id.0),
         parent_id: source.parent_id.0.map(|id| GroupId::new(id.0)),
@@ -284,6 +310,26 @@ fn group(source: GroupDto) -> Group {
             .default_credential
             .0
             .map(|id| CredentialId::new(id.0)),
+        color: source.color.0.map(color_label_from_wire),
+    }
+}
+
+pub(crate) fn to_group_dto(source: Group) -> GroupDto {
+    GroupDto {
+        id: cm_web_protocol::DecimalI64(source.id.get()),
+        parent_id: cm_web_protocol::RequiredNullable(
+            source
+                .parent_id
+                .map(|id| cm_web_protocol::DecimalI64(id.get())),
+        ),
+        name: source.name,
+        sort: cm_web_protocol::DecimalI64(source.sort),
+        default_credential: cm_web_protocol::RequiredNullable(
+            source
+                .default_credential
+                .map(|id| cm_web_protocol::DecimalI64(id.get())),
+        ),
+        color: cm_web_protocol::RequiredNullable(source.color.map(color_label_to_wire)),
     }
 }
 
@@ -350,6 +396,7 @@ pub(crate) fn connection(source: ConnectionDto) -> Result<Connection, MappingErr
         },
         CredentialSourceDto::Prompt => CredentialSource::Prompt,
     });
+    let color = source.color.0.map(color_label_from_wire);
     Connection::new(
         ConnectionId::new(source.id.0),
         source.group_id.0.map(|id| GroupId::new(id.0)),
@@ -361,6 +408,7 @@ pub(crate) fn connection(source: ConnectionDto) -> Result<Connection, MappingErr
         source.created_at.0,
         source.updated_at.0,
     )
+    .map(|connection| connection.with_color(color))
     .map_err(|_| MappingError::InvalidConnection)
 }
 
@@ -478,6 +526,7 @@ pub(crate) fn to_connection_dto(source: Connection) -> Result<ConnectionDto, Map
         kind,
         settings,
         credential_source: cm_web_protocol::RequiredNullable(credential_source),
+        color: cm_web_protocol::RequiredNullable(source.color.map(color_label_to_wire)),
         sort: cm_web_protocol::DecimalI64(source.sort),
         created_at: cm_web_protocol::DecimalI64(source.created_at),
         updated_at: cm_web_protocol::DecimalI64(source.updated_at),
@@ -641,5 +690,58 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn connection_and_group_color_round_trip_through_browser_mapping() {
+        use super::{connection, group, to_connection_dto, to_group_dto};
+        use cm_core::{
+            ColorLabel, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Group,
+            GroupId, LocalSettings,
+        };
+
+        for color in [None]
+            .into_iter()
+            .chain(ColorLabel::ALL.into_iter().map(Some))
+        {
+            let core_group = Group {
+                id: GroupId::new(10),
+                parent_id: None,
+                name: "Prod".to_owned(),
+                sort: 0,
+                default_credential: None,
+                color,
+            };
+            let wire_group = to_group_dto(core_group.clone());
+            assert_eq!(group(wire_group.clone()), core_group);
+
+            let core_conn = Connection::new(
+                ConnectionId::new(20),
+                Some(GroupId::new(10)),
+                "App".to_owned(),
+                ConnectionKind::LocalTerminal,
+                ConnectionSettings::Local(LocalSettings::default()),
+                None,
+                1,
+                100,
+                200,
+            )
+            .unwrap()
+            .with_color(color);
+            let wire_conn = to_connection_dto(core_conn.clone()).unwrap();
+            assert_eq!(connection(wire_conn.clone()).unwrap(), core_conn);
+
+            let mapped_ws = workspace(WireWorkspace {
+                revision: DecimalU64(3),
+                connections: vec![wire_conn],
+                groups: vec![wire_group],
+                credentials: Vec::new(),
+                credential_folders: Vec::new(),
+                recovery_required: Vec::new(),
+            })
+            .unwrap();
+            assert_eq!(mapped_ws.groups[0].color, color);
+            assert_eq!(mapped_ws.connections[0].color, color);
+        }
     }
 }

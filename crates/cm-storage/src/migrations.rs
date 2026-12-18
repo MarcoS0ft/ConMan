@@ -3,7 +3,7 @@ use rusqlite::OptionalExtension as _;
 use crate::error::StorageError;
 
 /// Latest schema version this build understands.
-pub const CURRENT_VERSION: u32 = 4;
+pub const CURRENT_VERSION: u32 = 5;
 
 /// Ordered migration scripts. Index `i` upgrades from version `i` to `i+1`,
 /// i.e. `MIGRATIONS[0]` is the v0→v1 script (the initial schema).
@@ -12,6 +12,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (2, include_str!("../migrations/v2.sql")),
     (3, include_str!("../migrations/v3.sql")),
     (4, include_str!("../migrations/v4.sql")),
+    (5, include_str!("../migrations/v5.sql")),
 ];
 
 /// Applies all pending migrations on `conn`. Safe to call on a fresh (empty)
@@ -464,5 +465,97 @@ mod tests {
             )
             .expect("read connection");
         assert_eq!(name, "with-credential");
+    }
+
+    #[test]
+    fn v4_to_v5_migration_adds_color_columns() {
+        let mut conn = open_in_memory();
+
+        // Set up v4 (no color columns yet).
+        setup_db_at_version(&mut conn, 4).expect("v4 setup");
+
+        conn.execute("INSERT INTO groups (name, sort) VALUES ('prod', 0)", [])
+            .expect("insert group");
+        conn.execute(
+            "INSERT INTO connections \
+             (group_id, kind, name, settings_json, sort, created_at, updated_at) \
+             VALUES (1, 'ssh', 'prod-web', '{}', 0, 0, 0)",
+            [],
+        )
+        .expect("insert connection");
+
+        let conn_color_missing = conn
+            .query_row("SELECT color FROM connections LIMIT 1", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .is_err();
+        assert!(
+            conn_color_missing,
+            "connections.color should not exist in v4 schema"
+        );
+        let group_color_missing = conn
+            .query_row("SELECT color FROM groups LIMIT 1", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .is_err();
+        assert!(
+            group_color_missing,
+            "groups.color should not exist in v4 schema"
+        );
+
+        run_migrations(&mut conn).expect("migrate v4 → current");
+
+        let version: u32 = conn
+            .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
+            .expect("version row");
+        assert_eq!(
+            version, CURRENT_VERSION,
+            "should be at the current version after migration"
+        );
+
+        // Pre-migration rows survive with color defaulting to NULL.
+        let (group_name, group_color): (String, Option<String>) = conn
+            .query_row(
+                "SELECT name, color FROM groups WHERE name = 'prod'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("read group");
+        assert_eq!(group_name, "prod");
+        assert_eq!(group_color, None);
+
+        let (conn_name, conn_color): (String, Option<String>) = conn
+            .query_row(
+                "SELECT name, color FROM connections WHERE name = 'prod-web'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("read connection");
+        assert_eq!(conn_name, "prod-web");
+        assert_eq!(conn_color, None);
+
+        // New columns accept colour labels on both tables.
+        conn.execute("UPDATE groups SET color = 'red' WHERE name = 'prod'", [])
+            .expect("update group color");
+        conn.execute(
+            "UPDATE connections SET color = 'teal' WHERE name = 'prod-web'",
+            [],
+        )
+        .expect("update connection color");
+
+        let updated_group_color: Option<String> = conn
+            .query_row("SELECT color FROM groups WHERE name = 'prod'", [], |r| {
+                r.get(0)
+            })
+            .expect("read updated group color");
+        let updated_conn_color: Option<String> = conn
+            .query_row(
+                "SELECT color FROM connections WHERE name = 'prod-web'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read updated connection color");
+        assert_eq!(updated_group_color.as_deref(), Some("red"));
+        assert_eq!(updated_conn_color.as_deref(), Some("teal"));
     }
 }

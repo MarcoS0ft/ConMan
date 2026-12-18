@@ -1013,6 +1013,7 @@ fn wire_group_save(ctx: &Ctx) {
                 name: form.name.to_string(),
                 sort,
                 default_credential,
+                color: None,
             };
             if let Err(e) = repo_gs.upsert_group(&group) {
                 tracing::warn!("upsert group failed: {e}");
@@ -2180,6 +2181,7 @@ mod tests {
             name: name.to_owned(),
             sort,
             default_credential: None,
+            color: None,
         }
     }
 
@@ -2246,6 +2248,7 @@ mod tests {
             name: name.to_owned(),
             sort,
             default_credential: None,
+            color: None,
         }
     }
 
