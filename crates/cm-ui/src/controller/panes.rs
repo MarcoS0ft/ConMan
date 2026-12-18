@@ -3141,6 +3141,7 @@ pub(super) fn reattach_session(
             can_duplicate: !is_remote,
             move_targets: ModelRc::default(),
         });
+        ui.invoke_dismiss_settings_page();
         ui.set_active_tab(active as i32);
         ui.set_tab_scroll_reveal_rev(ui.get_tab_scroll_reveal_rev().wrapping_add(1));
         ui.set_pane_layout(0);
@@ -3162,6 +3163,7 @@ pub(super) fn reattach_session(
     // Update the detached count.
     let count = state.borrow().detached.len();
     ui.set_detached_count(count as i32);
+    tabs::defer_focus_active_session(ui);
 }
 
 // ── P14.6: Join, separate, and reattach-into-split operations ─────────────────
@@ -3393,6 +3395,7 @@ fn finalize_pane_move_ui(
     };
     // Update tab/pane selection properties before re-borrowing `State` for
     // structural rendering so any synchronous Slint observer cannot conflict.
+    ui.invoke_dismiss_settings_page();
     ui.set_active_tab(active as i32);
     ui.set_pane_layout(layout_to_int(pane_layout));
     ui.set_active_pane(active_pane as i32);

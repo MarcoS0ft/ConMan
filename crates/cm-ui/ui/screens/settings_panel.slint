@@ -215,6 +215,7 @@ export component SettingsPanel inherits Rectangle {
     in property <bool> native-settings-available: false;
 
     // ── Page navigation & search state ─────────────────────────────────────
+    in property <bool> open: false;
     in-out property <int> active-section: 0;
     in property <int> open-revision: 0;
     in property <int> scroll-revision: 0;
@@ -372,7 +373,9 @@ export component SettingsPanel inherits Rectangle {
         running: false;
         triggered => {
             self.running = false;
-            settings-search-input.focus();
+            if (root.open) {
+                settings-search-input.focus();
+            }
         }
     }
 
@@ -387,7 +390,9 @@ export component SettingsPanel inherits Rectangle {
     }
 
     changed open-revision => {
-        settings-search-input.focus();
+        if (root.open) {
+            settings-search-input.focus();
+        }
     }
 
     changed scroll-revision => {

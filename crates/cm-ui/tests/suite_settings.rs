@@ -44,6 +44,8 @@ fn settings_suite() {
     palette_settings_deep_links_and_quick_theme_toggles_apply_and_persist();
     settings_editable_focus_teardown_and_palette_escape_over_settings();
     terminal_and_rdp_ctrl_comma_and_escape_have_zero_key_leakage();
+    palette_reattach_and_pane_move_over_settings_dismiss_settings_and_untrap_focus();
+    palette_over_settings_hides_occluded_session_and_pane_actions();
 }
 
 fn platform_shell_placeholders_are_truthful() {
@@ -1259,4 +1261,355 @@ fn terminal_and_rdp_ctrl_comma_and_escape_have_zero_key_leakage() {
         rdp_before_win_comma_close,
         "Ctrl-then-comma release after Ctrl+, close must leak zero RDP KeyUp PDUs"
     );
+}
+
+fn dispatch_ctrl_k(ui: &cm_ui::AppWindow) {
+    use slint::platform::{Key, WindowEvent};
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "k".into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: "k".into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+}
+
+/// Finding 1: reattaching a detached session via Ctrl+K (or moving a pane into
+/// a split) while `settings-page-open == true` must dismiss Settings, activate
+/// the target tab, and release keyboard focus from `settings-search-input`.
+fn palette_reattach_and_pane_move_over_settings_dismiss_settings_and_untrap_focus() {
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+
+    // Create a detached session so Ctrl+K offers "Reattach: ...".
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    h.ui.invoke_detach_session();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_detached_count(), 1);
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+
+    // Open Settings and focus the Search LineEdit so EditableFocus is active.
+    dispatch_ctrl_comma(&h.ui);
+    assert!(h.ui.get_settings_page_open());
+    find_by_id(&h.ui, "SettingsPanel::settings-search-input")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(
+        h.ui.get_editable_focus_active(),
+        "focusing Search settings must activate EditableFocus"
+    );
+
+    // Open Ctrl+K over Settings, filter for Reattach, and activate the entry.
+    dispatch_ctrl_k(&h.ui);
+    assert!(h.ui.get_palette_open());
+    assert!(h.ui.get_settings_page_open());
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("Reattach");
+    pump_ticks(1);
+
+    let actions = h.ui.get_palette_actions();
+    let reattach_labels: Vec<String> = (0..actions.row_count())
+        .filter_map(|i| actions.row_data(i).map(|a| a.label.to_string()))
+        .collect();
+    assert_eq!(
+        reattach_labels.len(),
+        1,
+        "only new-tab Reattach (not Reattach in split) must be listed over Settings: {reattach_labels:?}"
+    );
+    assert!(reattach_labels[0].starts_with("Reattach: "));
+
+    let palette = find_singleton(&h.ui, "CommandPalette");
+    let expected_row_label = format!(
+        "{} \u{2014} Restore detached session to a new tab",
+        reattach_labels[0]
+    );
+    find_descendant_by_label(&palette, &expected_row_label).invoke_accessible_default_action();
+    pump_ticks(2); // Past 1ms defer_focus_active_session timer.
+
+    assert!(
+        !h.ui.get_settings_page_open(),
+        "reattaching a detached session via Ctrl+K must dismiss Settings"
+    );
+    assert_eq!(h.ui.get_detached_count(), 0);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+    assert_eq!(
+        h.ui.get_active_tab(),
+        1,
+        "reattached session tab must become active"
+    );
+    assert!(
+        !h.ui.get_editable_focus_active(),
+        "focus must not remain trapped in settings-search-input after reattach"
+    );
+    assert!(
+        ElementHandle::find_by_element_id(&h.ui, "SettingsPanel::settings-search-input")
+            .next()
+            .is_none(),
+        "SettingsPanel must be unmounted after reattach dismisses Settings"
+    );
+
+    // Global Ctrl+Tab switches to tab 0 cleanly, confirming focus is unstranded.
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Tab.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Tab.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    pump_ticks(2);
+    assert_eq!(
+        h.ui.get_active_tab(),
+        0,
+        "Ctrl+Tab must switch tabs cleanly after reattach"
+    );
+
+    // Moving a pane across tabs via `finalize_pane_move_ui` while Settings is
+    // open must also dismiss Settings and release EditableFocus.
+    let tabs = h.ui.get_tabs();
+    let src_tab_id = tabs.row_data(1).expect("tab 1").id;
+    let dst_tab_id = tabs.row_data(0).expect("tab 0").id;
+    dispatch_ctrl_comma(&h.ui);
+    assert!(h.ui.get_settings_page_open());
+    find_by_id(&h.ui, "SettingsPanel::settings-search-input")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(h.ui.get_editable_focus_active());
+
+    h.ui.invoke_tab_move_into_split(src_tab_id, dst_tab_id, 1);
+    pump_ticks(2);
+    assert!(
+        !h.ui.get_settings_page_open(),
+        "pane move across tabs must dismiss Settings"
+    );
+    assert!(
+        !h.ui.get_editable_focus_active(),
+        "pane move across tabs must release EditableFocus from settings-search-input"
+    );
+    assert_eq!(h.ui.get_tabs().row_count(), 1);
+    assert_eq!(h.ui.get_pane_layout(), 1);
+}
+
+/// Finding 2: opening Ctrl+K while `settings-page-open == true` over a live
+/// session (terminal or RDP) must expose ZERO occluded-session/pane actions
+/// while still exposing SETTINGS deep-links, quick theme toggles, CONNECTIONS,
+/// `Switch to:`, and `Reattach:`.
+fn palette_over_settings_hides_occluded_session_and_pane_actions() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+
+    // Seed a saved connection so CONNECTIONS ("Connect: ...") is populated.
+    h.ui.invoke_new_connection("".into());
+    let mut form = h.ui.get_profile_form();
+    form.name = "prod-ssh".into();
+    form.kind = 0; // SSH
+    form.host = "10.42.0.10".into();
+    form.username = "ops".into();
+    form.auth_method = 2; // Agent
+    h.ui.set_profile_form(form);
+    h.ui.invoke_profile_save();
+
+    // Seed a detached session AND a second live tab so Reattach, Switch to,
+    // Join tab, Connect in split, Reattach in split, and split/session actions
+    // would all normally be eligible on the active live terminal tab.
+    h.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    h.ui.invoke_detach_session();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_detached_count(), 1);
+    h.ui.invoke_new_tab();
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tabs().row_count(), 2);
+
+    let snapshot_palette = |ui: &cm_ui::AppWindow| -> Vec<(String, String)> {
+        let actions = ui.get_palette_actions();
+        (0..actions.row_count())
+            .filter_map(|i| {
+                actions
+                    .row_data(i)
+                    .map(|a| (a.category.to_string(), a.label.to_string()))
+            })
+            .collect()
+    };
+
+    // Baseline (Settings closed): occluded session & pane actions ARE present.
+    h.ui.invoke_open_palette();
+    let baseline = snapshot_palette(&h.ui);
+    for expected in [
+        "Find",
+        "Split right",
+        "Detach session",
+        "Toggle broadcast",
+        "Broadcast target\u{2026}",
+        "Connect in split: prod-ssh",
+    ] {
+        assert!(
+            baseline.iter().any(|(_, label)| label == expected),
+            "baseline Ctrl+K over live terminal must include {expected:?}"
+        );
+    }
+    // Keep the index of Split right and Find from the baseline payload table to
+    // verify the defense-in-depth runtime guard in `dispatch_palette_action`.
+    let split_idx = baseline
+        .iter()
+        .position(|(_, label)| label == "Split right")
+        .expect("baseline Split right index");
+    let find_idx = baseline
+        .iter()
+        .position(|(_, label)| label == "Find")
+        .expect("baseline Find index");
+    h.ui.invoke_close_palette();
+
+    // Defense-in-depth check: even if stale occluded payloads are dispatched
+    // while Settings is open, `dispatch_palette_action` must refuse them.
+    dispatch_ctrl_comma(&h.ui);
+    assert!(h.ui.get_settings_page_open());
+    assert_eq!(h.ui.get_pane_layout(), 0);
+    assert!(!h.ui.get_terminal_search_open());
+    h.ui.invoke_palette_activated(split_idx as i32);
+    h.ui.invoke_palette_activated(find_idx as i32);
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_pane_layout(),
+        0,
+        "stale Split right dispatch must be a no-op while Settings is open"
+    );
+    assert!(
+        !h.ui.get_terminal_search_open(),
+        "stale Find dispatch must be a no-op while Settings is open"
+    );
+
+    // Open Ctrl+K while Settings is open over the live terminal tab.
+    dispatch_ctrl_k(&h.ui);
+    assert!(h.ui.get_palette_open());
+    assert!(h.ui.get_settings_page_open());
+
+    let assert_no_occluded = |entries: &[(String, String)], context: &str| {
+        for (cat, label) in entries {
+            assert_ne!(
+                cat, "PANES",
+                "{context}: unexpected PANES action {label:?} while Settings is open"
+            );
+            assert_ne!(
+                cat, "SESSION",
+                "{context}: unexpected SESSION action {label:?} while Settings is open"
+            );
+            assert!(
+                !label.starts_with("Connect in split: ")
+                    && !label.starts_with("Reattach in split: ")
+                    && !label.starts_with("Join tab: "),
+                "{context}: unexpected occluded split/join action {label:?} while Settings is open"
+            );
+        }
+        for forbidden in [
+            "Find",
+            "Copy Selection",
+            "Copy Visible Screen",
+            "Copy All Scrollback",
+            "Paste",
+            "Split right",
+            "Split down",
+            "Split right with\u{2026}",
+            "Split down with\u{2026}",
+            "Close pane",
+            "Detach session",
+            "Toggle broadcast",
+            "Broadcast target\u{2026}",
+            "Zoom pane",
+            "Equalize panes",
+            "Move pane to new tab",
+            "Send Ctrl+Alt+Delete",
+            "Send Windows/Super",
+            "Send Alt+Tab",
+            "Release Modifiers",
+        ] {
+            assert!(
+                !entries.iter().any(|(_, label)| label == forbidden),
+                "{context}: forbidden occluded action {forbidden:?} appeared over Settings"
+            );
+        }
+    };
+
+    let over_settings_empty = snapshot_palette(&h.ui);
+    assert_no_occluded(&over_settings_empty, "terminal empty query");
+
+    // Verify allowed actions remain available over Settings.
+    for required in [
+        "Open Settings",
+        "Settings: Appearance",
+        "Settings: Security",
+        "Theme: Light",
+        "Terminal theme: Light",
+        "Connect: prod-ssh",
+        "New local tab",
+        "Quick connect\u{2026}",
+    ] {
+        assert!(
+            over_settings_empty
+                .iter()
+                .any(|(_, label)| label == required),
+            "Ctrl+K over Settings must keep {required:?}"
+        );
+    }
+    assert!(
+        over_settings_empty
+            .iter()
+            .any(|(_, label)| label.starts_with("Switch to: ")),
+        "Ctrl+K over Settings must keep Switch to: entries"
+    );
+    assert!(
+        over_settings_empty
+            .iter()
+            .any(|(_, label)| label.starts_with("Reattach: ")),
+        "Ctrl+K over Settings must keep Reattach: entries"
+    );
+
+    // Editing the query (`wire_palette_edited`) must also keep occluded actions hidden.
+    let input = find_by_id(&h.ui, "CommandPalette::input");
+    for query in [
+        "find",
+        "split",
+        "detach",
+        "broadcast",
+        "join",
+        "reattach",
+        "connect",
+    ] {
+        input.set_accessible_value(query);
+        pump_ticks(1);
+        let filtered = snapshot_palette(&h.ui);
+        assert_no_occluded(&filtered, &format!("terminal query {query:?}"));
+    }
+    h.ui.invoke_close_palette();
+    h.ui.invoke_close_settings_page();
+
+    // Repeat over a live RDP session to verify RDP-specific actions
+    // (`Send Ctrl+Alt+Delete`, etc.) are also suppressed behind Settings.
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1); // RDP
+    h.ui.set_qc_host("rdp-palette-guard.example.invalid".into());
+    h.ui.set_qc_username("operator".into());
+    h.ui.set_qc_secret("synthetic-password".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(1);
+
+    dispatch_ctrl_comma(&h.ui);
+    assert!(h.ui.get_settings_page_open());
+    dispatch_ctrl_k(&h.ui);
+    assert!(h.ui.get_palette_open());
+    let rdp_over_settings = snapshot_palette(&h.ui);
+    assert_no_occluded(&rdp_over_settings, "RDP empty query");
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("ctrl");
+    pump_ticks(1);
+    let rdp_filtered = snapshot_palette(&h.ui);
+    assert_no_occluded(&rdp_filtered, "RDP query \"ctrl\"");
 }

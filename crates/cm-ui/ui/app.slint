@@ -5280,6 +5280,7 @@ export component AppWindow inherits Window {
                 y: 0px;
                 width: 100%;
                 height: 100%;
+                open: root.settings-page-open && !root.blocking-modal-open;
                 preferences-writable: root.workspace-writable;
                 native-settings-available: root.native-settings-available;
                 active-section      <=> root.settings-active-section;

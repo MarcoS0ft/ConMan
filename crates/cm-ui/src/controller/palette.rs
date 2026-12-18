@@ -111,6 +111,48 @@ pub(super) enum PalettePayload {
     },
 }
 
+impl PalettePayload {
+    /// Whether this payload operates on the occluded session or pane canvas
+    /// behind the full-page Settings overlay and must be suppressed while
+    /// `settings-page-open` is `true`.
+    fn is_occluded_by_settings(self) -> bool {
+        matches!(
+            self,
+            Self::Command(
+                PaletteCommand::SplitRight
+                    | PaletteCommand::SplitDown
+                    | PaletteCommand::SplitRightWith
+                    | PaletteCommand::SplitDownWith
+                    | PaletteCommand::EqualizePanes
+                    | PaletteCommand::ToggleZoomPane
+                    | PaletteCommand::SwapPaneLeft
+                    | PaletteCommand::SwapPaneRight
+                    | PaletteCommand::SwapPaneUp
+                    | PaletteCommand::SwapPaneDown
+                    | PaletteCommand::MovePaneToNewTab
+                    | PaletteCommand::ClosePane
+                    | PaletteCommand::DetachSession
+                    | PaletteCommand::ToggleBroadcast
+                    | PaletteCommand::BroadcastTarget
+                    | PaletteCommand::CopySelection
+                    | PaletteCommand::CopyVisibleScreen
+                    | PaletteCommand::CopyAllScrollback
+                    | PaletteCommand::Paste
+                    | PaletteCommand::Find
+                    | PaletteCommand::SendCtrlAltDelete
+                    | PaletteCommand::SendWindowsKey
+                    | PaletteCommand::SendAltTab
+                    | PaletteCommand::ReleaseModifiers
+            ) | Self::ConnectInSplitSaved(_)
+                | Self::JoinTab(_)
+                | Self::ReattachInSplit(_)
+                | Self::SplitWithLocal(_)
+                | Self::SplitWithSaved { .. }
+                | Self::MovePaneToTab { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PaletteTabEntry {
     pub(super) tab_idx: usize,
@@ -129,6 +171,7 @@ pub(super) struct PaletteActiveTabContext {
     pub(super) pane_split_available: bool,
     pub(super) pane_move_available: bool,
     pub(super) agent_mode_available: bool,
+    pub(super) settings_page_open: bool,
 }
 
 impl PaletteActiveTabContext {
@@ -215,6 +258,7 @@ fn collect_palette_tabs(st: &State, tab_model: &Rc<VecModel<TabItem>>) -> Vec<Pa
 }
 
 fn collect_active_tab_context(st: &State, ui: &AppWindow) -> PaletteActiveTabContext {
+    let settings_page_open = ui.get_settings_page_open();
     let agent_mode_available = ui.get_agent_mode_available();
     match st.tabs.get(st.active) {
         Some(tab) => PaletteActiveTabContext {
@@ -222,12 +266,14 @@ fn collect_active_tab_context(st: &State, ui: &AppWindow) -> PaletteActiveTabCon
             active_is_home: tab.is_empty,
             active_pane_count: tab.pane_group.count(),
             active_is_zoomed: tab.zoomed_pane.is_some(),
-            pane_split_available: ui.get_pane_split_available(),
-            pane_move_available: ui.get_pane_move_available(),
+            pane_split_available: ui.get_pane_split_available() && !settings_page_open,
+            pane_move_available: ui.get_pane_move_available() && !settings_page_open,
             agent_mode_available,
+            settings_page_open,
         },
         None => PaletteActiveTabContext {
             agent_mode_available,
+            settings_page_open,
             ..PaletteActiveTabContext::default()
         },
     }
@@ -250,7 +296,11 @@ fn wire_open_palette(ctx: &Ctx) {
                         st.conn_tree.groups(),
                         st.conn_tree.connections(),
                     );
-                    let focused = sessions::focused_session_kind(&st);
+                    let focused = if ui.get_settings_page_open() {
+                        sessions::FocusedSessionKind::None
+                    } else {
+                        sessions::focused_session_kind(&st)
+                    };
                     let tabs = collect_palette_tabs(&st, &tab_model_op);
                     let active_ctx = collect_active_tab_context(&st, &ui);
                     (labels, saved, focused, tabs, active_ctx)
@@ -316,11 +366,22 @@ fn wire_palette_closed(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move || {
             state.borrow_mut().palette_mode = PaletteMode::Normal;
-            if let Some(ui) = weak.upgrade()
-                && ui.get_settings_page_open()
-            {
-                ui.set_settings_open_revision(ui.get_settings_open_revision().wrapping_add(1));
-            }
+            // Defer Settings focus restoration past any synchronous
+            // `palette-activated` dispatch that follows `close-palette()`.
+            // Otherwise activating an action that dismisses Settings (e.g.
+            // Reattach, Switch to, New local tab, Connect) or opens a modal
+            // would still trigger `changed open-revision` on the unmounting
+            // or occluded `SettingsPanel` and strand `EditableFocus`.
+            let weak = weak.clone();
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                if let Some(ui) = weak.upgrade()
+                    && ui.get_settings_page_open()
+                    && !ui.get_palette_open()
+                    && !ui.get_blocking_modal_open()
+                {
+                    ui.set_settings_open_revision(ui.get_settings_open_revision().wrapping_add(1));
+                }
+            });
         }
     });
 }
@@ -461,17 +522,25 @@ fn wire_palette_edited(ctx: &Ctx) {
                 PaletteMode::Normal => {
                     let (labels, saved, focused, tabs, active_ctx) = {
                         let st = state.borrow();
+                        let ui_opt = weak.upgrade();
+                        let settings_open = ui_opt
+                            .as_ref()
+                            .is_some_and(|ui| ui.get_settings_page_open());
                         let labels: Vec<String> =
                             st.detached.iter().map(|d| d.label.clone()).collect();
                         let saved = ordered_palette_connections(
                             st.conn_tree.groups(),
                             st.conn_tree.connections(),
                         );
-                        let focused = sessions::focused_session_kind(&st);
+                        let focused = if settings_open {
+                            sessions::FocusedSessionKind::None
+                        } else {
+                            sessions::focused_session_kind(&st)
+                        };
                         let tabs = collect_palette_tabs(&st, &tab_model_pe);
-                        let active_ctx = weak
-                            .upgrade()
-                            .map(|ui| collect_active_tab_context(&st, &ui))
+                        let active_ctx = ui_opt
+                            .as_ref()
+                            .map(|ui| collect_active_tab_context(&st, ui))
                             .unwrap_or_default();
                         (labels, saved, focused, tabs, active_ctx)
                     };
@@ -658,6 +727,12 @@ pub(super) fn dispatch_palette_action(
     let Some(payload) = palette_payloads.borrow().get(idx).copied() else {
         return;
     };
+    // Guard occluded session/pane actions (PANES, FOCUSED SESSION, split/join
+    // payloads) so stale or direct palette dispatches never mutate an occluded
+    // session invisibly behind the Settings overlay.
+    if ui.get_settings_page_open() && payload.is_occluded_by_settings() {
+        return;
+    }
     match payload {
         // ── ACTIONS ───────────────────────────────────────────────────────────
         PalettePayload::Command(PaletteCommand::QuickConnect) => ui.set_quick_connect_open(true),
@@ -2059,6 +2134,9 @@ fn filter_palette_entries_for(
             });
         }
     }
+    if active_ctx.settings_page_open {
+        all.retain(|c| !c.payload.is_occluded_by_settings());
+    }
     finalize_palette_candidates(all, query)
 }
 
@@ -2685,6 +2763,7 @@ mod tests {
             pane_split_available: true,
             pane_move_available: true,
             agent_mode_available: false,
+            settings_page_open: false,
         };
         let split_entries = filter_palette_entries_for(
             "connect in split api",
@@ -2752,6 +2831,7 @@ mod tests {
             pane_split_available: true,
             pane_move_available: true,
             agent_mode_available: false,
+            settings_page_open: false,
         };
         let entries = filter_palette_entries_for(
             "",
@@ -2804,6 +2884,7 @@ mod tests {
             pane_split_available: true,
             pane_move_available: true,
             agent_mode_available: false,
+            settings_page_open: false,
         };
         let multi_entries = filter_palette_entries_for(
             "",
@@ -2861,6 +2942,7 @@ mod tests {
                 pane_split_available: true,
                 pane_move_available: true,
                 agent_mode_available: false,
+                settings_page_open: false,
             },
             PaletteActiveTabContext {
                 active_tab: Some(0),
@@ -2870,6 +2952,7 @@ mod tests {
                 pane_split_available: false,
                 pane_move_available: false,
                 agent_mode_available: false,
+                settings_page_open: false,
             },
         ] {
             let entries = filter_palette_entries_for(
@@ -2905,6 +2988,7 @@ mod tests {
             pane_split_available: true,
             pane_move_available: true,
             agent_mode_available: false,
+            settings_page_open: false,
         };
         let split_entries = filter_palette_entries_for(
             "",
@@ -3016,6 +3100,7 @@ mod tests {
             pane_split_available: true,
             pane_move_available: true,
             agent_mode_available: false,
+            settings_page_open: false,
         };
         let entries = filter_palette_entries_for(
             "",
@@ -3238,6 +3323,79 @@ mod tests {
                     .iter()
                     .map(|(a, p)| (a.label.to_string(), *p))
                     .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn palette_over_settings_omits_occluded_pane_and_session_actions() {
+        let tabs = vec![
+            PaletteTabEntry {
+                tab_idx: 0,
+                tab_id: 1,
+                title: "shell 1".to_owned(),
+                is_home: false,
+                pane_count: 1,
+            },
+            PaletteTabEntry {
+                tab_idx: 1,
+                tab_id: 2,
+                title: "shell 2".to_owned(),
+                is_home: false,
+                pane_count: 1,
+            },
+        ];
+        let saved = vec![SavedConnectionEntry {
+            id: ConnectionId::new(11),
+            name: "prod-ssh".to_owned(),
+            group_path: "Prod".to_owned(),
+            host: "10.0.0.1".to_owned(),
+            kind: "SSH",
+            glyph: "\u{F0317}",
+        }];
+        let detached = vec!["bg-1".to_owned()];
+        let settings_ctx = PaletteActiveTabContext {
+            active_tab: Some(0),
+            active_is_home: false,
+            active_pane_count: 2,
+            active_is_zoomed: false,
+            pane_split_available: false,
+            pane_move_available: false,
+            agent_mode_available: false,
+            settings_page_open: true,
+        };
+
+        let entries = filter_palette_entries_for(
+            "",
+            &detached,
+            &tabs,
+            &saved,
+            sessions::FocusedSessionKind::None,
+            settings_ctx,
+        );
+        assert!(
+            entries.iter().all(|(a, p)| {
+                a.category.as_str() != "PANES"
+                    && a.category.as_str() != "SESSION"
+                    && !p.is_occluded_by_settings()
+            }),
+            "Settings overlay must suppress all occluded PANES/SESSION/split entries"
+        );
+        for required_label in [
+            "Open Settings",
+            "Settings: Appearance",
+            "Theme: Light",
+            "Connect: prod-ssh",
+            "Switch to: shell 1",
+            "Reattach: bg-1",
+            "New local tab",
+            "Quick connect\u{2026}",
+        ] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|(a, _)| a.label.as_str() == required_label),
+                "expected allowed entry {required_label:?} to remain visible over Settings"
             );
         }
     }
