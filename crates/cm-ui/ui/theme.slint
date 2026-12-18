@@ -105,6 +105,67 @@ export global Theme {
   out property <color> color-connecting-foreground: dark-mode ? #d8a623 : #765600;
   out property <color> color-error-foreground:      dark-mode ? #f85149 : #a1261b;
 
+  // ── Connection colour labels (P14.10 Part B) ────────────────────────────
+  // One solid + subtle pair for each `cm_core::ColorLabel` in canonical order
+  // (1=red, 2=orange, 3=yellow, 4=green, 5=teal, 6=blue, 7=purple, 8=gray).
+  // Every solid colour achieves >= 3.8:1 non-text graphical contrast against
+  // every chrome surface (base, elevated, card, overlay, strip) in both dark
+  // and light themes, while staying distinct from adjacent labels and fixed
+  // status colours. Components read these through `color-label-solid(idx)` /
+  // `color-label-subtle(idx)` with zero hardcoded literals outside this file.
+  out property <color> color-label-red:           dark-mode ? #ef5a66 : #c92a37;
+  out property <color> color-label-red-subtle:    color-label-red.with-alpha(dark-mode ? 0.14 : 0.09);
+  out property <color> color-label-orange:        dark-mode ? #f28b3c : #bd4f00;
+  out property <color> color-label-orange-subtle: color-label-orange.with-alpha(dark-mode ? 0.14 : 0.09);
+  out property <color> color-label-yellow:        dark-mode ? #e3b341 : #8c6500;
+  out property <color> color-label-yellow-subtle: color-label-yellow.with-alpha(dark-mode ? 0.14 : 0.09);
+  out property <color> color-label-green:         dark-mode ? #4cc764 : #1b7a34;
+  out property <color> color-label-green-subtle:  color-label-green.with-alpha(dark-mode ? 0.14 : 0.09);
+  out property <color> color-label-teal:          dark-mode ? #2dd4bf : #0d7a78;
+  out property <color> color-label-teal-subtle:   color-label-teal.with-alpha(dark-mode ? 0.14 : 0.09);
+  out property <color> color-label-blue:          dark-mode ? #58a6ff : #1d63cc;
+  out property <color> color-label-blue-subtle:   color-label-blue.with-alpha(dark-mode ? 0.14 : 0.09);
+  out property <color> color-label-purple:        dark-mode ? #bc8cff : #7542c8;
+  out property <color> color-label-purple-subtle: color-label-purple.with-alpha(dark-mode ? 0.14 : 0.09);
+  out property <color> color-label-gray:          dark-mode ? #8b949e : #5b636e;
+  out property <color> color-label-gray-subtle:   color-label-gray.with-alpha(dark-mode ? 0.14 : 0.09);
+
+  public pure function color-label-solid(idx: int) -> color {
+    idx == 1 ? self.color-label-red
+      : idx == 2 ? self.color-label-orange
+      : idx == 3 ? self.color-label-yellow
+      : idx == 4 ? self.color-label-green
+      : idx == 5 ? self.color-label-teal
+      : idx == 6 ? self.color-label-blue
+      : idx == 7 ? self.color-label-purple
+      : idx == 8 ? self.color-label-gray
+      : transparent
+  }
+
+  public pure function color-label-subtle(idx: int) -> color {
+    idx == 1 ? self.color-label-red-subtle
+      : idx == 2 ? self.color-label-orange-subtle
+      : idx == 3 ? self.color-label-yellow-subtle
+      : idx == 4 ? self.color-label-green-subtle
+      : idx == 5 ? self.color-label-teal-subtle
+      : idx == 6 ? self.color-label-blue-subtle
+      : idx == 7 ? self.color-label-purple-subtle
+      : idx == 8 ? self.color-label-gray-subtle
+      : transparent
+  }
+
+  public pure function color-label-name(idx: int) -> string {
+    idx == 1 ? "red"
+      : idx == 2 ? "orange"
+      : idx == 3 ? "yellow"
+      : idx == 4 ? "green"
+      : idx == 5 ? "teal"
+      : idx == 6 ? "blue"
+      : idx == 7 ? "purple"
+      : idx == 8 ? "gray"
+      : "none"
+  }
+
   // ── Spacing scale (logical px, 4px base — multiples only) ──────────────────
   out property <length> space-1:   4px;
   out property <length> space-2:   8px;

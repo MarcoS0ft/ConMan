@@ -4627,8 +4627,10 @@ fn tick_tab(
         // not only the active one (fix j: background tabs must sync their badge).
         if let Some(mut item) = tab_model.row_data(i) {
             let new_count = st.tabs[i].pane_group.count() as i32;
-            if item.pane_count != new_count {
+            let new_color = tabs::tab_color_label(&st.tabs[i], &st.conn_tree);
+            if item.pane_count != new_count || item.color_label != new_color {
                 item.pane_count = new_count;
+                item.color_label = new_color;
                 tab_model.set_row_data(i, item);
             }
         }

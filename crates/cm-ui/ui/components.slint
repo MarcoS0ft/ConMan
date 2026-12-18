@@ -622,6 +622,103 @@ export component FormField {
   }
 }
 
+// ── ColorSwatchPicker ────────────────────────────────────────────────────────
+// Radio-group swatch row for `cm_core::ColorLabel` selection: `0` = None plus
+// the 8 canonical labels (`1..=8`: red, orange, yellow, green, teal, blue,
+// purple, gray). Every swatch is keyboard-reachable via FocusScope (Space/Return)
+// and carries `accessible-role: radio-button`, `accessible-checked`, and an
+// explicit `"Colour: <name>"` label.
+export component ColorSwatchPicker {
+  in-out property <int> selected: 0;
+  // When `selected == 0` and an ancestor group supplies a colour (`1..=8`),
+  // subtly ring the inherited swatch alongside the "(from group)" hint.
+  in property <int> inherited-color: 0;
+  in property <bool> enabled: true;
+  callback changed(int);
+
+  accessible-role: radio-group;
+
+  HorizontalLayout {
+    spacing: Theme.space-1;
+    alignment: start;
+
+    for idx in [0, 1, 2, 3, 4, 5, 6, 7, 8] : color-swatch := Rectangle {
+      width: 26px;
+      height: 26px;
+      border-radius: 13px;
+      background: swatch-touch.has-hover ? Theme.color-hover : transparent;
+      border-width: (idx == root.selected || swatch-focus.has-focus) ? 2px
+        : (root.selected == 0 && idx > 0 && idx == root.inherited-color) ? 1.5px
+        : 0px;
+      border-color: swatch-focus.has-focus ? Theme.color-accent
+        : idx == root.selected ? Theme.color-text
+        : (root.selected == 0 && idx > 0 && idx == root.inherited-color) ? Theme.color-label-solid(idx)
+        : transparent;
+
+      accessible-role: radio-button;
+      accessible-label: "Colour: " + Theme.color-label-name(idx);
+      accessible-checked: idx == root.selected;
+      accessible-enabled: root.enabled;
+      accessible-item-index: idx;
+      accessible-item-count: 9;
+      accessible-action-default => {
+        if (root.enabled) {
+          root.selected = idx;
+          root.changed(idx);
+        }
+      }
+      forward-focus: swatch-focus;
+
+      Rectangle {
+        x: 4px;
+        y: 4px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: idx == 0 ? Theme.color-card : Theme.color-label-solid(idx);
+        border-width: idx == 0 ? 1px : 0px;
+        border-color: Theme.color-stroke;
+
+        if idx == 0 : Text {
+          text: "\u{EA76}"; // cod-close (Symbols Nerd Font Mono)
+          font-family: Theme.font-family-icons;
+          font-size: Theme.icon-xs;
+          color: Theme.color-text-secondary;
+          horizontal-alignment: center;
+          vertical-alignment: center;
+          width: parent.width;
+          height: parent.height;
+        }
+      }
+
+      swatch-touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+          swatch-focus.focus();
+          root.selected = idx;
+          root.changed(idx);
+        }
+      }
+
+      swatch-focus := FocusScope {
+        width: 0px;
+        height: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+          if (event.text == Key.Space || event.text == Key.Return) {
+            root.selected = idx;
+            root.changed(idx);
+            accept
+          } else {
+            reject
+          }
+        }
+      }
+    }
+  }
+}
+
 // ── Card ──────────────────────────────────────────────────────────────────────
 // Elevated surface with a hairline stroke. Children are laid out by the caller.
 export component Card {

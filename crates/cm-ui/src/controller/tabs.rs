@@ -578,6 +578,18 @@ pub(super) struct PushTabArgs {
     pub(super) insecure_transport: bool,
 }
 
+pub(super) fn tab_color_label(tab: &Tab, conn_tree: &crate::tree::ConnectionTree) -> i32 {
+    if tab.is_empty {
+        return 0;
+    }
+    let origin = tab
+        .focused_pane()
+        .map_or(tab.primary_pane().origin_connection_id, |p| {
+            p.origin_connection_id
+        });
+    crate::tree::effective_connection_color_idx(origin, conn_tree.connections(), conn_tree.groups())
+}
+
 pub(super) fn push_tab(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
@@ -665,6 +677,7 @@ pub(super) fn push_tab(
     st.drop_overlay = panes::DropOverlayCache::default();
     let active = st.active;
     let effective_title = st.tabs[active].effective_title();
+    let color_label = tab_color_label(&st.tabs[active], &st.conn_tree);
     if !is_empty {
         st.wake_redraw();
     }
@@ -682,6 +695,7 @@ pub(super) fn push_tab(
         // #1: see `TabItem::can_duplicate`'s doc comment.
         can_duplicate: !is_empty && (origin_connection_id.is_some() || !is_remote),
         move_targets: Default::default(),
+        color_label,
     });
     ui.invoke_dismiss_settings_page();
     ui.set_active_tab(active as i32);
@@ -875,6 +889,7 @@ pub(super) fn open_or_focus_home_tab(
             is_home: true,
             can_duplicate: false,
             move_targets: Default::default(),
+            color_label: 0,
         },
     );
     ui.invoke_dismiss_settings_page();

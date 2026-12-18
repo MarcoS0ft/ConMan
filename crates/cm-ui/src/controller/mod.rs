@@ -483,6 +483,7 @@ struct DetachedEntry {
     is_remote: bool,
     insecure_transport: bool,
     kind: String,
+    origin_connection_id: Option<cm_core::ConnectionId>,
 }
 
 #[derive(Debug, Default)]
@@ -858,6 +859,10 @@ struct State {
     launchpad_recents_model: Rc<VecModel<crate::RecentItem>>,
     /// Top-5 recent saved connections backing the "+" button's right-click menu.
     new_tab_recents_model: Rc<VecModel<crate::RecentItem>>,
+    /// Slint list-model backing `tabs`, mirrored here so live in-place updates
+    /// (e.g. connection colour refreshes after profile/group edits or pane focus
+    /// changes) never require widening every callback signature.
+    tab_model: Rc<VecModel<TabItem>>,
     /// the Slint list-model backing `pane-cells` (the N-way pane
     /// repeater in `app.slint`). Lives on `State` (like `io`/
     /// `launchpad_recents_model` above) rather than being threaded through
@@ -1451,6 +1456,7 @@ fn assemble(
         launchpad_recents_model: launchpad_recents_model.clone(),
         new_tab_recents_model: new_tab_recents_model.clone(),
         // see the field doc comment.
+        tab_model: tab_model.clone(),
         pane_model: pane_model.clone(),
         pane_divider_model: pane_divider_model.clone(),
         bc_check_model: bc_check_model.clone(),

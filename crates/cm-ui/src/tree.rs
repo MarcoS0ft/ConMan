@@ -16,8 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use web_time::{SystemTime, UNIX_EPOCH};
 
 use cm_core::{
-    Connection, ConnectionId, ConnectionKind, ConnectionRepository, ConnectionSettings, Credential,
-    CredentialId, Group, GroupId, RepositoryError, SshAuthMethod,
+    ColorLabel, Connection, ConnectionId, ConnectionKind, ConnectionRepository, ConnectionSettings,
+    Credential, CredentialId, Group, GroupId, RepositoryError, SshAuthMethod,
 };
 use slint::SharedString;
 
@@ -27,6 +27,45 @@ use crate::domain_ui_id::{connection_id_text, group_id_text, parse_connection_id
 /// Maximum recursion depth when flattening (guards against cycles in a
 /// corrupt tree; a valid N-node tree has paths of at most N steps).
 const MAX_DEPTH: usize = 64;
+
+/// Map an optional [`ColorLabel`] to the Slint colour-label index (`0` = none,
+/// `1..=8` matching [`ColorLabel::ALL`]).
+pub(crate) fn color_label_to_idx(color: Option<ColorLabel>) -> i32 {
+    match color {
+        None => 0,
+        Some(c) => ColorLabel::ALL
+            .iter()
+            .position(|&candidate| candidate == c)
+            .map(|idx| idx as i32 + 1)
+            .unwrap_or(0),
+    }
+}
+
+/// Map a Slint colour-label index (`0` = none, `1..=8`) back to [`ColorLabel`].
+pub(crate) fn color_label_from_idx(idx: i32) -> Option<ColorLabel> {
+    usize::try_from(idx - 1)
+        .ok()
+        .and_then(|i| ColorLabel::ALL.get(i).copied())
+}
+
+/// Resolve the effective Slint colour-label index for an optional connection ID.
+pub(crate) fn effective_connection_color_idx(
+    conn_id: Option<ConnectionId>,
+    connections: &[Connection],
+    groups: &[Group],
+) -> i32 {
+    let Some(id) = conn_id else { return 0 };
+    let Some(conn) = connections.iter().find(|c| c.id == id) else {
+        return 0;
+    };
+    color_label_to_idx(cm_core::effective_color(conn, groups))
+}
+
+/// Resolve the effective Slint colour-label index for an optional group ID.
+pub(crate) fn effective_group_color_idx(group_id: Option<GroupId>, groups: &[Group]) -> i32 {
+    let Some(id) = group_id else { return 0 };
+    color_label_to_idx(cm_core::effective_group_color(id, groups))
+}
 
 /// Returns the current Unix epoch in seconds (used for `created_at` /
 /// `updated_at` on newly created entities). Falls back to 0 on error.
@@ -133,12 +172,8 @@ impl ConnectionTree {
         out
     }
 
-    fn push_group(&self, group: &Group, depth: usize, out: &mut Vec<ConnRow>) {
-        if depth >= MAX_DEPTH {
-            return;
-        }
-        let expanded = self.expanded.contains(&group.id.get());
-        out.push(ConnRow {
+    fn make_group_row(&self, group: &Group, depth: usize, expanded: bool) -> ConnRow {
+        ConnRow {
             id: group_id_text(group.id),
             label: SharedString::from(group.name.as_str()),
             host: SharedString::from(""),
@@ -148,7 +183,16 @@ impl ConnectionTree {
             expanded,
             selected: false,
             depth: depth as i32,
-        });
+            color_label: color_label_to_idx(cm_core::effective_group_color(group.id, &self.groups)),
+        }
+    }
+
+    fn push_group(&self, group: &Group, depth: usize, out: &mut Vec<ConnRow>) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let expanded = self.expanded.contains(&group.id.get());
+        out.push(self.make_group_row(group, depth, expanded));
 
         if !expanded {
             return;
@@ -190,6 +234,7 @@ impl ConnectionTree {
             expanded: false,
             selected,
             depth: depth as i32,
+            color_label: color_label_to_idx(cm_core::effective_color(conn, &self.groups)),
         }
     }
 
@@ -285,17 +330,7 @@ impl ConnectionTree {
         if !self.group_has_match(group, q, matching_conn_ids, 0) {
             return;
         }
-        out.push(ConnRow {
-            id: group_id_text(group.id),
-            label: SharedString::from(group.name.as_str()),
-            host: SharedString::from(""),
-            kind: SharedString::from(""),
-            status: SharedString::from(""),
-            is_group: true,
-            expanded: true, // always show children when filtering
-            selected: false,
-            depth: depth as i32,
-        });
+        out.push(self.make_group_row(group, depth, true));
         // Sub-groups.
         let mut sub_groups: Vec<&Group> = self
             .groups

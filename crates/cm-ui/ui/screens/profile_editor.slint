@@ -10,7 +10,7 @@
 
 import { Theme } from "../theme.slint";
 import {
-    FormField, PrimaryButton, SecondaryButton, SegmentedControl, Card
+    ColorSwatchPicker, FormField, PrimaryButton, SecondaryButton, SegmentedControl, Card
 } from "../components.slint";
 import { ComboBox, ScrollView } from "std-widgets.slint";
 
@@ -54,6 +54,10 @@ export struct ConnProfile {
     cred-mode: int,
     inline-password: string,
     inline-has-secret: bool,
+    // `color`: 0 = none (inherit from group), 1..=8 = explicit ColorLabel.
+    // `inherited-color`: 0 = none, 1..=8 = effective colour of selected group chain.
+    color: int,
+    inherited-color: int,
 }
 
 // ── GroupForm ──────────────────────────────────────────────────────────────
@@ -61,12 +65,16 @@ export struct ConnProfile {
 // AppWindow.cred-name-list (0 = "No default / inherit from parent").
 // `selected-parent-idx` is an index into AppWindow.group-name-list;
 // 0 = "Root (no parent)".
+// `color`: 0 = none (inherit from parent), 1..=8 = explicit ColorLabel.
+// `inherited-color`: 0 = none, 1..=8 = effective colour of selected parent chain.
 export struct GroupForm {
     id: string,
     name: string,
     parent-id: string,
     default-cred-idx: int,
     selected-parent-idx: int,
+    color: int,
+    inherited-color: int,
 }
 
 // ── ProfileEditor ──────────────────────────────────────────────────────────
@@ -180,6 +188,59 @@ export component ProfileEditor inherits Rectangle {
                         current-index <=> root.form.selected-group-idx;
                         accessible-label: "Group";
                         selected(_) => { root.form-edited(); }
+                    }
+                }
+
+                // ── Colour ────────────────────────────────────────────
+                profile-colour-section := VerticalLayout {
+                    spacing: Theme.space-2;
+                    Text {
+                        text: "Colour";
+                        color: Theme.color-text-secondary;
+                        font-size: Theme.font-sm;
+                        font-family: Theme.font-family;
+                        font-weight: 600;
+                    }
+                    profile-color-picker := ColorSwatchPicker {
+                        selected <=> root.form.color;
+                        inherited-color: root.form.inherited-color;
+                        changed(_) => { root.form-edited(); }
+                    }
+                    if root.form.color == 0 && root.form.inherited-color > 0 : profile-color-inherited-row := HorizontalLayout {
+                        spacing: Theme.space-2;
+                        padding-top: Theme.space-1;
+                        alignment: start;
+                        Text {
+                            text: "Inheriting:";
+                            color: Theme.color-text-disabled;
+                            font-size: Theme.font-sm;
+                            font-family: Theme.font-family;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: Theme.color-label-solid(root.form.inherited-color);
+                            }
+                        }
+                        Text {
+                            text: Theme.color-label-name(root.form.inherited-color);
+                            color: Theme.color-text;
+                            font-size: Theme.font-sm;
+                            font-family: Theme.font-family;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "(from group)";
+                            color: Theme.color-text-disabled;
+                            font-size: Theme.font-sm;
+                            font-family: Theme.font-family;
+                            vertical-alignment: center;
+                        }
                     }
                 }
 
@@ -545,6 +606,8 @@ export component ProfileEditor inherits Rectangle {
 // solid `color-overlay` panel with a border/radius so nothing behind the
 // Modal scrim bleeds through, in both themes.
 export component GroupEditor inherits Rectangle {
+    in property <length> available-width: 568px;
+    in property <length> available-height: 760px;
     in-out property <GroupForm> form;
     in property <[string]> cred-name-list;
     // Flat list of group names for the parent picker.
@@ -561,7 +624,8 @@ export component GroupEditor inherits Rectangle {
     accessible-role: groupbox;
     accessible-label: (root.form.id == "" ? "New group" : "Group settings") + " dialog";
 
-    width: 520px;
+    width: min(520px, max(0px, root.available-width - Theme.space-6 * 2));
+    height: min(492px, max(0px, root.available-height - Theme.space-6));
     background: Theme.color-overlay;
     border-radius: Theme.radius-lg;
     border-width: 1px;
@@ -583,52 +647,116 @@ export component GroupEditor inherits Rectangle {
             font-weight: 700;
         }
 
-        group-name-field := FormField {
-            label: "Name";
-            placeholder: "Group name";
-            text <=> root.form.name;
-            edited(_) => { root.form-edited(); }
-        }
+        group-fields-scroll := ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: Theme.space-5;
+                padding-right: Theme.scrollbar-gutter;
+                padding-bottom: Theme.space-3;
 
-        // ── Parent group (move between groups) ────────────────────────
-        if root.group-name-list.length > 0 : VerticalLayout {
-            spacing: Theme.space-2;
-            Text {
-                text: "Parent Group";
-                color: Theme.color-text-secondary;
-                font-size: Theme.font-sm;
-                font-family: Theme.font-family;
-                font-weight: 600;
-            }
-            group-parent-combo := ComboBox {
-                model: root.group-name-list;
-                current-index <=> root.form.selected-parent-idx;
-                accessible-label: "Parent Group";
-                selected(_) => { root.form-edited(); }
-            }
-        }
+                group-name-field := FormField {
+                    label: "Name";
+                    placeholder: "Group name";
+                    text <=> root.form.name;
+                    edited(_) => { root.form-edited(); }
+                }
 
-        VerticalLayout {
-            spacing: Theme.space-2;
-            Text {
-                text: "Default Credential";
-                color: Theme.color-text-secondary;
-                font-size: Theme.font-sm;
-                font-family: Theme.font-family;
-                font-weight: 600;
-            }
-            Text {
-                text: "Connections in this group inherit this credential unless they override it.";
-                color: Theme.color-text-disabled;
-                font-size: Theme.font-xs;
-                font-family: Theme.font-family;
-                wrap: word-wrap;
-            }
-            group-default-cred-combo := ComboBox {
-                model: root.cred-name-list;
-                current-index <=> root.form.default-cred-idx;
-                accessible-label: "Default Credential";
-                selected(_) => { root.form-edited(); }
+                // ── Parent group (move between groups) ────────────────────────
+                if root.group-name-list.length > 0 : VerticalLayout {
+                    spacing: Theme.space-2;
+                    Text {
+                        text: "Parent Group";
+                        color: Theme.color-text-secondary;
+                        font-size: Theme.font-sm;
+                        font-family: Theme.font-family;
+                        font-weight: 600;
+                    }
+                    group-parent-combo := ComboBox {
+                        model: root.group-name-list;
+                        current-index <=> root.form.selected-parent-idx;
+                        accessible-label: "Parent Group";
+                        selected(_) => { root.form-edited(); }
+                    }
+                }
+
+                // ── Colour ────────────────────────────────────────────────────
+                group-colour-section := VerticalLayout {
+                    spacing: Theme.space-2;
+                    Text {
+                        text: "Colour";
+                        color: Theme.color-text-secondary;
+                        font-size: Theme.font-sm;
+                        font-family: Theme.font-family;
+                        font-weight: 600;
+                    }
+                    group-color-picker := ColorSwatchPicker {
+                        selected <=> root.form.color;
+                        inherited-color: root.form.inherited-color;
+                        changed(_) => { root.form-edited(); }
+                    }
+                    if root.form.color == 0 && root.form.inherited-color > 0 : group-color-inherited-row := HorizontalLayout {
+                        spacing: Theme.space-2;
+                        padding-top: Theme.space-1;
+                        alignment: start;
+                        Text {
+                            text: "Inheriting:";
+                            color: Theme.color-text-disabled;
+                            font-size: Theme.font-sm;
+                            font-family: Theme.font-family;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: Theme.color-label-solid(root.form.inherited-color);
+                            }
+                        }
+                        Text {
+                            text: Theme.color-label-name(root.form.inherited-color);
+                            color: Theme.color-text;
+                            font-size: Theme.font-sm;
+                            font-family: Theme.font-family;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "(from group)";
+                            color: Theme.color-text-disabled;
+                            font-size: Theme.font-sm;
+                            font-family: Theme.font-family;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: Theme.space-2;
+                    Text {
+                        text: "Default Credential";
+                        color: Theme.color-text-secondary;
+                        font-size: Theme.font-sm;
+                        font-family: Theme.font-family;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Connections in this group inherit this credential unless they override it.";
+                        color: Theme.color-text-disabled;
+                        font-size: Theme.font-xs;
+                        font-family: Theme.font-family;
+                        wrap: word-wrap;
+                    }
+                    group-default-cred-combo := ComboBox {
+                        model: root.cred-name-list;
+                        current-index <=> root.form.default-cred-idx;
+                        accessible-label: "Default Credential";
+                        selected(_) => { root.form-edited(); }
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; min-height: 0px; }
             }
         }
 

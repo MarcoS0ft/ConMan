@@ -144,6 +144,7 @@ struct SessionView {
     title: String,
     kind: ConnectionKind,
     status: String,
+    saved_connection_id: Option<cm_core::ConnectionId>,
     renderer: TerminalRenderer,
     latest: Option<Arc<GridSnapshot>>,
     frame: Option<PresentedFrame>,
@@ -303,6 +304,7 @@ enum SessionAction {
     Open {
         title: String,
         kind: ConnectionKind,
+        saved_connection_id: Option<cm_core::ConnectionId>,
         placement: OpenPlacement,
     },
     Close(SessionKey),
@@ -561,6 +563,7 @@ pub(super) fn reconcile_bootstrap_roster(
                     title,
                     kind: session.kind,
                     status: status_text(session.status).to_owned(),
+                    saved_connection_id: session.saved_connection_id,
                     renderer: TerminalRenderer::new(14.0, scale, TerminalTheme::dark()),
                     latest: None,
                     frame: None,
@@ -578,6 +581,9 @@ pub(super) fn reconcile_bootstrap_roster(
             let mut view = view;
             view.kind = session.kind;
             view.status = status_text(session.status).to_owned();
+            if session.saved_connection_id.is_some() {
+                view.saved_connection_id = session.saved_connection_id;
+            }
             view.surface_valid = false;
             state.sessions.background.insert(key, view);
         }
@@ -662,6 +668,7 @@ pub(super) fn reconcile_bootstrap_roster(
                     is_home: false,
                     can_duplicate: false,
                     move_targets: Default::default(),
+                    color_label: session_color_label(&state, view),
                 })
             })
             .collect::<Vec<_>>()
@@ -702,6 +709,78 @@ pub(super) fn reconcile_bootstrap_roster(
         // layout timer already ran against the empty home view. Requesting
         // focus refreshes the mounted surface dimensions for that session.
         ui.invoke_focus_active_session();
+    }
+}
+
+fn session_color_label(state: &super::state::UiState, view: &SessionView) -> i32 {
+    let Some(ws) = state.workspace.as_ref() else {
+        return 0;
+    };
+    crate::tree::effective_connection_color_idx(
+        view.saved_connection_id,
+        &ws.connections,
+        &ws.groups,
+    )
+}
+
+/// Refresh open browser tab and split-pane effective colour labels in place
+/// via `set_row_data` whenever workspace connections/groups or pane focus
+/// change, without recreating live `PaneSlot`s.
+pub(super) fn refresh_session_colors(ui: &AppWindow, shared: &SharedUiState) {
+    let (tab_colors, pane_colors) = {
+        let state = shared.borrow();
+        let tab_colors: Vec<(i32, i32)> = state
+            .sessions
+            .tab_order
+            .iter()
+            .filter_map(|id| {
+                let group = state.sessions.pane_groups.get(id)?;
+                let key = *group.panes.get(group.focused)?;
+                let view = state.sessions.view(key)?;
+                Some((group.row_id, session_color_label(&state, view)))
+            })
+            .collect();
+        let pane_colors: Vec<(i32, i32)> = state
+            .sessions
+            .current
+            .as_ref()
+            .map(|view| view.key)
+            .and_then(|key| state.sessions.group_for_key(key))
+            .and_then(|group_id| state.sessions.pane_groups.get(&group_id))
+            .filter(|group| group.panes.len() > 1)
+            .map(|group| {
+                group
+                    .panes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pane_idx, &key)| {
+                        let view = state.sessions.view(key)?;
+                        Some((pane_idx as i32, session_color_label(&state, view)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (tab_colors, pane_colors)
+    };
+    let tabs_model = ui.get_tabs();
+    for row_idx in 0..tabs_model.row_count() {
+        if let Some(mut row) = tabs_model.row_data(row_idx)
+            && let Some((_, color)) = tab_colors.iter().find(|(id, _)| *id == row.id)
+            && row.color_label != *color
+        {
+            row.color_label = *color;
+            tabs_model.set_row_data(row_idx, row);
+        }
+    }
+    let pane_model = ui.get_pane_cells();
+    for row_idx in 0..pane_model.row_count() {
+        if let Some(mut cell) = pane_model.row_data(row_idx)
+            && let Some((_, color)) = pane_colors.iter().find(|(pane, _)| *pane == cell.pane)
+            && cell.color_label != *color
+        {
+            cell.color_label = *color;
+            pane_model.set_row_data(row_idx, cell);
+        }
     }
 }
 
@@ -969,6 +1048,7 @@ fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
                     view_rows,
                     scroll_rev: view.surface_serial.min(i32::MAX as u64) as i32,
                     receives_broadcast: false,
+                    color_label: session_color_label(&state, view),
                 });
             }
             let divider = crate::PaneDivider {
@@ -1225,6 +1305,18 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
         } else if let Some((count, focused, row_id)) = remaining {
             if let Some(row) = rows.iter_mut().find(|row| row.id == row_id) {
                 row.pane_count = count as i32;
+                let state = shared.borrow();
+                if let Some(color) = state
+                    .sessions
+                    .pane_groups
+                    .values()
+                    .find(|g| g.row_id == row_id)
+                    .and_then(|g| g.panes.get(g.focused))
+                    .and_then(|key| state.sessions.view(*key))
+                    .map(|view| session_color_label(&state, view))
+                {
+                    row.color_label = color;
+                }
             }
             ui.set_active_pane(focused as i32);
         }
@@ -1653,6 +1745,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             };
             if let Some(tab_index) = index {
                 select_session_tab(&ui, &shared, tab_index as i32);
+                refresh_session_colors(&ui, &shared);
             }
             let final_key = current_key(&shared);
             if final_key != Some(key) {
@@ -3813,6 +3906,7 @@ fn open_quick_connect_session(
         SessionAction::Open {
             title,
             kind,
+            saved_connection_id: None,
             placement: OpenPlacement::NewTab,
         },
     ) {
@@ -4293,6 +4387,7 @@ fn open_saved_connection(
         SessionAction::Open {
             title,
             kind,
+            saved_connection_id: Some(id),
             placement,
         },
     )
@@ -5003,6 +5098,7 @@ pub(super) fn handle_completion(
             SessionAction::Open {
                 title,
                 kind,
+                saved_connection_id,
                 placement,
             },
             Ok(AppResult::SessionOpened(session)),
@@ -5035,6 +5131,7 @@ pub(super) fn handle_completion(
                 title: title_text.clone(),
                 kind: session.kind,
                 status: status_text(initial_status).to_owned(),
+                saved_connection_id,
                 renderer,
                 size: INITIAL_SIZE,
                 target_pixels: (0, 0),
@@ -5134,6 +5231,16 @@ pub(super) fn handle_completion(
                 );
                 return true;
             };
+            let color_label = {
+                let state = shared.borrow();
+                state.workspace.as_ref().map_or(0, |ws| {
+                    crate::tree::effective_connection_color_idx(
+                        saved_connection_id,
+                        &ws.connections,
+                        &ws.groups,
+                    )
+                })
+            };
             let mut rows: Vec<_> = ui.get_tabs().iter().collect();
             if pane_count == 1 {
                 rows.push(TabItem {
@@ -5145,9 +5252,13 @@ pub(super) fn handle_completion(
                     is_home: false,
                     can_duplicate: false,
                     move_targets: Default::default(),
+                    color_label,
                 });
             } else if let Some(row) = rows.iter_mut().find(|row| row.id == tab_id) {
                 row.pane_count = pane_count;
+                if focused {
+                    row.color_label = color_label;
+                }
             }
             ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(rows))));
             if focused {
@@ -6346,6 +6457,7 @@ mod tests {
                 expanded: false,
                 selected: false,
                 depth: 0,
+                color_label: 0,
             },
         ]))));
         ui.invoke_row_activated(0);
@@ -7359,6 +7471,7 @@ mod tests {
                 expanded: false,
                 selected: false,
                 depth: 0,
+                color_label: 0,
             },
         ]))));
         ui.invoke_row_activated(0);
@@ -7696,6 +7809,7 @@ mod tests {
             SessionAction::Open {
                 title: "Early RDP".into(),
                 kind: ConnectionKind::Rdp,
+                saved_connection_id: None,
                 placement: OpenPlacement::NewTab,
             },
         );
@@ -9561,6 +9675,7 @@ mod tests {
                 title: "Session".into(),
                 kind: ConnectionKind::Ssh,
                 status: "connecting".into(),
+                saved_connection_id: None,
                 renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
                 latest: None,
                 frame: None,
@@ -9634,6 +9749,7 @@ mod tests {
                 title: "Session".into(),
                 kind: ConnectionKind::Ssh,
                 status: "connecting".into(),
+                saved_connection_id: None,
                 renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
                 latest: None,
                 frame: None,
@@ -9707,6 +9823,7 @@ mod tests {
                 title: "Session".into(),
                 kind: ConnectionKind::Ssh,
                 status: "connected".into(),
+                saved_connection_id: None,
                 renderer,
                 latest: Some(source.clone()),
                 frame: Some(old_frame),
@@ -9775,6 +9892,7 @@ mod tests {
                 title: "Session".into(),
                 kind: ConnectionKind::Ssh,
                 status: "connected".into(),
+                saved_connection_id: None,
                 renderer,
                 latest: Some(source.clone()),
                 frame: None,
@@ -9974,6 +10092,7 @@ mod tests {
                 // A complete surface may arrive while the lifecycle event is
                 // still Connecting; it is presentable and must release its ACK.
                 status: "connecting".into(),
+                saved_connection_id: None,
                 renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
                 latest: None,
                 frame: None,
@@ -10143,6 +10262,7 @@ mod tests {
                 title: "Session".into(),
                 kind: ConnectionKind::Ssh,
                 status: "connected".into(),
+                saved_connection_id: None,
                 renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
                 latest: None,
                 frame: None,
@@ -10166,6 +10286,7 @@ mod tests {
             is_home: false,
             can_duplicate: false,
             move_targets: Default::default(),
+            color_label: 0,
         }]))));
         let surface = snapshot("A");
         handle_notification(
@@ -10320,6 +10441,7 @@ mod tests {
                 expanded: false,
                 selected: false,
                 depth: 0,
+                color_label: 0,
             },
         ]))));
 
@@ -10552,6 +10674,7 @@ mod tests {
             is_home: false,
             can_duplicate: false,
             move_targets: Default::default(),
+            color_label: 0,
         }]))));
         ui.set_active_tab(0);
 
@@ -10566,6 +10689,7 @@ mod tests {
                 title: "Session".into(),
                 kind: ConnectionKind::Ssh,
                 status: "connected".into(),
+                saved_connection_id: None,
                 renderer: TerminalRenderer::new(14.0, 1.0, TerminalTheme::dark()),
                 latest: None,
                 frame: None,

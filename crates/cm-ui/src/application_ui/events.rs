@@ -709,6 +709,7 @@ fn install_workspace(
         state.refresh_required = false;
     }
     super::workspace::install_workspace_models(ui, &value);
+    super::sessions::refresh_session_colors(ui, shared);
     reconcile_committed_editor(ui, shared);
     ui.set_workspace_loading(false);
     ui.set_workspace_refresh_required(false);

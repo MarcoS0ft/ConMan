@@ -768,6 +768,8 @@ pub(super) fn dispatch_palette_action(
                 cred_mode: 0,
                 inline_password: SharedString::from(""),
                 inline_has_secret: false,
+                color: 0,
+                inherited_color: 0,
             };
             ui.set_profile_save_error(SharedString::default());
             ui.set_profile_form(form);
@@ -799,6 +801,8 @@ pub(super) fn dispatch_palette_action(
                 cred_mode: 0,
                 inline_password: SharedString::from(""),
                 inline_has_secret: false,
+                color: 0,
+                inherited_color: 0,
             };
             ui.set_profile_save_error(SharedString::default());
             ui.set_profile_form(form);
@@ -827,6 +831,8 @@ pub(super) fn dispatch_palette_action(
                 cred_mode: 2,
                 inline_password: SharedString::from(""),
                 inline_has_secret: false,
+                color: 0,
+                inherited_color: 0,
             };
             ui.set_profile_save_error(SharedString::default());
             ui.set_profile_form(form);

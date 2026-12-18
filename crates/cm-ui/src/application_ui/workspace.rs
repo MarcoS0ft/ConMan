@@ -173,16 +173,64 @@ fn wire_editor_tracking(ui: &crate::AppWindow, shared: &SharedUiState) {
             });
         }};
     }
-    edited!(
-        on_profile_form_edited,
-        super::state::EditorKind::Profile,
-        set_profile_save_error
-    );
-    edited!(
-        on_group_form_edited,
-        super::state::EditorKind::Group,
-        set_group_save_error
-    );
+    {
+        let state = shared.clone();
+        let weak = ui.as_weak();
+        ui.on_profile_form_edited(move || {
+            if let Some(editor) = state
+                .borrow_mut()
+                .editor_mut(super::state::EditorKind::Profile)
+                .as_mut()
+            {
+                editor.edit_generation = editor.edit_generation.wrapping_add(1);
+            }
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_profile_save_error(SharedString::default());
+            let mut form = ui.get_profile_form();
+            let new_inherited = {
+                let st = state.borrow();
+                st.workspace.as_ref().map_or(0, |ws| {
+                    let gid = group_at_index(form.selected_group_idx, &ws.groups);
+                    crate::tree::effective_group_color_idx(gid, &ws.groups)
+                })
+            };
+            if form.inherited_color != new_inherited {
+                form.inherited_color = new_inherited;
+                ui.set_profile_form(form);
+            }
+        });
+    }
+    {
+        let state = shared.clone();
+        let weak = ui.as_weak();
+        ui.on_group_form_edited(move || {
+            if let Some(editor) = state
+                .borrow_mut()
+                .editor_mut(super::state::EditorKind::Group)
+                .as_mut()
+            {
+                editor.edit_generation = editor.edit_generation.wrapping_add(1);
+            }
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_group_save_error(SharedString::default());
+            let mut form = ui.get_group_form();
+            let form_id = crate::domain_ui_id::parse_group_form_id(form.id.as_str())
+                .unwrap_or(GroupId::UNSAVED);
+            let new_inherited = {
+                let st = state.borrow();
+                st.workspace.as_ref().map_or(0, |ws| {
+                    let pid = group_at_index(form.selected_parent_idx, &ws.groups).filter(|&gid| {
+                        form_id == GroupId::UNSAVED || !would_cycle(form_id, gid, &ws.groups)
+                    });
+                    crate::tree::effective_group_color_idx(pid, &ws.groups)
+                })
+            };
+            if form.inherited_color != new_inherited {
+                form.inherited_color = new_inherited;
+                ui.set_group_form(form);
+            }
+        });
+    }
     edited!(
         on_cred_form_edited,
         super::state::EditorKind::Credential,
@@ -399,6 +447,8 @@ fn wire_new_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             cred_mode: 0,
             inline_password: "".into(),
             inline_has_secret: false,
+            color: 0,
+            inherited_color: crate::tree::effective_group_color_idx(parent_id, &workspace.groups),
         };
         ui.set_profile_form(form);
         begin_editor(&state, &ui, super::state::EditorKind::Profile);
@@ -484,6 +534,11 @@ fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             cred_mode,
             inline_password: "".into(),
             inline_has_secret: has_secret,
+            color: crate::tree::color_label_to_idx(conn.color),
+            inherited_color: crate::tree::effective_group_color_idx(
+                conn.group_id,
+                &workspace.groups,
+            ),
         };
         state.borrow_mut().profile_duplicate_settings = None;
         ui.set_profile_form(form);
@@ -584,6 +639,11 @@ fn wire_duplicate_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             cred_mode,
             inline_password: SharedString::default(),
             inline_has_secret: has_secret,
+            color: crate::tree::color_label_to_idx(conn.color),
+            inherited_color: crate::tree::effective_group_color_idx(
+                conn.group_id,
+                &workspace.groups,
+            ),
         };
         ui.set_profile_form(form);
         begin_editor(&state, &ui, super::state::EditorKind::Profile);
@@ -813,6 +873,7 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             .find(|c| c.id == id)
             .map(|c| c.created_at)
             .unwrap_or(now);
+        let color = crate::tree::color_label_from_idx(form.color);
         let connection = match Connection::new(
             id,
             group_id,
@@ -824,7 +885,7 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             created,
             now,
         ) {
-            Ok(v) => v.with_color(existing.and_then(|c| c.color)),
+            Ok(v) => v.with_color(color),
             Err(e) => {
                 super::push_toast(&ui, &state, &format!("Invalid connection: {e}"));
                 return;
@@ -979,6 +1040,8 @@ fn wire_new_group(ui: &crate::AppWindow, shared: &SharedUiState) {
                 .unwrap_or_default(),
             default_cred_idx: 0,
             selected_parent_idx: idx,
+            color: 0,
+            inherited_color: crate::tree::effective_group_color_idx(parent, &ws.groups),
         });
         begin_editor(&state, &ui, super::state::EditorKind::Group);
         ui.set_group_editor_open(true);
@@ -1011,6 +1074,8 @@ fn wire_edit_group(ui: &crate::AppWindow, shared: &SharedUiState) {
                 &ws.credential_folders,
             ),
             selected_parent_idx: group_index(g.parent_id, &ws.groups),
+            color: crate::tree::color_label_to_idx(g.color),
+            inherited_color: crate::tree::effective_group_color_idx(g.parent_id, &ws.groups),
         });
         begin_editor(&state, &ui, super::state::EditorKind::Group);
         ui.set_group_editor_open(true);
@@ -1053,9 +1118,7 @@ fn wire_group_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             |g| g.sort,
         )
         .unwrap_or(0);
-        let existing_color = (id != GroupId::UNSAVED)
-            .then(|| ws.groups.iter().find(|g| g.id == id).and_then(|g| g.color))
-            .flatten();
+        let color = crate::tree::color_label_from_idx(form.color);
         let value = Group {
             id,
             parent_id: parent,
@@ -1066,7 +1129,7 @@ fn wire_group_save(ui: &crate::AppWindow, shared: &SharedUiState) {
                 &ws.credentials,
                 &ws.credential_folders,
             ),
-            color: existing_color,
+            color,
         };
         submit_editor_mutation(
             &ui,
@@ -2541,6 +2604,8 @@ mod tests {
             cred_mode: 0,
             inline_password: "".into(),
             inline_has_secret: false,
+            color: 0,
+            inherited_color: 0,
         }
     }
 
@@ -3148,6 +3213,139 @@ mod tests {
                 assert_eq!(sort, 0);
             }
             other => panic!("expected MoveGroup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn browser_profile_and_group_editors_wire_colour_and_group_inheritance() {
+        use cm_core::application::{ApplicationControl, WorkspaceMutation, WorkspaceRevision};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let application = Rc::new(TestApplication::default());
+        let ui = crate::AppWindow::new().expect("AppWindow");
+        let controller = super::super::attach_application_ui(
+            &ui,
+            super::super::CommonApplicationUiConfig {
+                application: application.clone(),
+                native_local_terminal_available: false,
+                terminal_presentation_observer: Rc::new(
+                    super::super::state::NoopTerminalPresentationObserver,
+                ),
+                rdp_presentation_observer: Rc::new(super::super::NoopRdpPresentationObserver),
+                rdp_geometry_observer: None,
+                browser_clipboard: None,
+                browser_import_export: None,
+                stream_staging_budget: cm_core::StreamStagingBudget::with_limit(1024 * 1024),
+                build_identity: crate::BuildIdentity::default(),
+            },
+        )
+        .expect("bootstrap is accepted");
+        let _bootstrap = application.0.borrow_mut().take_command();
+
+        let workspace = WorkspaceDto {
+            recovery_required: Box::new([]),
+            revision: WorkspaceRevision(5),
+            groups: vec![Group {
+                id: GroupId::new(10),
+                parent_id: None,
+                name: "Prod".into(),
+                sort: 0,
+                default_credential: None,
+                color: Some(cm_core::ColorLabel::Teal),
+            }],
+            connections: vec![
+                Connection::new(
+                    ConnectionId::new(20),
+                    Some(GroupId::new(10)),
+                    "prod-web".into(),
+                    ConnectionKind::Ssh,
+                    ConnectionSettings::Ssh(SshSettings {
+                        host: "prod.example".into(),
+                        port: 22,
+                        username: "ops".into(),
+                        auth_method: SshAuthMethod::Password,
+                    }),
+                    None,
+                    0,
+                    1,
+                    1,
+                )
+                .unwrap(),
+            ],
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+        };
+        {
+            let mut state = controller.state.borrow_mut();
+            state.revision = Some(workspace.revision);
+            state.workspace = Some(workspace.clone());
+            state.control = Some(ApplicationControl::ControlledByThisApplication);
+            state.authority_observed = true;
+        }
+        install_workspace_models(&ui, &workspace);
+        ui.set_workspace_writable(true);
+
+        // Tree rows propagate group Teal (5) to both group and child connection.
+        assert_eq!(ui.get_connections().row_data(0).unwrap().color_label, 5);
+        assert_eq!(ui.get_connections().row_data(1).unwrap().color_label, 5);
+
+        // Editing prod-web loads color=0 and inherited_color=5 (teal).
+        ui.invoke_edit_conn("20".into());
+        let mut form = ui.get_profile_form();
+        assert_eq!(form.color, 0);
+        assert_eq!(form.inherited_color, 5);
+        // Switching Group to Root (index 0) dynamically clears inherited_color.
+        form.selected_group_idx = 0;
+        ui.set_profile_form(form);
+        ui.invoke_profile_form_edited();
+        assert_eq!(ui.get_profile_form().inherited_color, 0);
+        // Switching back to Prod (index 1) restores inherited_color=5; setting explicit Red (1) submits Red.
+        let mut form = ui.get_profile_form();
+        form.selected_group_idx = 1;
+        form.color = 1; // red
+        ui.set_profile_form(form);
+        ui.invoke_profile_form_edited();
+        assert_eq!(ui.get_profile_form().inherited_color, 5);
+        ui.invoke_profile_save();
+
+        let (_, cmd) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("UpsertConnection submitted");
+        match cmd {
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::UpsertConnection { value, .. },
+                ..
+            } => {
+                assert_eq!(value.id, ConnectionId::new(20));
+                assert_eq!(value.color, Some(cm_core::ColorLabel::Red));
+            }
+            other => panic!("expected UpsertConnection, got {other:?}"),
+        }
+
+        // Editing Prod group loads Teal (5) and saving Purple (7) submits Purple.
+        ui.invoke_edit_group("10".into());
+        assert_eq!(ui.get_group_form().color, 5);
+        let mut gform = ui.get_group_form();
+        gform.color = 7; // purple
+        ui.set_group_form(gform);
+        ui.invoke_group_save();
+
+        let (_, cmd) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("UpsertGroup submitted");
+        match cmd {
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::UpsertGroup { value },
+                ..
+            } => {
+                assert_eq!(value.id, GroupId::new(10));
+                assert_eq!(value.color, Some(cm_core::ColorLabel::Purple));
+            }
+            other => panic!("expected UpsertGroup, got {other:?}"),
         }
     }
 }

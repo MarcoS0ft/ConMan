@@ -525,11 +525,66 @@ pub(super) fn effective_pane_rects(tab: &Tab) -> Vec<cm_session::PaneRect> {
     tab.pane_group.rects()
 }
 
+/// Refresh `TabItem.color_label` for every open tab and `PaneCell.color_label`
+/// for the active split tab in place via `set_row_data` (never `set_vec`, so
+/// live `PaneSlot`s and focus survive). Drops the `RefCell<State>` borrow before
+/// writing to Slint models to guarantee zero re-entrancy.
+pub(super) fn refresh_live_colors(state: &Rc<RefCell<State>>) {
+    let (tab_model, tab_updates, pane_model, pane_updates) = {
+        let st = state.borrow();
+        let tab_model = st.tab_model.clone();
+        let pane_model = st.pane_model.clone();
+        let mut tab_updates = Vec::new();
+        for (idx, tab) in st.tabs.iter().enumerate() {
+            let color = tabs::tab_color_label(tab, &st.conn_tree);
+            if let Some(row) = tab_model.row_data(idx)
+                && row.color_label != color
+            {
+                tab_updates.push((idx, color));
+            }
+        }
+        let mut pane_updates = Vec::new();
+        if let Some(tab) = st.tabs.get(st.active)
+            && tab.pane_group.count() > 1
+        {
+            for row in 0..pane_model.row_count() {
+                if let Some(cell) = pane_model.row_data(row) {
+                    let color = crate::tree::effective_connection_color_idx(
+                        tab.pane(cell.pane as usize)
+                            .and_then(|p| p.origin_connection_id),
+                        st.conn_tree.connections(),
+                        st.conn_tree.groups(),
+                    );
+                    if cell.color_label != color {
+                        pane_updates.push((row, color));
+                    }
+                }
+            }
+        }
+        (tab_model, tab_updates, pane_model, pane_updates)
+    };
+    for (idx, color) in tab_updates {
+        if let Some(mut row) = tab_model.row_data(idx) {
+            row.color_label = color;
+            tab_model.set_row_data(idx, row);
+        }
+    }
+    for (row, color) in pane_updates {
+        if let Some(mut cell) = pane_model.row_data(row) {
+            cell.color_label = color;
+            pane_model.set_row_data(row, cell);
+        }
+    }
+}
+
 pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
     let active = st.active;
     let broadcast_active = st.broadcast_active;
     let pane_model = st.pane_model.clone();
     let divider_model = st.pane_divider_model.clone();
+    let scroll_rev = st.scroll_rev;
+    let connections = st.conn_tree.connections();
+    let groups = st.conn_tree.groups();
     let Some(tab) = st.tabs.get_mut(active) else {
         pane_model.set_vec(Vec::new());
         divider_model.set_vec(Vec::new());
@@ -541,7 +596,13 @@ pub(super) fn rebuild_pane_cells_for_state(st: &mut State) {
         return;
     }
     divider_model.set_vec(build_pane_divider_rows(tab));
-    pane_model.set_vec(build_pane_cells(tab, st.scroll_rev, broadcast_active));
+    pane_model.set_vec(build_pane_cells(
+        tab,
+        scroll_rev,
+        broadcast_active,
+        connections,
+        groups,
+    ));
 }
 
 /// Update live `pane-cells` rows in place via `set_row_data` without tearing
@@ -560,6 +621,7 @@ pub(super) fn sync_pane_cells_in_place_for_state(
     let broadcast_active = st.broadcast_active;
     let pane_model = st.pane_model.clone();
     let divider_model = st.pane_divider_model.clone();
+    let fallback_scroll_rev = st.scroll_rev as i32;
     let Some(tab) = st.tabs.get_mut(active) else {
         if pane_model.row_count() > 0 {
             pane_model.set_vec(Vec::new());
@@ -595,7 +657,8 @@ pub(super) fn sync_pane_cells_in_place_for_state(
     }
     let focused_pane = tab.pane_group.focused();
     let recipients = resolve_broadcast_recipients(tab, broadcast_active);
-    let fallback_scroll_rev = st.scroll_rev as i32;
+    let connections = st.conn_tree.connections();
+    let groups = st.conn_tree.groups();
     for (row, rect) in rects.into_iter().enumerate() {
         if dirty_panes.is_some_and(|dirty| !dirty.contains(&rect.pane)) {
             continue;
@@ -604,7 +667,19 @@ pub(super) fn sync_pane_cells_in_place_for_state(
             .row_data(row)
             .map_or(fallback_scroll_rev, |cell| cell.scroll_rev);
         let receives_broadcast = recipients.contains(&rect.pane);
-        let updated = build_pane_cell(tab, rect, focused_pane, cell_scroll_rev, receives_broadcast);
+        let color_label = crate::tree::effective_connection_color_idx(
+            tab.pane(rect.pane).and_then(|p| p.origin_connection_id),
+            connections,
+            groups,
+        );
+        let updated = build_pane_cell(
+            tab,
+            rect,
+            focused_pane,
+            cell_scroll_rev,
+            receives_broadcast,
+            color_label,
+        );
         pane_model.set_row_data(row, updated);
     }
 }
@@ -685,6 +760,9 @@ pub(super) fn refresh_pane_frames_for_focus_change(
             pane_model.set_row_data(row, cell);
         }
     }
+    // Focused pane may belong to a different saved connection; keep the tab
+    // strip's effective colour stripe synchronized with the focused pane.
+    refresh_live_colors(state);
 }
 
 fn build_pane_cell(
@@ -693,6 +771,7 @@ fn build_pane_cell(
     focused_pane: usize,
     scroll_rev: i32,
     receives_broadcast: bool,
+    color_label: i32,
 ) -> crate::PaneCell {
     let pane_focused = rect.pane == focused_pane;
     let render_plan = tab
@@ -773,6 +852,7 @@ fn build_pane_cell(
         view_rows,
         scroll_rev,
         receives_broadcast,
+        color_label,
     }
 }
 
@@ -780,6 +860,8 @@ fn build_pane_cells(
     tab: &mut Tab,
     scroll_rev: u64,
     broadcast_active: bool,
+    connections: &[cm_core::Connection],
+    groups: &[cm_core::Group],
 ) -> Vec<crate::PaneCell> {
     let rects = effective_pane_rects(tab);
     let focused_pane = tab.pane_group.focused();
@@ -788,12 +870,18 @@ fn build_pane_cells(
     let mut out = Vec::with_capacity(rects.len());
     for rect in rects {
         let receives_broadcast = recipients.contains(&rect.pane);
+        let color_label = crate::tree::effective_connection_color_idx(
+            tab.pane(rect.pane).and_then(|p| p.origin_connection_id),
+            connections,
+            groups,
+        );
         out.push(build_pane_cell(
             tab,
             rect,
             focused_pane,
             scroll_rev,
             receives_broadcast,
+            color_label,
         ));
     }
     out
@@ -1149,11 +1237,14 @@ fn sync_pane_geometry_update(state: &Rc<RefCell<State>>, rerender_frames: bool) 
 
     let update = {
         let mut st = state.borrow_mut();
+        let st = &mut *st;
         let active = st.active;
         let broadcast_active = st.broadcast_active;
         let pane_model = st.pane_model.clone();
         let divider_model = st.pane_divider_model.clone();
         let scroll_rev = st.scroll_rev;
+        let connections = st.conn_tree.connections();
+        let groups = st.conn_tree.groups();
         let Some(tab) = st.tabs.get_mut(active) else {
             return;
         };
@@ -1177,6 +1268,11 @@ fn sync_pane_geometry_update(state: &Rc<RefCell<State>>, rerender_frames: bool) 
                 let mut cells = Vec::with_capacity(rects.len());
                 for (row, rect) in rects.into_iter().enumerate() {
                     let receives_broadcast = recipients.contains(&rect.pane);
+                    let color_label = crate::tree::effective_connection_color_idx(
+                        tab.pane(rect.pane).and_then(|p| p.origin_connection_id),
+                        connections,
+                        groups,
+                    );
                     if rerender_frames {
                         let cell_scroll_rev = pane_model
                             .row_data(row)
@@ -1187,6 +1283,7 @@ fn sync_pane_geometry_update(state: &Rc<RefCell<State>>, rerender_frames: bool) 
                             focused_pane,
                             cell_scroll_rev,
                             receives_broadcast,
+                            color_label,
                         ));
                     } else if let Some(mut cell) = pane_model.row_data(row) {
                         cell.x = rect.x;
@@ -1194,6 +1291,7 @@ fn sync_pane_geometry_update(state: &Rc<RefCell<State>>, rerender_frames: bool) 
                         cell.w = rect.w;
                         cell.h = rect.h;
                         cell.receives_broadcast = receives_broadcast;
+                        cell.color_label = color_label;
                         cells.push(cell);
                     }
                 }
@@ -1204,7 +1302,8 @@ fn sync_pane_geometry_update(state: &Rc<RefCell<State>>, rerender_frames: bool) 
                     dividers,
                 }
             } else {
-                let cells = build_pane_cells(tab, scroll_rev, broadcast_active);
+                let cells =
+                    build_pane_cells(tab, scroll_rev, broadcast_active, connections, groups);
                 ModelUpdate::Rebuild {
                     pane_model,
                     divider_model,
@@ -1428,12 +1527,15 @@ pub(super) fn toggle_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow)
     let metrics = split_pane_metrics(ui);
     let update = {
         let mut st = state.borrow_mut();
+        let st = &mut *st;
         let active = st.active;
         let broadcast_active = st.broadcast_active;
         let geom = st.viewport_geometry();
         let pane_model = st.pane_model.clone();
         let divider_model = st.pane_divider_model.clone();
         let scroll_rev = st.scroll_rev;
+        let connections = st.conn_tree.connections();
+        let groups = st.conn_tree.groups();
         let Some(tab) = st.tabs.get_mut(active) else {
             return;
         };
@@ -1443,7 +1545,7 @@ pub(super) fn toggle_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow)
         let focused = tab.pane_group.focused();
         tab.zoomed_pane = Some(focused);
         settle_tab_pane_sizes(tab, geom, metrics);
-        let cells = build_pane_cells(tab, scroll_rev, broadcast_active);
+        let cells = build_pane_cells(tab, scroll_rev, broadcast_active, connections, groups);
         st.drop_overlay = DropOverlayCache::default();
         st.wake_if_live();
         (pane_model, divider_model, cells)
@@ -1466,12 +1568,15 @@ pub(super) fn restore_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow
     let metrics = split_pane_metrics(ui);
     let update = {
         let mut st = state.borrow_mut();
+        let st = &mut *st;
         let active = st.active;
         let broadcast_active = st.broadcast_active;
         let geom = st.viewport_geometry();
         let pane_model = st.pane_model.clone();
         let divider_model = st.pane_divider_model.clone();
         let scroll_rev = st.scroll_rev;
+        let connections = st.conn_tree.connections();
+        let groups = st.conn_tree.groups();
         let Some(tab) = st.tabs.get_mut(active) else {
             return false;
         };
@@ -1480,7 +1585,7 @@ pub(super) fn restore_zoom_active_tab(state: &Rc<RefCell<State>>, ui: &AppWindow
         }
         settle_tab_pane_sizes(tab, geom, metrics);
         let dividers = build_pane_divider_rows(tab);
-        let cells = build_pane_cells(tab, scroll_rev, broadcast_active);
+        let cells = build_pane_cells(tab, scroll_rev, broadcast_active, connections, groups);
         st.drop_overlay = DropOverlayCache::default();
         st.wake_if_live();
         (pane_model, divider_model, cells, dividers)
@@ -1561,6 +1666,7 @@ pub(super) fn swap_panes_in_active_tab(
     if swapped {
         ui.set_active_pane(source_pane as i32);
         sync_pane_geometry_update(state, true);
+        refresh_live_colors(state);
         tabs::defer_focus_active_session(ui);
     }
     swapped
@@ -2173,7 +2279,7 @@ fn commit_split_pane(
         }
     }
 
-    // Update the tab-strip badge.
+    // Update the tab-strip badge and effective colour for the newly focused pane.
     {
         let st = state.borrow();
         let active = st.active;
@@ -2183,6 +2289,9 @@ fn commit_split_pane(
                 .get(active)
                 .map(|t| t.pane_group.count() as i32)
                 .unwrap_or(1);
+            if let Some(tab) = st.tabs.get(active) {
+                item.color_label = tabs::tab_color_label(tab, &st.conn_tree);
+            }
             tab_model.set_row_data(active, item);
         }
     }
@@ -3100,6 +3209,7 @@ pub(super) fn do_close_pane(
                 is_remote: ep.is_remote,
                 insecure_transport: ep.insecure_transport,
                 kind: ep.kind,
+                origin_connection_id: ep.origin_connection_id,
             });
             ui.set_detached_count(st.detached.len() as i32);
         } else {
@@ -3122,6 +3232,7 @@ pub(super) fn do_close_pane(
                 let primary = tab.primary_pane();
                 item.can_duplicate = primary.origin_connection_id.is_some() || !primary.is_remote;
                 item.is_home = tab.is_empty;
+                item.color_label = tabs::tab_color_label(tab, &st.conn_tree);
             }
             tab_model.set_row_data(active, item);
         }
@@ -3176,6 +3287,7 @@ pub(super) fn reattach_session(
         is_remote,
         insecure_transport,
         kind,
+        origin_connection_id,
     } = entry;
     // Use a transient renderer; the session will re-render on first tick.
     let (scale, fonts, font_family, font_size_px) = {
@@ -3223,10 +3335,7 @@ pub(super) fn reattach_session(
                 last_rdp_resize_px: None,
                 connect_info: None,
                 is_remote,
-                // `DetachedEntry` doesn't carry the originating profile id, so a
-                // reattached tab's ErrorOverlay "Edit…" falls back to quick-connect
-                // (same degradation reattachment already has for `connect_info`/reconnect).
-                origin_connection_id: None,
+                origin_connection_id,
                 // #3: reattach has no live "connecting" moment of its own
                 // (a detached session is only ever Connected/Disconnected, never
                 // Connecting - see `disposition`), so `kind` never actually
@@ -3256,6 +3365,7 @@ pub(super) fn reattach_session(
         st.drop_overlay = DropOverlayCache::default();
         let active = st.active;
         let tab_title = st.tabs[active].effective_title();
+        let color_label = tabs::tab_color_label(&st.tabs[active], &st.conn_tree);
         st.wake_redraw();
         drop(st);
 
@@ -3268,12 +3378,9 @@ pub(super) fn reattach_session(
             // A reattached detached session is always a real connection -
             // never the Home tab.
             is_home: false,
-            // #1: `origin_connection_id` is always `None` for a
-            // reattached tab (see the comment just above, in the `Tab {
-            //... }` construction) - can only "duplicate" as a new local
-            // shell, and only if this reattached session actually was one.
-            can_duplicate: !is_remote,
+            can_duplicate: origin_connection_id.is_some() || !is_remote,
             move_targets: ModelRc::default(),
+            color_label,
         });
         ui.invoke_dismiss_settings_page();
         ui.set_active_tab(active as i32);
@@ -3401,7 +3508,7 @@ fn disarm_broadcast_for_pane_move(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     );
 }
 
-fn build_tab_item(tab: &Tab) -> TabItem {
+fn build_tab_item(tab: &Tab, conn_tree: &crate::tree::ConnectionTree) -> TabItem {
     let primary = tab.primary_pane();
     let title = tab.effective_title();
     let status = if tab.is_empty {
@@ -3419,6 +3526,7 @@ fn build_tab_item(tab: &Tab) -> TabItem {
         can_duplicate: !tab.is_empty
             && (primary.origin_connection_id.is_some() || !primary.is_remote),
         move_targets: ModelRc::default(),
+        color_label: tabs::tab_color_label(tab, conn_tree),
     }
 }
 
@@ -3508,7 +3616,12 @@ pub(super) fn refresh_pane_move_targets_for_state(
     }
 }
 
-fn sync_tab_model_row(tab: &Tab, tab_model: &Rc<VecModel<TabItem>>, idx: usize) {
+fn sync_tab_model_row(
+    tab: &Tab,
+    conn_tree: &crate::tree::ConnectionTree,
+    tab_model: &Rc<VecModel<TabItem>>,
+    idx: usize,
+) {
     if let Some(mut item) = tab_model.row_data(idx) {
         let primary = tab.primary_pane();
         item.title = SharedString::from(tab.effective_title());
@@ -3522,6 +3635,7 @@ fn sync_tab_model_row(tab: &Tab, tab_model: &Rc<VecModel<TabItem>>, idx: usize) 
         item.is_home = tab.is_empty;
         item.can_duplicate =
             !tab.is_empty && (primary.origin_connection_id.is_some() || !primary.is_remote);
+        item.color_label = tabs::tab_color_label(tab, conn_tree);
         tab_model.set_row_data(idx, item);
     }
 }
@@ -3810,11 +3924,16 @@ pub(super) fn move_pane_to_tab(
         tab_model.remove(src_tab);
     } else if src_tab != final_dst_tab {
         let st = state.borrow();
-        sync_tab_model_row(&st.tabs[src_tab], tab_model, src_tab);
+        sync_tab_model_row(&st.tabs[src_tab], &st.conn_tree, tab_model, src_tab);
     }
     {
         let st = state.borrow();
-        sync_tab_model_row(&st.tabs[final_dst_tab], tab_model, final_dst_tab);
+        sync_tab_model_row(
+            &st.tabs[final_dst_tab],
+            &st.conn_tree,
+            tab_model,
+            final_dst_tab,
+        );
     }
 
     finalize_pane_move_ui(state, tab_model, ui, search_closed);
@@ -3948,8 +4067,11 @@ pub(super) fn move_pane_to_new_tab(
 
     {
         let st = state.borrow();
-        sync_tab_model_row(&st.tabs[src_tab], tab_model, src_tab);
-        tab_model.insert(new_tab_idx, build_tab_item(&st.tabs[new_tab_idx]));
+        sync_tab_model_row(&st.tabs[src_tab], &st.conn_tree, tab_model, src_tab);
+        tab_model.insert(
+            new_tab_idx,
+            build_tab_item(&st.tabs[new_tab_idx], &st.conn_tree),
+        );
     }
 
     finalize_pane_move_ui(state, tab_model, ui, search_closed);
@@ -4047,6 +4169,7 @@ pub(super) fn reattach_into_split(
             is_remote,
             insecure_transport,
             kind,
+            origin_connection_id,
         } = entry;
 
         let prev_active = st.active;
@@ -4095,7 +4218,7 @@ pub(super) fn reattach_into_split(
             last_rdp_resize_px: None,
             connect_info: None,
             is_remote,
-            origin_connection_id: None,
+            origin_connection_id,
             identity: label.clone(),
             title: format!("[r] {label}"),
             insecure_transport,
@@ -4113,7 +4236,7 @@ pub(super) fn reattach_into_split(
 
     {
         let st = state.borrow();
-        sync_tab_model_row(&st.tabs[dst_tab], tab_model, dst_tab);
+        sync_tab_model_row(&st.tabs[dst_tab], &st.conn_tree, tab_model, dst_tab);
     }
     ui.set_detached_count(detached_remaining as i32);
     finalize_pane_move_ui(state, tab_model, ui, search_closed);
@@ -5051,7 +5174,7 @@ mod tests {
 
         // Broadcast off -> empty set, all cells unmarked.
         assert!(resolve_broadcast_recipients(&tab, false).is_empty());
-        let off_cells = build_pane_cells(&mut tab, 0, false);
+        let off_cells = build_pane_cells(&mut tab, 0, false, &[], &[]);
         assert_eq!(off_cells.len(), 4);
         assert!(
             off_cells.iter().all(|c| !c.receives_broadcast),
@@ -5062,7 +5185,7 @@ mod tests {
         // RDP pane 2 and Disconnected pane 3 are excluded identically.
         let visible_recipients = resolve_broadcast_recipients(&tab, true);
         assert_eq!(visible_recipients, BTreeSet::from([0, 1]));
-        let visible_cells = build_pane_cells(&mut tab, 0, true);
+        let visible_cells = build_pane_cells(&mut tab, 0, true, &[], &[]);
         let visible_marked: BTreeSet<usize> = visible_cells
             .iter()
             .filter(|c| c.receives_broadcast)
@@ -5088,7 +5211,7 @@ mod tests {
         };
         let custom_recipients = resolve_broadcast_recipients(&tab, true);
         assert_eq!(custom_recipients, BTreeSet::from([0]));
-        let custom_cells = build_pane_cells(&mut tab, 0, true);
+        let custom_cells = build_pane_cells(&mut tab, 0, true, &[], &[]);
         let custom_marked: BTreeSet<usize> = custom_cells
             .iter()
             .filter(|c| c.receives_broadcast)
@@ -5141,7 +5264,7 @@ mod tests {
         };
         let group_recipients = resolve_broadcast_recipients(&tab, true);
         assert_eq!(group_recipients, BTreeSet::from([1]));
-        let group_cells = build_pane_cells(&mut tab, 0, true);
+        let group_cells = build_pane_cells(&mut tab, 0, true, &[], &[]);
         let group_marked: BTreeSet<usize> = group_cells
             .iter()
             .filter(|c| c.receives_broadcast)
@@ -5160,7 +5283,7 @@ mod tests {
         // Broadcast off with saved group still returns empty set.
         assert!(resolve_broadcast_recipients(&tab, false).is_empty());
         assert!(
-            build_pane_cells(&mut tab, 0, false)
+            build_pane_cells(&mut tab, 0, false, &[], &[])
                 .iter()
                 .all(|c| !c.receives_broadcast)
         );
@@ -5193,7 +5316,7 @@ mod tests {
         rdp_pane.rdp_w = 4;
         rdp_pane.rdp_h = 4;
 
-        let cells = build_pane_cells(&mut tab, 0, false);
+        let cells = build_pane_cells(&mut tab, 0, false, &[], &[]);
         assert_eq!(cells.len(), 2);
         let primary = cells.iter().find(|c| c.pane == 0).unwrap();
         assert!(!primary.is_rdp, "primary pane is still a plain terminal");
@@ -6050,6 +6173,7 @@ mod tests {
                 is_remote: false,
                 insecure_transport: false,
                 kind: String::new(),
+                origin_connection_id: None,
             });
         }
         assert!(!reattach_into_split(

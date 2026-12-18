@@ -38,6 +38,7 @@ pub(super) fn wire_tree_ctl(ctx: &Ctx) {
     wire_connect_in_split_row(ctx);
     wire_delete_conn_row(ctx);
     wire_profile_form_edited(ctx);
+    wire_group_form_edited(ctx);
     wire_profile_save(ctx);
     wire_profile_save_and_connect(ctx);
     wire_group_save(ctx);
@@ -112,6 +113,8 @@ fn wire_new_connection(ctx: &Ctx) {
                 return;
             };
             let selected_group_idx = group_name_idx(gid, st.conn_tree.groups());
+            let inherited_color =
+                crate::tree::effective_group_color_idx(gid, st.conn_tree.groups());
             let form = ConnProfile {
                 id: SharedString::from(""),
                 name: SharedString::from("New Connection"),
@@ -134,6 +137,8 @@ fn wire_new_connection(ctx: &Ctx) {
                 cred_mode: 0,
                 inline_password: SharedString::from(""),
                 inline_has_secret: false,
+                color: 0,
+                inherited_color,
             };
             drop(st);
             ui.set_profile_save_error(SharedString::default());
@@ -154,12 +159,16 @@ fn wire_new_group(ctx: &Ctx) {
                 return;
             };
             let selected_parent_idx = group_name_idx(pid, st.conn_tree.groups());
+            let inherited_color =
+                crate::tree::effective_group_color_idx(pid, st.conn_tree.groups());
             let form = GroupForm {
                 id: SharedString::from(""),
                 name: SharedString::from("New Group"),
                 parent_id: pid.map(group_id_text).unwrap_or_default(),
                 default_cred_idx: 0,
                 selected_parent_idx,
+                color: 0,
+                inherited_color,
             };
             drop(st);
             ui.set_group_form(form);
@@ -247,6 +256,9 @@ fn wire_edit_conn(ctx: &Ctx) {
                 .and_then(|c| c.username.clone())
                 .unwrap_or_default();
             let selected_group_idx = group_name_idx(conn.group_id, st.conn_tree.groups());
+            let color = crate::tree::color_label_to_idx(conn.color);
+            let inherited_color =
+                crate::tree::effective_group_color_idx(conn.group_id, st.conn_tree.groups());
             let form = ConnProfile {
                 id: connection_id_text(conn.id),
                 name: SharedString::from(conn.name.as_str()),
@@ -267,6 +279,8 @@ fn wire_edit_conn(ctx: &Ctx) {
                 // Never populate the actual secret - only its presence.
                 inline_password: SharedString::from(""),
                 inline_has_secret,
+                color,
+                inherited_color,
             };
             drop(st);
             ui.set_profile_save_error(SharedString::default());
@@ -295,12 +309,17 @@ fn wire_edit_group(ctx: &Ctx) {
                 st.keys_panel.folders(),
             );
             let selected_parent_idx = group_name_idx(group.parent_id, st.conn_tree.groups());
+            let color = crate::tree::color_label_to_idx(group.color);
+            let inherited_color =
+                crate::tree::effective_group_color_idx(group.parent_id, st.conn_tree.groups());
             let form = GroupForm {
                 id: group_id_text(group.id),
                 name: SharedString::from(group.name.as_str()),
                 parent_id: group.parent_id.map(group_id_text).unwrap_or_default(),
                 default_cred_idx,
                 selected_parent_idx,
+                color,
+                inherited_color,
             };
             drop(st);
             ui.set_group_form(form);
@@ -604,6 +623,8 @@ fn wire_delete_conn_row(ctx: &Ctx) {
             // #6: deleting a connection may drop a credential's "used by
             // N connections" count.
             keys_ctl::refresh_cred_model(&st, &cred_model);
+            drop(st);
+            panes::refresh_live_colors(&state);
         }
     });
 }
@@ -691,12 +712,50 @@ pub(super) fn credential_source_from_form(
 
 fn wire_profile_form_edited(ctx: &Ctx) {
     ctx.ui.on_profile_form_edited({
+        let state = ctx.state.clone();
         let weak = ctx.ui.as_weak();
         move || {
-            if let Some(ui) = weak.upgrade()
-                && !ui.get_profile_save_error().is_empty()
-            {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_profile_save_error().is_empty() {
                 ui.set_profile_save_error(SharedString::default());
+            }
+            let mut form = ui.get_profile_form();
+            let new_inherited = {
+                let st = state.borrow();
+                let gid = group_id_from_name_idx(form.selected_group_idx, st.conn_tree.groups());
+                crate::tree::effective_group_color_idx(gid, st.conn_tree.groups())
+            };
+            if form.inherited_color != new_inherited {
+                form.inherited_color = new_inherited;
+                ui.set_profile_form(form);
+            }
+        }
+    });
+}
+
+fn wire_group_form_edited(ctx: &Ctx) {
+    ctx.ui.on_group_form_edited({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_group_save_error().is_empty() {
+                ui.set_group_save_error(SharedString::default());
+            }
+            let mut form = ui.get_group_form();
+            let form_id = parse_group_form_id(form.id.as_str()).unwrap_or(GroupId::UNSAVED);
+            let new_inherited = {
+                let st = state.borrow();
+                let pid = group_id_from_name_idx(form.selected_parent_idx, st.conn_tree.groups())
+                    .filter(|&gid| {
+                        form_id == GroupId::UNSAVED
+                            || !is_ancestor_or_self(form_id, gid, st.conn_tree.groups())
+                    });
+                crate::tree::effective_group_color_idx(pid, st.conn_tree.groups())
+            };
+            if form.inherited_color != new_inherited {
+                form.inherited_color = new_inherited;
+                ui.set_group_form(form);
             }
         }
     });
@@ -768,16 +827,15 @@ fn save_profile_from_editor(
         form.rdp_domain = SharedString::from("");
     }
     let now = crate::tree::now_secs();
-    let (created_at, existing_color) = {
+    let created_at = {
         let st = state.borrow();
-        let existing = (form_id != ConnectionId::UNSAVED)
+        (form_id != ConnectionId::UNSAVED)
             .then(|| st.conn_tree.conn_by_id(form_id.get()))
-            .flatten();
-        (
-            existing.map(|c| c.created_at).unwrap_or(now),
-            existing.and_then(|c| c.color),
-        )
+            .flatten()
+            .map(|c| c.created_at)
+            .unwrap_or(now)
     };
+    let color = crate::tree::color_label_from_idx(form.color);
     // Item (d): was this connection Inline *before* this save?
     // (`form_id == ConnectionId::UNSAVED` - a brand-new connection - can't have been.)
     let old_was_inline = {
@@ -823,7 +881,7 @@ fn save_profile_from_editor(
         created_at,
         now,
     ) {
-        Ok(c) => c.with_color(existing_color),
+        Ok(c) => c.with_color(color),
         Err(e) => {
             tracing::warn!("profile validation error: {e}");
             ui.set_profile_save_error(e.to_string().into());
@@ -877,6 +935,8 @@ fn save_profile_from_editor(
     // directly references - keep the Keys panel's "used by N
     // connections" badges in sync.
     keys_ctl::refresh_cred_model(&st, cred_model);
+    drop(st);
+    panes::refresh_live_colors(state);
     Some(saved_id)
 }
 
@@ -1000,24 +1060,24 @@ fn wire_group_save(ctx: &Ctx) {
                     st.keys_panel.folders(),
                 )
             };
-            let (sort, existing_color) = {
+            let sort = {
                 let st = state.borrow();
                 let existing = (form_id != GroupId::UNSAVED)
                     .then(|| st.conn_tree.group_by_id(form_id.get()))
                     .flatten();
-                let sort = match existing {
+                match existing {
                     Some(existing) if existing.parent_id == parent_id => existing.sort,
                     _ => st.conn_tree.next_group_sort_in_parent(parent_id),
-                };
-                (sort, existing.and_then(|g| g.color))
+                }
             };
+            let color = crate::tree::color_label_from_idx(form.color);
             let group = Group {
                 id: form_id,
                 parent_id,
                 name: form.name.to_string(),
                 sort,
                 default_credential,
-                color: existing_color,
+                color,
             };
             if let Err(e) = repo_gs.upsert_group(&group) {
                 tracing::warn!("upsert group failed: {e}");
@@ -1030,6 +1090,8 @@ fn wire_group_save(ctx: &Ctx) {
             }
             refresh_conn_model(&st, &conn_model);
             refresh_group_name_list(&st, &ui);
+            drop(st);
+            panes::refresh_live_colors(&state);
         }
     });
 }
@@ -1314,7 +1376,10 @@ fn wire_tree_drag(ctx: &Ctx) {
                 let list = build_group_name_list(&groups_snapshot);
                 let model: Rc<VecModel<SharedString>> = Rc::new(VecModel::from(list));
                 ui.set_group_name_list(ModelRc::from(model));
+            } else {
+                drop(st);
             }
+            panes::refresh_live_colors(&state);
         }
     });
 
@@ -1655,6 +1720,7 @@ mod tests {
             expanded: false,
             selected,
             depth: 0,
+            color_label: 0,
         }
     }
 
@@ -2051,6 +2117,8 @@ mod tests {
             cred_mode: 0,
             inline_password: SharedString::from(""),
             inline_has_secret: false,
+            color: 0,
+            inherited_color: 0,
         }
     }
 
