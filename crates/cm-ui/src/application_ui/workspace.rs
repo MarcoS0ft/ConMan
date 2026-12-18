@@ -824,7 +824,7 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             created,
             now,
         ) {
-            Ok(v) => v,
+            Ok(v) => v.with_color(existing.and_then(|c| c.color)),
             Err(e) => {
                 super::push_toast(&ui, &state, &format!("Invalid connection: {e}"));
                 return;
@@ -1053,6 +1053,9 @@ fn wire_group_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             |g| g.sort,
         )
         .unwrap_or(0);
+        let existing_color = (id != GroupId::UNSAVED)
+            .then(|| ws.groups.iter().find(|g| g.id == id).and_then(|g| g.color))
+            .flatten();
         let value = Group {
             id,
             parent_id: parent,
@@ -1063,7 +1066,7 @@ fn wire_group_save(ui: &crate::AppWindow, shared: &SharedUiState) {
                 &ws.credentials,
                 &ws.credential_folders,
             ),
-            color: None,
+            color: existing_color,
         };
         submit_editor_mutation(
             &ui,

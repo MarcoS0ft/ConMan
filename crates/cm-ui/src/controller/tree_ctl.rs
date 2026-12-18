@@ -352,6 +352,7 @@ pub(super) fn duplicate_connection(
         now,
         now,
     )
+    .map(|connection| connection.with_color(src.color))
 }
 
 /// Follow-up to `duplicate_connection`'s deliberate `has_secret: false`
@@ -767,12 +768,15 @@ fn save_profile_from_editor(
         form.rdp_domain = SharedString::from("");
     }
     let now = crate::tree::now_secs();
-    let created_at = {
+    let (created_at, existing_color) = {
         let st = state.borrow();
-        st.conn_tree
-            .conn_by_id(form_id.get())
-            .map(|c| c.created_at)
-            .unwrap_or(now)
+        let existing = (form_id != ConnectionId::UNSAVED)
+            .then(|| st.conn_tree.conn_by_id(form_id.get()))
+            .flatten();
+        (
+            existing.map(|c| c.created_at).unwrap_or(now),
+            existing.and_then(|c| c.color),
+        )
     };
     // Item (d): was this connection Inline *before* this save?
     // (`form_id == ConnectionId::UNSAVED` - a brand-new connection - can't have been.)
@@ -819,7 +823,7 @@ fn save_profile_from_editor(
         created_at,
         now,
     ) {
-        Ok(c) => c,
+        Ok(c) => c.with_color(existing_color),
         Err(e) => {
             tracing::warn!("profile validation error: {e}");
             ui.set_profile_save_error(e.to_string().into());
@@ -996,16 +1000,16 @@ fn wire_group_save(ctx: &Ctx) {
                     st.keys_panel.folders(),
                 )
             };
-            let sort = {
+            let (sort, existing_color) = {
                 let st = state.borrow();
-                match st.conn_tree.group_by_id(form_id.get()) {
-                    Some(existing)
-                        if form_id != GroupId::UNSAVED && existing.parent_id == parent_id =>
-                    {
-                        existing.sort
-                    }
+                let existing = (form_id != GroupId::UNSAVED)
+                    .then(|| st.conn_tree.group_by_id(form_id.get()))
+                    .flatten();
+                let sort = match existing {
+                    Some(existing) if existing.parent_id == parent_id => existing.sort,
                     _ => st.conn_tree.next_group_sort_in_parent(parent_id),
-                }
+                };
+                (sort, existing.and_then(|g| g.color))
             };
             let group = Group {
                 id: form_id,
@@ -1013,7 +1017,7 @@ fn wire_group_save(ctx: &Ctx) {
                 name: form.name.to_string(),
                 sort,
                 default_credential,
-                color: None,
+                color: existing_color,
             };
             if let Err(e) = repo_gs.upsert_group(&group) {
                 tracing::warn!("upsert group failed: {e}");
@@ -1801,6 +1805,11 @@ mod tests {
         assert_eq!(dup.sort, 4);
         assert_eq!(dup.created_at, 2_000);
         assert_eq!(dup.updated_at, 2_000);
+        assert_eq!(dup.color, None);
+
+        let colored_src = src.with_color(Some(cm_core::ColorLabel::Teal));
+        let colored_dup = duplicate_connection(&colored_src, 5, 3_000).unwrap();
+        assert_eq!(colored_dup.color, Some(cm_core::ColorLabel::Teal));
     }
 
     #[test]

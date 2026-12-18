@@ -718,6 +718,7 @@ fn seed_demo_data(
         name: "Lab".to_owned(),
         sort: 0,
         default_credential: Some(ops_key_id),
+        color: None,
     };
     let lab_id = repo.upsert_group(&lab)?;
 
@@ -728,6 +729,7 @@ fn seed_demo_data(
         name: "Dev".to_owned(),
         sort: 0,
         default_credential: None,
+        color: None,
     };
     let lab_dev_id = repo.upsert_group(&lab_dev)?;
 
@@ -738,6 +740,7 @@ fn seed_demo_data(
         name: "Prod".to_owned(),
         sort: 1,
         default_credential: None,
+        color: None,
     };
     let prod_id = repo.upsert_group(&prod)?;
 
