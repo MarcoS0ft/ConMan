@@ -31,7 +31,9 @@ mod controller;
 mod domain_ui_id;
 mod input;
 pub mod keys;
+pub mod launchpad_query;
 mod selection;
+pub mod shortcuts;
 pub mod terminal_renderer;
 pub mod tree;
 mod tree_drag;
@@ -65,7 +67,7 @@ pub use application_ui::{
 };
 pub use generated_ui::{
     AppWindow, ConnRow, CredRow, KbdPromptRow, PaletteAction, PaneCell, PaneDivider, RecentItem,
-    RemoteCursor, TabItem, Theme, ToastEntry,
+    RemoteCursor, ShortcutRefItem, TabItem, Theme, ToastEntry,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

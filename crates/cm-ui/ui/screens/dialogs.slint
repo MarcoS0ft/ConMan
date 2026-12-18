@@ -88,10 +88,15 @@ export component QuickConnectForm inherits Rectangle {
     // Absorb clicks so the Modal scrim behind doesn't dismiss on inner clicks.
     TouchArea {}
 
+    in-out property <bool> preserve-port-on-kind-change: false;
+
     // Keep a protocol default in step with the selected kind. Arbitrary
-    // user-entered ports are deliberately left alone.
+    // user-entered ports are deliberately left alone, as are explicit
+    // programmatic prefills (e.g. Launchpad `ssh user@host:3389`).
     changed kind => {
-        if (root.kind == 1 && (root.port == "22" || root.port == "23")) {
+        if (root.preserve-port-on-kind-change) {
+            root.preserve-port-on-kind-change = false;
+        } else if (root.kind == 1 && (root.port == "22" || root.port == "23")) {
             root.port = "3389";
         } else if (root.kind == 2 && (root.port == "22" || root.port == "3389")) {
             root.port = "23";

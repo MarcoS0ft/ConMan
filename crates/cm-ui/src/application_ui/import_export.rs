@@ -52,6 +52,16 @@ pub(super) fn initialize(
         ui.on_browser_import_requested(move || {
             import_port.begin_import_from_user_activation();
         });
+        let launchpad_import_port = port.clone();
+        let launchpad_import_ui = ui.as_weak();
+        ui.on_import_connections(move || {
+            if launchpad_import_ui
+                .upgrade()
+                .is_some_and(|ui| ui.get_workspace_import_supported())
+            {
+                launchpad_import_port.begin_import_from_user_activation();
+            }
+        });
         let export_port = port.clone();
         ui.on_browser_export_requested(move || {
             export_port.begin_export_from_user_activation();

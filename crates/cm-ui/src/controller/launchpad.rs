@@ -13,6 +13,7 @@ use slint::{ComponentHandle, Model, SharedString};
 
 use crate::RecentItem;
 use crate::domain_ui_id::{connection_id_text, parse_connection_id};
+use crate::launchpad_query::{parse_ssh_quick_query, prefill_quick_connect_ssh};
 use crate::tree::conn_host_kind;
 
 use super::*;
@@ -24,6 +25,7 @@ const NEW_TAB_MAX_RECENTS: usize = 5;
 
 pub(super) fn wire_launchpad(ctx: &Ctx) {
     wire_launchpad_edited(ctx);
+    wire_launchpad_submitted(ctx);
     wire_open_recent(ctx);
     wire_open_new_tab_recent(ctx);
 }
@@ -33,6 +35,7 @@ pub(super) fn wire_launchpad(ctx: &Ctx) {
 /// what the user is looking at (opened, or re-selected).
 pub(super) fn refresh_recents(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     ui.set_launchpad_greeting(SharedString::from(current_greeting()));
+    ui.set_launchpad_selected(-1);
     let st = state.borrow();
     let items = recent_items(&st, MAX_RESULTS);
     st.launchpad_recents_model.set_vec(items);
@@ -49,10 +52,26 @@ pub(super) fn refresh_new_tab_recents(st: &State) {
 fn wire_launchpad_edited(ctx: &Ctx) {
     ctx.ui.on_launchpad_edited({
         let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
         move |q| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_launchpad_selected(-1);
+            }
             let st = state.borrow();
             let items = search_or_recent(&st, q.as_str());
             st.launchpad_recents_model.set_vec(items);
+        }
+    });
+}
+
+fn wire_launchpad_submitted(ctx: &Ctx) {
+    ctx.ui.on_launchpad_submitted({
+        let weak = ctx.ui.as_weak();
+        move |q| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(target) = parse_ssh_quick_query(q.as_str()) {
+                prefill_quick_connect_ssh(&ui, &target);
+            }
         }
     });
 }

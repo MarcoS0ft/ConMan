@@ -405,9 +405,22 @@ pub(super) fn run_import(
 /// prompt, per the module doc's "exactly one retry"); cancel just clears the
 /// pending state and closes the dialog.
 pub(super) fn wire_import_export(ctx: &Ctx) {
+    wire_import_connections(ctx);
     wire_import_password_edited(ctx);
     wire_import_password_submit(ctx);
     wire_import_password_cancel(ctx);
+}
+
+fn wire_import_connections(ctx: &Ctx) {
+    ctx.ui.on_import_connections({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let io = state.borrow().io.clone();
+            import_via_dialog(&io, &state, &ui);
+        }
+    });
 }
 
 fn wire_import_password_edited(ctx: &Ctx) {

@@ -11,7 +11,7 @@ import { Modal, QuickConnectForm, HostKeyDialog, CertDialog, KbdInteractiveDialo
 import { CommandPalette, PaletteAction } from "screens/command_palette.slint";
 import { SettingsPanel } from "screens/settings_panel.slint";
 import { ConnectingOverlay, ErrorOverlay, SearchOverlay } from "screens/session_overlays.slint";
-import { Launchpad, RecentItem } from "screens/launchpad.slint";
+import { Launchpad, RecentItem, ShortcutRefItem } from "screens/launchpad.slint";
 import {
     ConnProfile, GroupForm, ProfileEditor, GroupEditor
 } from "screens/profile_editor.slint";
@@ -3213,7 +3213,9 @@ export component AppWindow inherits Window {
     // from_status`), which get a neutral "Session ended" title instead.
     in property <bool>       error-is-failure: true;
     in property <[RecentItem]> launchpad-recents;
+    in property <[ShortcutRefItem]> launchpad-shortcuts;
     in-out property <string> launchpad-query: "";
+    in-out property <int> launchpad-selected: -1;
     // a real (time-of-day) greeting computed in Rust, replacing the
     // component's literal "Welcome back, ops" default.
     in property <string> launchpad-greeting: "Welcome back.";
@@ -3222,12 +3224,15 @@ export component AppWindow inherits Window {
     // profile, e.g. a quick-connect session).
     callback edit-failed-profile();
     callback launchpad-edited(string);
+    callback launchpad-submitted(string);
     callback open-recent(int);
+    callback import-connections();
 
     // ── Quick-connect form ──
     in-out property <bool>   quick-connect-open: false;
     // 0 = SSH · 1 = RDP · 2 = Telnet · 3 = Local.
     in-out property <int>    qc-kind: 0;
+    in-out property <bool>   qc-preserve-port-on-kind-change: false;
     in-out property <string> qc-host: "";
     in-out property <string> qc-port: "22";
     in-out property <string> qc-username: "";
@@ -5151,8 +5156,20 @@ export component AppWindow inherits Window {
                 greeting: launchpad-greeting;
                 recents: launchpad-recents;
                 query <=> launchpad-query;
+                selected-index <=> launchpad-selected;
+                local-terminal-available: root.local-terminal-available;
+                workspace-writable: root.workspace-writable && !root.workspace-refresh-required;
+                import-available: root.workspace-writable
+                    && !root.workspace-refresh-required
+                    && (!root.shared-browser-credential-mode || root.workspace-import-supported);
+                shortcut-items: root.launchpad-shortcuts;
                 edited(q) => { root.launchpad-edited(q); }
+                submit-query(q) => { root.launchpad-submitted(q); }
                 open-recent(i) => { root.open-recent(i); }
+                local-shell => { root.new-tab(); }
+                quick-connect => { root.quick-connect(); }
+                new-connection => { root.new-connection(""); }
+                import-connections => { root.import-connections(); }
             }
             // ── terminal search overlay ────────────────────────────────
             // Floats over the live terminal (top-right), not full-bleed like the
@@ -5728,6 +5745,7 @@ export component AppWindow inherits Window {
         quick-connect-dialog := QuickConnectForm {
             available-width: root.resolved-window-width * 1px;
             kind <=> root.qc-kind;
+            preserve-port-on-kind-change <=> root.qc-preserve-port-on-kind-change;
             host <=> root.qc-host;
             port <=> root.qc-port;
             username <=> root.qc-username;

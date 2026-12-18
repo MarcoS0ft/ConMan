@@ -1454,8 +1454,11 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_active_tab(0);
     ui.set_qc_browser_password_only(cfg!(target_arch = "wasm32"));
     wire_quick_connect_opener(ui);
+    wire_launchpad_submitted(ui);
     #[cfg(target_arch = "wasm32")]
     wire_browser_quick_connect(ui, shared);
+    #[cfg(target_arch = "wasm32")]
+    wire_browser_local_shell(ui, shared);
 
     ui.on_request_tab_select({
         let shared = shared.clone();
@@ -2082,6 +2085,49 @@ fn wire_quick_connect_opener(ui: &AppWindow) {
             ui.set_qc_local_cwd(SharedString::default());
             ui.set_qc_kind(0);
             ui.set_quick_connect_open(true);
+        }
+    });
+}
+
+fn wire_launchpad_submitted(ui: &AppWindow) {
+    ui.on_launchpad_submitted({
+        let weak = ui.as_weak();
+        move |query| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(target) = crate::launchpad_query::parse_ssh_quick_query(query.as_str()) {
+                crate::launchpad_query::prefill_quick_connect_ssh(&ui, &target);
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wire_browser_local_shell(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_new_tab({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if shared.borrow().sessions.quick_connect_pending.is_some() {
+                return;
+            }
+            let local_available = ui.get_local_terminal_available();
+            let gateway_terminal_available =
+                shared.borrow().bootstrap.as_ref().is_some_and(|bootstrap| {
+                    bootstrap
+                        .capabilities
+                        .contains(&cm_core::application::Capability::GatewayTerminal)
+                });
+            if !local_available || !gateway_terminal_available {
+                return;
+            }
+            open_quick_connect_session(
+                &ui,
+                &shared,
+                cm_core::SessionTarget::GatewayTerminal,
+                "Local shell".into(),
+                ConnectionKind::LocalTerminal,
+            );
         }
     });
 }

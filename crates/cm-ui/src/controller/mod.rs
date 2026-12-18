@@ -1221,9 +1221,13 @@ fn assemble(
         Rc::new(RefCell::new(initial_payloads));
     ui.set_palette_actions(ModelRc::from(palette_model.clone()));
 
-    // the Launchpad's recents list + "+" context menu top-5 recents.
+    // the Launchpad's recents list + "+" context menu top-5 recents +
+    // shared shortcut reference from `crate::shortcuts`.
     let launchpad_recents_model: Rc<VecModel<crate::RecentItem>> = Rc::new(VecModel::default());
     ui.set_launchpad_recents(ModelRc::from(launchpad_recents_model.clone()));
+    ui.set_launchpad_shortcuts(ModelRc::from(Rc::new(VecModel::from(
+        crate::shortcuts::home_shortcut_items(),
+    ))));
     ui.set_launchpad_greeting(SharedString::from(launchpad::current_greeting()));
     let new_tab_recents_model: Rc<VecModel<crate::RecentItem>> = Rc::new(VecModel::default());
     ui.set_new_tab_recents(ModelRc::from(new_tab_recents_model.clone()));

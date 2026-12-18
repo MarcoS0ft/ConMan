@@ -9,10 +9,12 @@
 
 mod support;
 
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
-use i_slint_backend_testing::{ElementHandle, ElementRoot};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementRoot};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, SharedString, VecModel};
 use support::{
     find_by_id, find_by_id_opt, find_descendant_by_label, find_singleton, harness_with, nth_by_id,
     pump_ticks,
@@ -25,6 +27,9 @@ fn launchpad_suite() {
     home_tab_shows_launchpad_without_spawning_local_shell();
     home_shows_the_branded_wordmark();
     recent_empty_and_no_match_states();
+    action_row_visibility_gating_and_callbacks();
+    ssh_query_enter_prefills_quick_connect_and_cursor_opens_saved_result();
+    home_shortcut_reference_matches_shared_table_and_palette();
     launchpad_scrolls_at_compact_height();
     new_tab_button_opens_a_live_shell_not_launchpad();
     empty_tab_is_titled_home_not_shell_n();
@@ -88,6 +93,290 @@ fn recent_empty_and_no_match_states() {
     );
     assert!(find_by_id_opt(&h.ui, "Launchpad::launchpad-empty-state").is_none());
     assert!(find_by_id_opt(&h.ui, "Launchpad::launchpad-no-matches").is_none());
+}
+
+fn find_descendant_by_label_opt(root: &ElementHandle, label: &str) -> Option<ElementHandle> {
+    let expected = label.to_owned();
+    root.query_descendants()
+        .match_predicate(move |e| e.accessible_label().as_deref() == Some(expected.as_str()))
+        .find_first()
+}
+
+fn click_element_center(ui: &cm_ui::AppWindow, elem: &ElementHandle) {
+    let pos = elem.absolute_position();
+    let size = elem.size();
+    let center = LogicalPosition::new(pos.x + size.width / 2.0, pos.y + size.height / 2.0);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: center });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: center,
+        button: PointerEventButton::Left,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: center,
+        button: PointerEventButton::Left,
+    });
+}
+
+fn dispatch_key_pair(ui: &cm_ui::AppWindow, key: Key) {
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+}
+
+fn action_row_visibility_gating_and_callbacks() {
+    let (h, _repo, provider) = harness_with(false);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    pump_ticks(1);
+    assert!(h.ui.get_launchpad_open());
+
+    let launchpad = find_singleton(&h.ui, "Launchpad");
+    for label in [
+        "Local shell",
+        "Quick connect\u{2026}",
+        "New connection\u{2026}",
+        "Import\u{2026}",
+    ] {
+        let btn = find_descendant_by_label(&launchpad, label);
+        assert_eq!(
+            btn.accessible_role(),
+            Some(AccessibleRole::Button),
+            "Launchpad action {label:?} must expose button role"
+        );
+    }
+
+    // Every interactive element on the open Launchpad must carry a non-empty label.
+    let mut unlabeled = Vec::new();
+    launchpad.visit_descendants(|elem: ElementHandle| {
+        if matches!(
+            elem.accessible_role(),
+            Some(AccessibleRole::Button | AccessibleRole::ListItem)
+        ) && elem.accessible_label().is_none_or(|l| l.is_empty())
+        {
+            unlabeled.push(format!(
+                "id={:?} role={:?}",
+                elem.id(),
+                elem.accessible_role()
+            ));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    assert!(
+        unlabeled.is_empty(),
+        "open Launchpad has unlabeled interactive elements: {unlabeled:?}"
+    );
+
+    // Gating: hiding local terminal hides "Local shell" without affecting others.
+    h.ui.set_local_terminal_available(false);
+    pump_ticks(1);
+    let launchpad = find_singleton(&h.ui, "Launchpad");
+    assert!(find_descendant_by_label_opt(&launchpad, "Local shell").is_none());
+    assert!(find_descendant_by_label_opt(&launchpad, "Quick connect\u{2026}").is_some());
+    assert!(find_descendant_by_label_opt(&launchpad, "New connection\u{2026}").is_some());
+    assert!(find_descendant_by_label_opt(&launchpad, "Import\u{2026}").is_some());
+    h.ui.set_local_terminal_available(true);
+
+    // Gating: read-only workspace hides both "New connection…" and "Import…".
+    h.ui.set_workspace_writable(false);
+    pump_ticks(1);
+    let launchpad = find_singleton(&h.ui, "Launchpad");
+    assert!(find_descendant_by_label_opt(&launchpad, "Local shell").is_some());
+    assert!(find_descendant_by_label_opt(&launchpad, "Quick connect\u{2026}").is_some());
+    assert!(find_descendant_by_label_opt(&launchpad, "New connection\u{2026}").is_none());
+    assert!(find_descendant_by_label_opt(&launchpad, "Import\u{2026}").is_none());
+    h.ui.set_workspace_writable(true);
+    pump_ticks(1);
+
+    // Compact width wraps into compact action rows while preserving all buttons.
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
+    pump_ticks(1);
+    let launchpad = find_singleton(&h.ui, "Launchpad");
+    for label in [
+        "Local shell",
+        "Quick connect\u{2026}",
+        "New connection\u{2026}",
+        "Import\u{2026}",
+    ] {
+        find_descendant_by_label(&launchpad, label);
+    }
+
+    // Activating "Quick connect…" opens the Quick Connect dialog.
+    assert!(!h.ui.get_quick_connect_open());
+    find_descendant_by_label(&launchpad, "Quick connect\u{2026}")
+        .invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(h.ui.get_quick_connect_open());
+    h.ui.set_quick_connect_open(false);
+
+    // Activating "New connection…" opens the profile editor modal.
+    assert!(!h.ui.get_profile_editor_open());
+    find_descendant_by_label(&launchpad, "New connection\u{2026}")
+        .invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(h.ui.get_profile_editor_open());
+    h.ui.set_profile_editor_open(false);
+
+    // Activating "Local shell" opens a live local shell tab and leaves Launchpad.
+    assert_eq!(provider.local_spawn_count(), 0);
+    find_descendant_by_label(&launchpad, "Local shell").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert_eq!(provider.local_spawn_count(), 1);
+    assert!(!h.ui.get_launchpad_open());
+}
+
+fn ssh_query_enter_prefills_quick_connect_and_cursor_opens_saved_result() {
+    let (h, _repo, provider) = harness_with(false);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    pump_ticks(1);
+    assert!(h.ui.get_launchpad_open());
+
+    // Seed one saved SSH connection so we can test saved-result cursor priority vs SSH prefill.
+    h.ui.invoke_new_connection("".into());
+    let mut form = h.ui.get_profile_form();
+    form.name = "prod-web".into();
+    form.kind = 0; // SSH
+    form.host = "prod-web.example".into();
+    form.port = "22".into();
+    form.username = "ops".into();
+    form.auth_method = 2; // Agent
+    h.ui.set_profile_form(form);
+    h.ui.invoke_profile_save();
+    pump_ticks(1);
+
+    let search = find_descendant_by_label(&h.ui.root_element(), "Search or connect");
+    click_element_center(&h.ui, &search);
+
+    // 1. Plain non-matching query + Enter stays filtering and never opens Quick Connect.
+    search.set_accessible_value("nonexistent-host");
+    pump_ticks(1);
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(1);
+    assert!(!h.ui.get_quick_connect_open());
+    assert_eq!(provider.ssh_connect_count(), 0);
+
+    // 2. Ad-hoc `ssh user@host:port` query + Enter prefills Quick Connect (SSH) without connecting.
+    h.ui.set_qc_kind(1); // Start from RDP to prove port 3389 / kind switching doesn't clobber.
+    h.ui.set_qc_port("3389".into());
+    h.ui.set_qc_secret("stale-secret".into());
+    search.set_accessible_value("ssh ops@10.42.0.5:3389");
+    pump_ticks(1);
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(1);
+    assert!(
+        h.ui.get_quick_connect_open(),
+        "Enter on ssh user@host:port must open Quick Connect"
+    );
+    assert_eq!(h.ui.get_qc_kind(), 0, "Quick Connect kind must be SSH");
+    assert_eq!(h.ui.get_qc_host().as_str(), "10.42.0.5");
+    assert_eq!(h.ui.get_qc_port().as_str(), "3389");
+    assert_eq!(h.ui.get_qc_username().as_str(), "ops");
+    assert!(
+        h.ui.get_qc_secret().is_empty(),
+        "stale Quick Connect secret must be cleared on SSH prefill"
+    );
+    assert_eq!(
+        provider.ssh_connect_count(),
+        0,
+        "Launchpad SSH query must NEVER connect directly before auth is chosen"
+    );
+    h.ui.set_quick_connect_open(false);
+
+    // 3. `user@host` (with no cursor on a saved result) prefills Quick Connect even when
+    //    a saved connection matches as a substring; moving the cursor with DownArrow
+    //    and pressing Enter opens that saved connection instead.
+    click_element_center(&h.ui, &search);
+    search.set_accessible_value("ops@prod-web.example");
+    pump_ticks(1);
+    assert_eq!(h.ui.get_launchpad_recents().row_count(), 1);
+    assert_eq!(h.ui.get_launchpad_selected(), -1);
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(1);
+    assert!(h.ui.get_quick_connect_open());
+    assert_eq!(h.ui.get_qc_host().as_str(), "prod-web.example");
+    assert_eq!(h.ui.get_qc_port().as_str(), "22");
+    assert_eq!(h.ui.get_qc_username().as_str(), "ops");
+    assert_eq!(provider.ssh_connect_count(), 0);
+    h.ui.set_quick_connect_open(false);
+
+    // Now move keyboard cursor onto the matching saved connection and press Enter.
+    click_element_center(&h.ui, &search);
+    dispatch_key_pair(&h.ui, Key::DownArrow);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_launchpad_selected(), 0);
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_quick_connect_open(),
+        "Enter with cursor on a saved result must open it, not Quick Connect"
+    );
+    assert_eq!(
+        provider.ssh_connect_count(),
+        1,
+        "Enter with cursor on saved SSH result must launch that saved connection"
+    );
+}
+
+fn home_shortcut_reference_matches_shared_table_and_palette() {
+    let (h, _repo, _provider) = harness_with(false);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    pump_ticks(1);
+    assert!(h.ui.get_launchpad_open());
+
+    let expected = cm_ui::shortcuts::home_shortcut_items();
+    let model = h.ui.get_launchpad_shortcuts();
+    assert_eq!(model.row_count(), expected.len());
+    for (idx, exp) in expected.iter().enumerate() {
+        let got = model.row_data(idx).expect("shortcut row");
+        assert_eq!(got.label, exp.label);
+        assert_eq!(got.shortcut, exp.shortcut);
+    }
+
+    assert_eq!(
+        find_by_id(&h.ui, "Launchpad::shortcuts-header")
+            .accessible_label()
+            .as_deref(),
+        Some("SHORTCUTS")
+    );
+    find_by_id(&h.ui, "Launchpad::shortcuts-two-col");
+
+    // Compact width switches smoothly to single-column shortcut list,
+    // reachable by scrolling vertically at 520x400.
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
+    pump_ticks(1);
+    find_by_id(&h.ui, "Launchpad::launchpad-scroll").scroll(0.0, -10_000.0);
+    pump_ticks(1);
+    find_by_id(&h.ui, "Launchpad::shortcuts-one-col");
+
+    // Verify palette exposes the newly filled shortcuts from the same Rust table.
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    let actions = h.ui.get_palette_actions();
+    let palette_shortcut = |label: &str| -> String {
+        (0..actions.row_count())
+            .filter_map(|i| actions.row_data(i))
+            .find(|a| a.label.as_str() == label)
+            .unwrap_or_else(|| panic!("missing palette action {label:?}"))
+            .shortcut
+            .to_string()
+    };
+    assert_eq!(
+        palette_shortcut("New local tab"),
+        cm_ui::shortcuts::shortcut_keys(cm_ui::shortcuts::ShortcutId::NewTab)
+    );
+    assert_eq!(
+        palette_shortcut("Toggle sidebar"),
+        cm_ui::shortcuts::shortcut_keys(cm_ui::shortcuts::ShortcutId::ToggleSidePanel)
+    );
+    assert_eq!(
+        palette_shortcut("Open Settings"),
+        cm_ui::shortcuts::shortcut_keys(cm_ui::shortcuts::ShortcutId::OpenSettings)
+    );
 }
 
 /// J1/W10 + C4: a non-first-launch start with nothing to restore lands on the
@@ -191,6 +480,24 @@ fn launchpad_scrolls_at_compact_height() {
     assert!(
         first_row.absolute_position().y < initial_y,
         "the compact Launchpad must scroll its content vertically"
+    );
+
+    // Also verify scrolling at 520x400 with compact action rows + shortcut reference.
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
+    pump_ticks(1);
+    let scroll = find_by_id(&h.ui, "Launchpad::launchpad-scroll");
+    scroll.scroll(0.0, 10_000.0);
+    pump_ticks(1);
+    let first_row = ElementHandle::find_by_element_id(&h.ui, "Launchpad::recent-item-row")
+        .next()
+        .expect("a recent row must be present at 520x400");
+    let top_y = first_row.absolute_position().y;
+    scroll.scroll(0.0, -10_000.0);
+    pump_ticks(1);
+    assert!(
+        first_row.absolute_position().y < top_y,
+        "the 520x400 Launchpad must scroll its content vertically"
     );
 }
 

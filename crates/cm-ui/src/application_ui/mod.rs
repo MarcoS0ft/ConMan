@@ -343,6 +343,9 @@ pub fn attach_application_ui(
     window.set_workspace_control_request_available(false);
     window.set_workspace_control_request_pending(false);
     window.set_local_terminal_available(config.native_local_terminal_available);
+    window.set_launchpad_shortcuts(ModelRc::from(Rc::new(VecModel::from(
+        crate::shortcuts::home_shortcut_items(),
+    ))));
     browser_clipboard::initialize(window, &state, config.browser_clipboard.as_ref());
     import_export::initialize(window, &state, config.browser_import_export.as_ref());
     sessions::wire(window, &state);

@@ -7,6 +7,7 @@ use cm_core::{Connection, ConnectionId, ConnectionSettings, Group, GroupId};
 use cm_session::{FocusDir, PaneLayout, Side};
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 
+use crate::shortcuts::{ShortcutId, shortcut_keys};
 use crate::tree::{conn_host_kind, cred_name_idx};
 use crate::{AppWindow, PaletteAction, TabItem};
 
@@ -1047,7 +1048,7 @@ fn initial_palette_candidates() -> Vec<PaletteCandidate> {
             false,
             "New local tab",
             "",
-            "",
+            shortcut_keys(ShortcutId::NewTab),
             "\u{EA60}", // cod-add
             PaletteCommand::NewLocalTab,
             &["shell", "terminal"],
@@ -1097,7 +1098,7 @@ fn initial_palette_candidates() -> Vec<PaletteCandidate> {
             false,
             "Toggle sidebar",
             "",
-            "",
+            shortcut_keys(ShortcutId::ToggleSidePanel),
             "\u{EB6A}", // cod-three_bars
             PaletteCommand::ToggleSidebar,
             &[],
@@ -1127,7 +1128,7 @@ fn initial_palette_candidates() -> Vec<PaletteCandidate> {
             false,
             "Open Settings",
             "",
-            "",
+            shortcut_keys(ShortcutId::OpenSettings),
             "\u{F0493}", // md-cog
             PaletteCommand::OpenSettings,
             &["preferences"],
@@ -1160,7 +1161,7 @@ fn initial_palette_candidates() -> Vec<PaletteCandidate> {
             true,
             "Split right",
             "Side-by-side panes",
-            "Ctrl+Shift+\\",
+            shortcut_keys(ShortcutId::SplitRight),
             "\u{EB56}", // cod-split_horizontal
             PaletteCommand::SplitRight,
             &[
@@ -1177,7 +1178,7 @@ fn initial_palette_candidates() -> Vec<PaletteCandidate> {
             false,
             "Split down",
             "Stacked panes",
-            "Ctrl+Shift+-",
+            shortcut_keys(ShortcutId::SplitDown),
             "\u{EB57}", // cod-split_vertical
             PaletteCommand::SplitDown,
             &[
@@ -1214,7 +1215,7 @@ fn initial_palette_candidates() -> Vec<PaletteCandidate> {
             false,
             "Close pane",
             "Close pane and shut down session",
-            "Ctrl+Shift+W",
+            shortcut_keys(ShortcutId::ClosePane),
             "\u{EA76}", // cod-close
             PaletteCommand::ClosePane,
             &["disconnect"],
@@ -1224,7 +1225,7 @@ fn initial_palette_candidates() -> Vec<PaletteCandidate> {
             false,
             "Detach session",
             "Close pane, keep session running",
-            "Ctrl+Shift+D",
+            shortcut_keys(ShortcutId::DetachPane),
             "\u{EAD0}", // cod-debug_disconnect
             PaletteCommand::DetachSession,
             &[],
@@ -1234,7 +1235,7 @@ fn initial_palette_candidates() -> Vec<PaletteCandidate> {
             false,
             "Toggle broadcast",
             "Fan input to the current broadcast target",
-            "Ctrl+Shift+B",
+            shortcut_keys(ShortcutId::BroadcastInput),
             "\u{EAAD}", // cod-broadcast
             PaletteCommand::ToggleBroadcast,
             &[],
@@ -1627,7 +1628,7 @@ fn filter_palette_entries_for(
                 label: SharedString::from(zoom_label),
                 detail: SharedString::from(zoom_detail),
                 kind: SharedString::from(""),
-                shortcut: SharedString::from("Ctrl+Shift+Enter"),
+                shortcut: SharedString::from(shortcut_keys(ShortcutId::ZoomPane)),
                 glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
                 status: SharedString::from(""),
                 selected: false,
@@ -1882,7 +1883,7 @@ fn session_palette_candidates(focused: sessions::FocusedSessionKind) -> Vec<Pale
                 entries.push(candidate(
                     "Copy Selection",
                     "Focused terminal pane",
-                    "Ctrl+Shift+C",
+                    shortcut_keys(ShortcutId::CopySelection),
                     PaletteCommand::CopySelection,
                 ));
             }
@@ -1902,13 +1903,13 @@ fn session_palette_candidates(focused: sessions::FocusedSessionKind) -> Vec<Pale
                 candidate(
                     "Paste",
                     "Focused terminal pane",
-                    "Ctrl+Shift+V",
+                    shortcut_keys(ShortcutId::Paste),
                     PaletteCommand::Paste,
                 ),
                 candidate(
                     "Find",
                     "Focused terminal pane",
-                    "Ctrl+Shift+F",
+                    shortcut_keys(ShortcutId::FindInTerminal),
                     PaletteCommand::Find,
                 ),
             ]);
@@ -2783,5 +2784,122 @@ mod tests {
             filtered[0].1,
             PalettePayload::ConnectSaved(ConnectionId::new(22))
         );
+    }
+
+    #[test]
+    fn palette_shortcuts_match_shared_shortcuts_table_and_home_reference() {
+        use std::collections::HashMap;
+
+        let home_shortcuts: HashMap<String, String> = crate::shortcuts::home_shortcut_items()
+            .into_iter()
+            .map(|item| (item.label.to_string(), item.shortcut.to_string()))
+            .collect();
+
+        let split_ctx = PaletteActiveTabContext {
+            active_tab: Some(0),
+            active_is_home: false,
+            active_pane_count: 2,
+            active_is_zoomed: false,
+            pane_split_available: true,
+            pane_move_available: true,
+        };
+        let entries = filter_palette_entries_for(
+            "",
+            &[],
+            &[],
+            &[],
+            sessions::FocusedSessionKind::Terminal {
+                has_selection: true,
+            },
+            split_ctx,
+        );
+
+        let shortcut_for_cmd = |cmd: PaletteCommand| -> String {
+            entries
+                .iter()
+                .find(|(_, payload)| *payload == PalettePayload::Command(cmd))
+                .unwrap_or_else(|| panic!("missing palette entry for {cmd:?}"))
+                .0
+                .shortcut
+                .to_string()
+        };
+
+        // Every palette command backed by `crate::shortcuts` must expose the
+        // exact string from `shortcut_keys`, and when also displayed on Home
+        // must match the Home reference verbatim.
+        let expected: &[(PaletteCommand, ShortcutId, Option<&str>)] = &[
+            (
+                PaletteCommand::NewLocalTab,
+                ShortcutId::NewTab,
+                Some("New tab"),
+            ),
+            (
+                PaletteCommand::ToggleSidebar,
+                ShortcutId::ToggleSidePanel,
+                Some("Toggle side panel"),
+            ),
+            (
+                PaletteCommand::OpenSettings,
+                ShortcutId::OpenSettings,
+                Some("Settings"),
+            ),
+            (
+                PaletteCommand::SplitRight,
+                ShortcutId::SplitRight,
+                Some("Split right"),
+            ),
+            (
+                PaletteCommand::SplitDown,
+                ShortcutId::SplitDown,
+                Some("Split down"),
+            ),
+            (
+                PaletteCommand::ClosePane,
+                ShortcutId::ClosePane,
+                Some("Close pane"),
+            ),
+            (
+                PaletteCommand::DetachSession,
+                ShortcutId::DetachPane,
+                Some("Detach pane"),
+            ),
+            (
+                PaletteCommand::ToggleBroadcast,
+                ShortcutId::BroadcastInput,
+                Some("Broadcast input"),
+            ),
+            (
+                PaletteCommand::Find,
+                ShortcutId::FindInTerminal,
+                Some("Find in terminal"),
+            ),
+            (PaletteCommand::ToggleZoomPane, ShortcutId::ZoomPane, None),
+            (
+                PaletteCommand::CopySelection,
+                ShortcutId::CopySelection,
+                None,
+            ),
+            (PaletteCommand::Paste, ShortcutId::Paste, None),
+        ];
+
+        for &(cmd, id, home_label) in expected {
+            let palette_shortcut = shortcut_for_cmd(cmd);
+            let table_shortcut = shortcut_keys(id);
+            assert!(
+                !palette_shortcut.is_empty(),
+                "palette command {cmd:?} must expose a non-empty shortcut"
+            );
+            assert_eq!(
+                palette_shortcut, table_shortcut,
+                "palette command {cmd:?} drifted from shortcuts table"
+            );
+            if let Some(label) = home_label {
+                assert_eq!(
+                    home_shortcuts.get(label).map(String::as_str),
+                    Some(palette_shortcut.as_str()),
+                    "Home shortcut reference for {label:?} drifted from palette command {cmd:?}"
+                );
+            }
+        }
     }
 }
