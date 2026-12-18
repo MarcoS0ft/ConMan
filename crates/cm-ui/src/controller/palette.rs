@@ -3,10 +3,14 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use cm_core::{Connection, ConnectionId, ConnectionSettings, Group, GroupId};
+use cm_core::{
+    AppConfigStore, Connection, ConnectionId, ConnectionSettings, Group, GroupId, TerminalTheme,
+    ThemeMode,
+};
 use cm_session::{FocusDir, PaneLayout, Side};
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 
+use crate::settings_search::SettingsSection;
 use crate::shortcuts::{ShortcutId, shortcut_keys};
 use crate::tree::{conn_host_kind, cred_name_idx};
 use crate::{AppWindow, PaletteAction, TabItem};
@@ -85,6 +89,9 @@ pub(super) enum PaletteCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PalettePayload {
     Command(PaletteCommand),
+    OpenSettingsSection(SettingsSection),
+    ApplyTheme(ThemeMode),
+    ApplyTerminalTheme(TerminalTheme),
     ConnectSaved(ConnectionId),
     ConnectInSplitSaved(ConnectionId),
     SelectTab(usize),
@@ -121,6 +128,7 @@ pub(super) struct PaletteActiveTabContext {
     pub(super) active_is_zoomed: bool,
     pub(super) pane_split_available: bool,
     pub(super) pane_move_available: bool,
+    pub(super) agent_mode_available: bool,
 }
 
 impl PaletteActiveTabContext {
@@ -207,6 +215,7 @@ fn collect_palette_tabs(st: &State, tab_model: &Rc<VecModel<TabItem>>) -> Vec<Pa
 }
 
 fn collect_active_tab_context(st: &State, ui: &AppWindow) -> PaletteActiveTabContext {
+    let agent_mode_available = ui.get_agent_mode_available();
     match st.tabs.get(st.active) {
         Some(tab) => PaletteActiveTabContext {
             active_tab: Some(st.active),
@@ -215,8 +224,12 @@ fn collect_active_tab_context(st: &State, ui: &AppWindow) -> PaletteActiveTabCon
             active_is_zoomed: tab.zoomed_pane.is_some(),
             pane_split_available: ui.get_pane_split_available(),
             pane_move_available: ui.get_pane_move_available(),
+            agent_mode_available,
         },
-        None => PaletteActiveTabContext::default(),
+        None => PaletteActiveTabContext {
+            agent_mode_available,
+            ..PaletteActiveTabContext::default()
+        },
     }
 }
 
@@ -300,8 +313,14 @@ fn wire_open_saved_connection_palette(ctx: &Ctx) {
 fn wire_palette_closed(ctx: &Ctx) {
     ctx.ui.on_palette_closed({
         let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
         move || {
             state.borrow_mut().palette_mode = PaletteMode::Normal;
+            if let Some(ui) = weak.upgrade()
+                && ui.get_settings_page_open()
+            {
+                ui.set_settings_open_revision(ui.get_settings_open_revision().wrapping_add(1));
+            }
         }
     });
 }
@@ -538,6 +557,7 @@ fn wire_palette_activated(ctx: &Ctx) {
         let pal_payloads = ctx.palette_payloads.clone();
         let toast_model = ctx.toast_model.clone();
         let toast_next_id = ctx.toast_next_id.clone();
+        let config_store = ctx.config_store.clone();
         let weak = ctx.ui.as_weak();
         move |idx| {
             if let Some(ui) = weak.upgrade() {
@@ -547,6 +567,7 @@ fn wire_palette_activated(ctx: &Ctx) {
                     &pal_payloads,
                     &toast_model,
                     &toast_next_id,
+                    config_store.as_ref(),
                     &ui,
                     idx as usize,
                 );
@@ -623,12 +644,14 @@ fn rebuild_palette_model_for(
     apply_palette_entries(pal_model, pal_payloads, filtered);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_palette_action(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
     palette_payloads: &Rc<RefCell<Vec<PalettePayload>>>,
     toast_model: &Rc<VecModel<ToastEntry>>,
     toast_next_id: &Rc<RefCell<i32>>,
+    config_store: &dyn AppConfigStore,
     ui: &AppWindow,
     idx: usize,
 ) {
@@ -736,9 +759,25 @@ pub(super) fn dispatch_palette_action(
             ui.set_sidebar_collapsed(!ui.get_sidebar_collapsed())
         }
         // ── PANELS ────────────────────────────────────────────────────────────
-        PalettePayload::Command(PaletteCommand::FocusConnections) => ui.set_active_panel(0),
-        PalettePayload::Command(PaletteCommand::FocusKeys) => ui.set_active_panel(1),
-        PalettePayload::Command(PaletteCommand::OpenSettings) => ui.set_active_panel(2),
+        PalettePayload::Command(PaletteCommand::FocusConnections) => ui.invoke_select_panel(0),
+        PalettePayload::Command(PaletteCommand::FocusKeys) => ui.invoke_select_panel(1),
+        PalettePayload::Command(PaletteCommand::OpenSettings) => ui.invoke_open_settings_page(),
+        // ── SETTINGS DEEP-LINKS & QUICK THEME TOGGLES ────────────────────────
+        PalettePayload::OpenSettingsSection(section) => {
+            ui.invoke_open_settings_page_section(section as i32);
+        }
+        PalettePayload::ApplyTheme(mode) => {
+            settings_ctl::set_theme_mode(config_store, ui, mode);
+            if !ui.get_settings_page_open() {
+                tabs::defer_focus_active_session(ui);
+            }
+        }
+        PalettePayload::ApplyTerminalTheme(theme) => {
+            settings_ctl::set_terminal_theme(config_store, state, ui, theme);
+            if !ui.get_settings_page_open() {
+                tabs::defer_focus_active_session(ui);
+            }
+        }
         // ── DATA ──────────────────────────────────────────────────────────────
         // native save/open dialogs (`rfd`) wired to `cm_storage::json_io`.
         // Secrets are excluded by default on export; see
@@ -997,7 +1036,9 @@ pub(super) fn dispatch_palette_action(
 }
 
 pub(super) fn initial_palette_entries() -> (Vec<PaletteAction>, Vec<PalettePayload>) {
-    initial_palette_candidates()
+    let mut candidates = initial_palette_candidates();
+    candidates.extend(settings_palette_candidates(false));
+    candidates
         .into_iter()
         .map(|candidate| (candidate.action, candidate.payload))
         .unzip()
@@ -1123,16 +1164,6 @@ fn initial_palette_candidates() -> Vec<PaletteCandidate> {
             PaletteCommand::FocusKeys,
             &["credentials"],
         ),
-        entry(
-            "PANELS",
-            false,
-            "Open Settings",
-            "",
-            shortcut_keys(ShortcutId::OpenSettings),
-            "\u{F0493}", // md-cog
-            PaletteCommand::OpenSettings,
-            &["preferences"],
-        ),
         // export/import the full connection tree as versioned JSON
         // (secrets excluded by default; native save/open dialogs via `rfd`).
         entry(
@@ -1255,6 +1286,181 @@ fn initial_palette_candidates() -> Vec<PaletteCandidate> {
             &[],
         ),
     ]
+}
+
+fn settings_palette_candidates(agent_mode_available: bool) -> Vec<PaletteCandidate> {
+    let entry = |first_in_group: bool,
+                 label: &'static str,
+                 detail: &'static str,
+                 shortcut: &'static str,
+                 payload: PalettePayload,
+                 keywords: &'static [&'static str]| PaletteCandidate {
+        action: PaletteAction {
+            category: SharedString::from("SETTINGS"),
+            first_in_group,
+            label: SharedString::from(label),
+            detail: SharedString::from(detail),
+            kind: SharedString::from(""),
+            shortcut: SharedString::from(shortcut),
+            glyph: SharedString::from("\u{F0493}"), // md-cog
+            status: SharedString::from(""),
+            selected: false,
+        },
+        payload,
+        keywords,
+        extra_search: Vec::new(),
+    };
+
+    let mut out = vec![
+        entry(
+            true,
+            "Open Settings",
+            "",
+            shortcut_keys(ShortcutId::OpenSettings),
+            PalettePayload::Command(PaletteCommand::OpenSettings),
+            &["preferences", "options", "configure"],
+        ),
+        entry(
+            false,
+            "Settings: Appearance",
+            "Theme, accent color, and UI density",
+            "",
+            PalettePayload::OpenSettingsSection(SettingsSection::Appearance),
+            &[
+                "dark",
+                "light",
+                "system",
+                "colour",
+                "compact",
+                "cosy",
+                "padding",
+                "preferences",
+            ],
+        ),
+        entry(
+            false,
+            "Settings: Terminal",
+            "Font, color scheme, shell, scrollback, and clipboard",
+            "",
+            PalettePayload::OpenSettingsSection(SettingsSection::Terminal),
+            &[
+                "family",
+                "size",
+                "monospace",
+                "cwd",
+                "working directory",
+                "args",
+                "scrollbar",
+                "copy",
+                "paste",
+                "selection",
+            ],
+        ),
+        entry(
+            false,
+            "Settings: Startup",
+            "Clean start or restore last session",
+            "",
+            PalettePayload::OpenSettingsSection(SettingsSection::Startup),
+            &["launch", "boot", "reopen", "preferences"],
+        ),
+        entry(
+            false,
+            "Settings: Updates",
+            "Release channel and automatic update checks",
+            "",
+            PalettePayload::OpenSettingsSection(SettingsSection::Updates),
+            &["version", "stable", "dev", "download", "upgrade"],
+        ),
+        entry(
+            false,
+            "Settings: Confirmations",
+            "Active session exit and quit prompts",
+            "",
+            PalettePayload::OpenSettingsSection(SettingsSection::Confirmations),
+            &["confirm", "warning", "disconnect", "exit"],
+        ),
+        entry(
+            false,
+            "Settings: Security",
+            "SSH host key and RDP certificate trust policies",
+            "",
+            PalettePayload::OpenSettingsSection(SettingsSection::Security),
+            &["tofu", "auto-accept", "fingerprint", "known_hosts", "tls"],
+        ),
+        entry(
+            false,
+            "Settings: Rendering",
+            "Auto, software, or hardware renderer backend",
+            "",
+            PalettePayload::OpenSettingsSection(SettingsSection::Rendering),
+            &["gpu", "accelerated", "skia", "opengl", "wgpu"],
+        ),
+    ];
+
+    if agent_mode_available {
+        out.push(entry(
+            false,
+            "Settings: Agent mode",
+            "Local automation listener and permission scopes",
+            "",
+            PalettePayload::OpenSettingsSection(SettingsSection::AgentMode),
+            &["automation", "mcp", "read", "write", "execute"],
+        ));
+    }
+
+    out.extend([
+        entry(
+            false,
+            "Settings: Configuration file",
+            "Open or reload conman.ini from disk",
+            "",
+            PalettePayload::OpenSettingsSection(SettingsSection::ConfigFile),
+            &["ini", "config", "reload", "disk"],
+        ),
+        entry(
+            false,
+            "Theme: Dark",
+            "Switch application chrome to dark mode",
+            "",
+            PalettePayload::ApplyTheme(ThemeMode::Dark),
+            &["appearance", "night", "color scheme"],
+        ),
+        entry(
+            false,
+            "Theme: Light",
+            "Switch application chrome to light mode",
+            "",
+            PalettePayload::ApplyTheme(ThemeMode::Light),
+            &["appearance", "day", "color scheme"],
+        ),
+        entry(
+            false,
+            "Theme: Follow system",
+            "Match the operating system dark or light appearance",
+            "",
+            PalettePayload::ApplyTheme(ThemeMode::System),
+            &["appearance", "os", "auto", "default"],
+        ),
+        entry(
+            false,
+            "Terminal theme: Dark",
+            "Use the dark terminal palette across all terminals",
+            "",
+            PalettePayload::ApplyTerminalTheme(TerminalTheme::Dark),
+            &["color scheme", "console", "background"],
+        ),
+        entry(
+            false,
+            "Terminal theme: Light",
+            "Use the light terminal palette across all terminals",
+            "",
+            PalettePayload::ApplyTerminalTheme(TerminalTheme::Light),
+            &["color scheme", "console", "background"],
+        ),
+    ]);
+
+    out
 }
 
 /// Build the cycle-safe `"Parent / Child"` group path for a connection, or an
@@ -1610,8 +1816,9 @@ fn filter_palette_entries_for(
     focused: sessions::FocusedSessionKind,
     active_ctx: PaletteActiveTabContext,
 ) -> Vec<(PaletteAction, PalettePayload)> {
-    // Build the full list: static actions + contextual PANES + SESSION + CONNECTIONS + TABS + SESSIONS.
+    // Build the full list: static actions + contextual PANES + SETTINGS + SESSION + CONNECTIONS + TABS + SESSIONS.
     let mut all = initial_palette_candidates();
+    all.extend(settings_palette_candidates(active_ctx.agent_mode_available));
     if active_ctx.can_manipulate_split_panes() {
         let (zoom_label, zoom_detail) = if active_ctx.active_is_zoomed {
             ("Restore panes", "Exit pane zoom and restore split layout")
@@ -2477,6 +2684,7 @@ mod tests {
             active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
+            agent_mode_available: false,
         };
         let split_entries = filter_palette_entries_for(
             "connect in split api",
@@ -2543,6 +2751,7 @@ mod tests {
             active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
+            agent_mode_available: false,
         };
         let entries = filter_palette_entries_for(
             "",
@@ -2594,6 +2803,7 @@ mod tests {
             active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
+            agent_mode_available: false,
         };
         let multi_entries = filter_palette_entries_for(
             "",
@@ -2650,6 +2860,7 @@ mod tests {
                 active_is_zoomed: false,
                 pane_split_available: true,
                 pane_move_available: true,
+                agent_mode_available: false,
             },
             PaletteActiveTabContext {
                 active_tab: Some(0),
@@ -2658,6 +2869,7 @@ mod tests {
                 active_is_zoomed: false,
                 pane_split_available: false,
                 pane_move_available: false,
+                agent_mode_available: false,
             },
         ] {
             let entries = filter_palette_entries_for(
@@ -2692,6 +2904,7 @@ mod tests {
             active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
+            agent_mode_available: false,
         };
         let split_entries = filter_palette_entries_for(
             "",
@@ -2802,6 +3015,7 @@ mod tests {
             active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
+            agent_mode_available: false,
         };
         let entries = filter_palette_entries_for(
             "",
@@ -2900,6 +3114,131 @@ mod tests {
                     "Home shortcut reference for {label:?} drifted from palette command {cmd:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn palette_settings_deep_links_and_quick_theme_toggles() {
+        let base = filter_palette_entries_for(
+            "",
+            &[],
+            &[],
+            &[],
+            sessions::FocusedSessionKind::None,
+            PaletteActiveTabContext::default(),
+        );
+        // Open Settings lives in SETTINGS with empty detail (stable a11y label).
+        let open_settings = base
+            .iter()
+            .find(|(_, p)| *p == PalettePayload::Command(PaletteCommand::OpenSettings))
+            .expect("Open Settings must be present");
+        assert_eq!(open_settings.0.category.as_str(), "SETTINGS");
+        assert_eq!(open_settings.0.label.as_str(), "Open Settings");
+        assert_eq!(open_settings.0.detail.as_str(), "");
+        assert_eq!(
+            open_settings.0.shortcut.as_str(),
+            shortcut_keys(ShortcutId::OpenSettings)
+        );
+
+        // Agent mode deep-link is gated by `agent_mode_available`.
+        assert!(!base.iter().any(|(_, p)| {
+            *p == PalettePayload::OpenSettingsSection(SettingsSection::AgentMode)
+        }));
+        let with_agent = filter_palette_entries_for(
+            "settings mcp",
+            &[],
+            &[],
+            &[],
+            sessions::FocusedSessionKind::None,
+            PaletteActiveTabContext {
+                agent_mode_available: true,
+                ..PaletteActiveTabContext::default()
+            },
+        );
+        assert_eq!(with_agent.len(), 1);
+        assert_eq!(with_agent[0].0.label.as_str(), "Settings: Agent mode");
+        assert_eq!(
+            with_agent[0].1,
+            PalettePayload::OpenSettingsSection(SettingsSection::AgentMode)
+        );
+
+        // Multi-token keyword queries resolve to their exact section / theme payloads.
+        let cases: &[(&str, &str, PalettePayload)] = &[
+            (
+                "settings padding",
+                "Settings: Appearance",
+                PalettePayload::OpenSettingsSection(SettingsSection::Appearance),
+            ),
+            (
+                "settings font",
+                "Settings: Terminal",
+                PalettePayload::OpenSettingsSection(SettingsSection::Terminal),
+            ),
+            (
+                "settings scrollbar",
+                "Settings: Terminal",
+                PalettePayload::OpenSettingsSection(SettingsSection::Terminal),
+            ),
+            (
+                "settings host key",
+                "Settings: Security",
+                PalettePayload::OpenSettingsSection(SettingsSection::Security),
+            ),
+            (
+                "settings gpu",
+                "Settings: Rendering",
+                PalettePayload::OpenSettingsSection(SettingsSection::Rendering),
+            ),
+            (
+                "settings conman.ini",
+                "Settings: Configuration file",
+                PalettePayload::OpenSettingsSection(SettingsSection::ConfigFile),
+            ),
+            (
+                "theme dark",
+                "Theme: Dark",
+                PalettePayload::ApplyTheme(ThemeMode::Dark),
+            ),
+            (
+                "theme light",
+                "Theme: Light",
+                PalettePayload::ApplyTheme(ThemeMode::Light),
+            ),
+            (
+                "theme follow system",
+                "Theme: Follow system",
+                PalettePayload::ApplyTheme(ThemeMode::System),
+            ),
+            (
+                "terminal theme dark",
+                "Terminal theme: Dark",
+                PalettePayload::ApplyTerminalTheme(TerminalTheme::Dark),
+            ),
+            (
+                "terminal theme light",
+                "Terminal theme: Light",
+                PalettePayload::ApplyTerminalTheme(TerminalTheme::Light),
+            ),
+        ];
+        for &(query, expected_label, expected_payload) in cases {
+            let matches = filter_palette_entries_for(
+                query,
+                &[],
+                &[],
+                &[],
+                sessions::FocusedSessionKind::None,
+                PaletteActiveTabContext::default(),
+            );
+            assert!(
+                matches
+                    .iter()
+                    .any(|(a, p)| a.label.as_str() == expected_label && *p == expected_payload),
+                "query {query:?} must match {expected_label:?} ({expected_payload:?}), got {:?}",
+                matches
+                    .iter()
+                    .map(|(a, p)| (a.label.to_string(), *p))
+                    .collect::<Vec<_>>()
+            );
         }
     }
 }
