@@ -20,7 +20,7 @@
 mod support;
 
 use i_slint_backend_testing::{ElementHandle, ElementRoot};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 
 slint::slint! {
     import { Theme } from "../ui/theme.slint";
@@ -37,8 +37,9 @@ slint::slint! {
 }
 
 use support::{
-    find_by_id, find_by_id_opt, find_descendant_by_label, find_descendant_by_label_opt,
-    find_singleton, harness, nth_by_id, pump_ticks,
+    agent_mode_fixture, find_by_id, find_by_id_opt, find_descendant_by_label,
+    find_descendant_by_label_opt, find_singleton, harness, harness_with_agent_mode,
+    harness_with_recording_secrets, nth_by_id, pump_ticks,
 };
 
 #[test]
@@ -52,12 +53,16 @@ fn dialogs_suite() {
     quick_connect_host_and_port_never_overlap();
     profile_editor_new_ssh_default_manifest();
     profile_editor_kind_switch_updates_port_and_manifest();
+    profile_editor_local_manifest_and_sentence_case_titles();
+    profile_editor_host_and_port_layout_at_wide_and_narrow_widths();
     profile_editor_telnet_clears_credentials_and_saves_prompt();
     profile_editor_new_connection_username_is_editable_with_no_credential();
     profile_editor_inline_mode_shows_password_hides_credential_picker();
     profile_editor_credential_mode_selector_has_no_prompt_option();
     profile_editor_reference_mode_with_named_credential_is_read_only();
     profile_editor_save_persists_and_cancel_discards();
+    profile_editor_save_and_connect_new_edit_validation_and_gate();
+    quick_connect_save_as_connection_gating_secrets_hygiene_and_origin();
     profile_editor_cancel_clears_the_transient_inline_password();
     profile_editor_fields_stay_packed_and_scroll_clear_of_footer();
     semantic_foregrounds_meet_normal_text_contrast();
@@ -90,6 +95,33 @@ fn quick_connect_ssh_default_manifest() {
     find_by_id(&h.ui, "QuickConnectForm::qc-host-field");
     find_by_id(&h.ui, "QuickConnectForm::qc-username-field");
     assert_eq!(h.ui.get_qc_port().as_str(), "22", "SSH default port");
+    // Sentence-case labels for SSH fields & section headers.
+    find_descendant_by_label(&qc, "Type");
+    find_descendant_by_label(&qc, "Host");
+    find_descendant_by_label(&qc, "Port");
+    find_descendant_by_label(&qc, "Username");
+    find_descendant_by_label(&qc, "Auth method");
+    find_descendant_by_label(&qc, "Password");
+    for legacy in [
+        "TYPE",
+        "HOST",
+        "PORT",
+        "USERNAME",
+        "AUTH METHOD",
+        "PASSWORD",
+    ] {
+        assert!(
+            find_descendant_by_label_opt(&qc, legacy).is_none(),
+            "legacy uppercase label {legacy:?} must not appear in QuickConnectForm"
+        );
+    }
+    // Switching SSH auth method to Public key surfaces sentence-case Private key / Passphrase.
+    find_descendant_by_label(&qc, "Public key").invoke_accessible_default_action();
+    pump_ticks(1);
+    find_descendant_by_label(&qc, "Private key");
+    find_descendant_by_label(&qc, "Passphrase");
+    assert!(find_descendant_by_label_opt(&qc, "PRIVATE KEY").is_none());
+    assert!(find_descendant_by_label_opt(&qc, "PASSPHRASE").is_none());
 
     for absent in [
         "QuickConnectForm::qc-rdp-domain-field",
@@ -143,6 +175,18 @@ fn quick_connect_rdp_manifest_and_kind_switch() {
     find_by_id(&h.ui, "QuickConnectForm::qc-rdp-domain-field");
     find_by_id(&h.ui, "QuickConnectForm::qc-rdp-resolution-field");
     find_by_id(&h.ui, "QuickConnectForm::qc-rdp-password-field");
+    find_descendant_by_label(&qc, "Host");
+    find_descendant_by_label(&qc, "Port");
+    find_descendant_by_label(&qc, "Username");
+    find_descendant_by_label(&qc, "Domain");
+    find_descendant_by_label(&qc, "Resolution");
+    find_descendant_by_label(&qc, "Password");
+    for legacy in ["DOMAIN", "RESOLUTION", "PASSWORD"] {
+        assert!(
+            find_descendant_by_label_opt(&qc, legacy).is_none(),
+            "legacy uppercase label {legacy:?} must not appear in QuickConnectForm RDP"
+        );
+    }
 
     for absent in [
         "QuickConnectForm::qc-secret-field",
@@ -227,6 +271,15 @@ fn quick_connect_local_manifest() {
     find_by_id(&h.ui, "QuickConnectForm::qc-local-program-field");
     find_by_id(&h.ui, "QuickConnectForm::qc-local-args-field");
     find_by_id(&h.ui, "QuickConnectForm::qc-local-cwd-field");
+    find_descendant_by_label(&qc, "Program");
+    find_descendant_by_label(&qc, "Arguments");
+    find_descendant_by_label(&qc, "Working directory");
+    for legacy in ["PROGRAM", "ARGUMENTS", "WORKING DIRECTORY"] {
+        assert!(
+            find_descendant_by_label_opt(&qc, legacy).is_none(),
+            "legacy uppercase label {legacy:?} must not appear in QuickConnectForm Local"
+        );
+    }
 
     for absent in [
         "QuickConnectForm::qc-host-field",
@@ -291,8 +344,8 @@ fn quick_connect_host_and_port_never_overlap() {
                 )
             };
 
-            let host_input = find_descendant_by_label(&host, "HOST");
-            let port_input = find_descendant_by_label(&port, "PORT");
+            let host_input = find_descendant_by_label(&host, "Host");
+            let port_input = find_descendant_by_label(&port, "Port");
             assert_within(&host_input, &host, "Host input", "Host field");
             assert_within(&port_input, &port, "Port input", "Port field");
             assert!(
@@ -336,6 +389,29 @@ fn profile_editor_new_ssh_default_manifest() {
     assert_eq!(form.kind, 0, "new connection defaults to SSH");
     assert_eq!(form.port.as_str(), "22", "SSH default port");
 
+    let editor = find_singleton(&h.ui, "ProfileEditor");
+    assert_eq!(
+        editor.accessible_label().as_deref(),
+        Some("New connection dialog")
+    );
+    find_descendant_by_label(&editor, "New connection");
+    assert!(
+        find_descendant_by_label_opt(&editor, "New Connection").is_none(),
+        "visible title must use sentence case"
+    );
+    find_descendant_by_label(&editor, "Name");
+    find_descendant_by_label(&editor, "Type");
+    find_descendant_by_label(&editor, "Host");
+    find_descendant_by_label(&editor, "Port");
+    find_descendant_by_label(&editor, "Username");
+    find_descendant_by_label(&editor, "Auth method");
+    find_descendant_by_label(&editor, "Public key");
+    find_descendant_by_label(&editor, "Keyboard interactive");
+    find_descendant_by_label(&editor, "Credential");
+    assert!(find_descendant_by_label_opt(&editor, "Authentication").is_none());
+    assert!(find_descendant_by_label_opt(&editor, "Public Key").is_none());
+    assert!(find_descendant_by_label_opt(&editor, "Keyboard Interactive").is_none());
+
     find_by_id(&h.ui, "ProfileEditor::profile-host-field");
     find_by_id(&h.ui, "ProfileEditor::profile-username-field");
     assert!(find_by_id_opt(&h.ui, "ProfileEditor::profile-rdp-domain-field").is_none());
@@ -370,6 +446,163 @@ fn profile_editor_kind_switch_updates_port_and_manifest() {
     find_by_id(&h.ui, "ProfileEditor::profile-rdp-resolution-field");
     find_by_id(&h.ui, "ProfileEditor::profile-host-field");
     find_by_id(&h.ui, "ProfileEditor::profile-username-field");
+    find_descendant_by_label(&editor, "Domain");
+    find_descendant_by_label(&editor, "Resolution");
+}
+
+/// Covers Local kind manifest in ProfileEditor and sentence-case titles for
+/// both "New connection" and "Edit connection".
+fn profile_editor_local_manifest_and_sentence_case_titles() {
+    let (h, repo, _provider) = harness();
+    h.ui.invoke_new_connection("".into());
+    pump_ticks(1);
+
+    let editor = find_singleton(&h.ui, "ProfileEditor");
+    find_descendant_by_label(&editor, "New connection");
+    find_descendant_by_label(&editor, "Local").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    assert_eq!(h.ui.get_profile_form().kind, 3);
+    for absent in [
+        "ProfileEditor::profile-host-port-row",
+        "ProfileEditor::profile-host-port-stack",
+        "ProfileEditor::profile-host-field",
+        "ProfileEditor::profile-port-field",
+        "ProfileEditor::profile-username-field",
+        "ProfileEditor::profile-rdp-domain-field",
+        "ProfileEditor::profile-rdp-resolution-field",
+    ] {
+        assert!(
+            find_by_id_opt(&h.ui, absent).is_none(),
+            "{absent} must not exist for Local kind in ProfileEditor"
+        );
+    }
+
+    // Save and reopen as Edit connection to assert sentence-case edit title.
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "Local Shell".into();
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    let saved = repo.list_connections().expect("list_connections");
+    let conn_id = saved
+        .iter()
+        .find(|c| c.name == "Local Shell")
+        .expect("saved Local connection")
+        .id
+        .get();
+    h.ui.invoke_edit_conn(conn_id.to_string().into());
+    pump_ticks(1);
+
+    let editor = find_singleton(&h.ui, "ProfileEditor");
+    assert_eq!(
+        editor.accessible_label().as_deref(),
+        Some("Edit connection dialog")
+    );
+    find_descendant_by_label(&editor, "Edit connection");
+    assert!(
+        find_descendant_by_label_opt(&editor, "Edit Connection").is_none(),
+        "visible edit title must use sentence case"
+    );
+}
+
+/// Host/Port responsive layout parity with QuickConnectForm: side-by-side on
+/// one row at dialog width >= 440px (Host stretches, Port fixed 100px) and
+/// stacked vertically below 440px (Host above Port, Port fixed 120px) with
+/// zero horizontal overflow or clipping at either width.
+fn profile_editor_host_and_port_layout_at_wide_and_narrow_widths() {
+    for (window_width, narrow) in [(1600.0, false), (480.0, true)] {
+        for (kind, label) in [(0, "SSH"), (1, "RDP"), (2, "Telnet")] {
+            let (h, _repo, _provider) = harness();
+            h.ui.window()
+                .set_size(slint::LogicalSize::new(window_width, 900.0));
+            pump_ticks(1);
+            h.ui.invoke_new_connection("".into());
+            pump_ticks(1);
+
+            let editor = find_singleton(&h.ui, "ProfileEditor");
+            find_descendant_by_label(&editor, label).invoke_accessible_default_action();
+            pump_ticks(1);
+            assert_eq!(h.ui.get_profile_form().kind, kind);
+
+            assert_within(&editor, &h.ui.root_element(), "ProfileEditor", "window");
+            assert!(
+                editor.size().width <= window_width - 48.0 + 0.5,
+                "{label} ProfileEditor must preserve 24px side margins at {window_width}px, got {:?}",
+                editor.size()
+            );
+
+            let (host, port, expected_port_width) = if narrow {
+                assert!(
+                    find_by_id_opt(&h.ui, "ProfileEditor::profile-host-port-row").is_none(),
+                    "{label} narrow ProfileEditor must not use horizontal Host/Port row"
+                );
+                find_by_id(&h.ui, "ProfileEditor::profile-host-port-stack");
+                (
+                    find_by_id(&h.ui, "ProfileEditor::profile-host-field-narrow"),
+                    find_by_id(&h.ui, "ProfileEditor::profile-port-field-narrow"),
+                    120.0,
+                )
+            } else {
+                assert!(
+                    find_by_id_opt(&h.ui, "ProfileEditor::profile-host-port-stack").is_none(),
+                    "{label} wide ProfileEditor must not use vertical Host/Port stack"
+                );
+                find_by_id(&h.ui, "ProfileEditor::profile-host-port-row");
+                (
+                    find_by_id(&h.ui, "ProfileEditor::profile-host-field"),
+                    find_by_id(&h.ui, "ProfileEditor::profile-port-field"),
+                    100.0,
+                )
+            };
+
+            let host_input = find_descendant_by_label(&host, "Host");
+            let port_input = find_descendant_by_label(&port, "Port");
+            assert_within(&host, &editor, "Host field", "ProfileEditor");
+            assert_within(&port, &editor, "Port field", "ProfileEditor");
+            assert_within(&host_input, &host, "Host input", "Host field");
+            assert_within(&port_input, &port, "Port input", "Port field");
+            assert!(
+                (port.size().width - expected_port_width).abs() <= 0.5,
+                "{label} ProfileEditor Port width changed in narrow={narrow}: {:?}",
+                port.size()
+            );
+
+            if narrow {
+                let host_bottom = host.absolute_position().y + host.size().height;
+                assert!(
+                    host_bottom <= port.absolute_position().y + 0.5,
+                    "{label} narrow ProfileEditor Host must stack above Port"
+                );
+            } else {
+                let host_right = host.absolute_position().x + host.size().width;
+                assert!(
+                    host_right <= port.absolute_position().x + 0.5,
+                    "{label} wide ProfileEditor Host must sit left of Port without overlap"
+                );
+                assert!(
+                    (host.absolute_position().y - port.absolute_position().y).abs() <= 1.0,
+                    "{label} wide ProfileEditor Host and Port must share one row"
+                );
+            }
+
+            // Footer buttons must all fit inside the dialog without overflow at both widths.
+            for (btn_name, btn_id) in [
+                ("Cancel", "ProfileEditor::profile-cancel-btn"),
+                ("Save", "ProfileEditor::profile-save-btn"),
+                (
+                    "Save and connect",
+                    "ProfileEditor::profile-save-and-connect-btn",
+                ),
+            ] {
+                let btn = find_by_id(&h.ui, btn_id);
+                assert_within(&btn, &editor, btn_name, "ProfileEditor");
+            }
+        }
+    }
 }
 
 fn profile_editor_telnet_clears_credentials_and_saves_prompt() {
@@ -635,6 +868,411 @@ fn profile_editor_save_persists_and_cancel_discards() {
         "Cancel must not persist a second connection"
     );
     assert!(after_cancel.iter().all(|c| c.name != "Should Not Persist"));
+}
+
+/// ProfileEditor "Save and connect":
+/// - New connection: saves to repo, closes modal, dispatches `launch_saved_connection`
+///   for the newly assigned `ConnectionId` (sets tab origin & recents).
+/// - Existing connection (Edit): both "Save" and "Save and connect" are offered;
+///   saving & connecting persists updates and launches the updated connection.
+/// - Validation failure (Telnet with empty host): stays open showing the error,
+///   persists nothing, and does not launch.
+/// - Respects the `agent-mode` execute-scope gate.
+/// - Respects the dual-consumer `profile-save-and-connect-available` gate (WASM safety).
+fn profile_editor_save_and_connect_new_edit_validation_and_gate() {
+    // 1. New connection + validation failure + Edit connection + WASM gate.
+    {
+        let (h, repo, provider) = harness();
+        h.ui.invoke_new_connection("".into());
+        pump_ticks(1);
+
+        // Both Save and Save and connect are present on New connection.
+        let save_btn = find_by_id(&h.ui, "ProfileEditor::profile-save-btn");
+        let save_connect_btn = find_by_id(&h.ui, "ProfileEditor::profile-save-and-connect-btn");
+        assert_eq!(save_btn.accessible_label().as_deref(), Some("Save"));
+        assert_eq!(
+            save_connect_btn.accessible_label().as_deref(),
+            Some("Save and connect")
+        );
+
+        // Validation failure: Telnet with empty host stays open and does not connect.
+        let editor = find_singleton(&h.ui, "ProfileEditor");
+        find_descendant_by_label(&editor, "Telnet").invoke_accessible_default_action();
+        pump_ticks(1);
+        {
+            let mut form = h.ui.get_profile_form();
+            form.name = "Broken Telnet".into();
+            form.host = "".into();
+            h.ui.set_profile_form(form);
+        }
+        find_by_id(&h.ui, "ProfileEditor::profile-save-and-connect-btn")
+            .invoke_accessible_default_action();
+        pump_ticks(1);
+        assert!(
+            h.ui.get_profile_editor_open(),
+            "validation failure must keep ProfileEditor open"
+        );
+        assert!(
+            !h.ui.get_profile_save_error().is_empty(),
+            "validation failure must surface profile-save-error"
+        );
+        assert!(
+            repo.list_connections()
+                .expect("list_connections")
+                .is_empty(),
+            "validation failure must not persist"
+        );
+        assert_eq!(
+            provider.telnet_connect_count(),
+            0,
+            "validation failure must not dispatch a connect"
+        );
+
+        // Now provide a valid host and click Save and connect on New connection.
+        {
+            let mut form = h.ui.get_profile_form();
+            form.name = "Core Switch".into();
+            form.host = "switch-01.lab".into();
+            form.port = "2323".into();
+            h.ui.set_profile_form(form);
+        }
+        find_by_id(&h.ui, "ProfileEditor::profile-save-and-connect-btn")
+            .invoke_accessible_default_action();
+        pump_ticks(1);
+
+        assert!(
+            !h.ui.get_profile_editor_open(),
+            "Save and connect must close ProfileEditor on success"
+        );
+        assert_eq!(
+            provider.telnet_connect_count(),
+            1,
+            "Save and connect must dispatch launch_saved_connection"
+        );
+        let saved = repo.list_connections().expect("list_connections");
+        assert_eq!(saved.len(), 1);
+        let saved_id = saved[0].id;
+        assert_eq!(saved[0].name, "Core Switch");
+
+        // Verify the newly opened tab carries origin_connection_id == Some(saved_id)
+        // and was recorded in recents.
+        let active_tab = h.ui.get_active_tab() as usize;
+        let tab_item = h.ui.get_tabs().row_data(active_tab).expect("active tab");
+        assert!(tab_item.can_duplicate, "launched tab must be duplicable");
+        assert_eq!(tab_item.title.as_str(), "Core Switch");
+        let recents = repo.list_recents(10).expect("list_recents");
+        assert!(
+            recents.iter().any(|(id, _)| *id == saved_id),
+            "Save and connect must record the saved connection in recents"
+        );
+
+        // Edit connection: both Save and Save and connect are offered; editing +
+        // Save and connect updates the record and launches again.
+        h.ui.invoke_edit_conn(saved_id.get().to_string().into());
+        pump_ticks(1);
+        find_by_id(&h.ui, "ProfileEditor::profile-save-btn");
+        find_by_id(&h.ui, "ProfileEditor::profile-save-and-connect-btn");
+        {
+            let mut form = h.ui.get_profile_form();
+            form.name = "Core Switch Updated".into();
+            form.host = "switch-02.lab".into();
+            h.ui.set_profile_form(form);
+        }
+        find_by_id(&h.ui, "ProfileEditor::profile-save-and-connect-btn")
+            .invoke_accessible_default_action();
+        pump_ticks(1);
+
+        assert!(!h.ui.get_profile_editor_open());
+        assert_eq!(
+            provider.telnet_connect_count(),
+            2,
+            "Edit + Save and connect must dispatch a second launch"
+        );
+        let updated = repo.list_connections().expect("list_connections");
+        assert_eq!(updated.len(), 1, "edit must update in place");
+        assert_eq!(updated[0].id, saved_id);
+        assert_eq!(updated[0].name, "Core Switch Updated");
+
+        // Dual-consumer WASM gate: disabling save-and-connect hides the button.
+        h.ui.set_profile_save_and_connect_available(false);
+        h.ui.invoke_new_connection("".into());
+        pump_ticks(1);
+        find_by_id(&h.ui, "ProfileEditor::profile-save-btn");
+        assert!(
+            find_by_id_opt(&h.ui, "ProfileEditor::profile-save-and-connect-btn").is_none(),
+            "Save and connect must be hidden when save-and-connect-available is false"
+        );
+    }
+
+    // 2. Agent-mode execute-scope gate: active MCP interaction without execute scope
+    //    must block the launch dispatched by Save and connect.
+    {
+        let agent = agent_mode_fixture(1, true, true, false);
+        let (h, repo, provider) = harness_with_agent_mode(true, Some(agent));
+        h.ui.invoke_new_connection("".into());
+        pump_ticks(1);
+
+        let editor = find_singleton(&h.ui, "ProfileEditor");
+        find_descendant_by_label(&editor, "Telnet").invoke_accessible_default_action();
+        pump_ticks(1);
+        {
+            let mut form = h.ui.get_profile_form();
+            form.name = "Gated Telnet".into();
+            form.host = "gated.lab".into();
+            h.ui.set_profile_form(form);
+        }
+        find_by_id(&h.ui, "ProfileEditor::profile-save-and-connect-btn")
+            .invoke_accessible_default_action();
+        pump_ticks(1);
+
+        assert!(
+            !h.ui.get_profile_editor_open(),
+            "Save succeeds under write scope; execute gate blocks the launch"
+        );
+        assert_eq!(
+            repo.list_connections().expect("list_connections").len(),
+            1,
+            "connection must still be saved"
+        );
+        assert_eq!(
+            provider.telnet_connect_count(),
+            0,
+            "execute-scope gate must prevent actual transport connect"
+        );
+        assert!(
+            h.ui.get_error_reason()
+                .as_str()
+                .contains("execute scope not granted"),
+            "failed tab must surface the execute-scope gate reason, got {:?}",
+            h.ui.get_error_reason()
+        );
+    }
+}
+
+/// QuickConnectForm "Save as connection":
+/// - Hidden when `!workspace-writable` or `!qc-save-available`.
+/// - Helper text reads "Saves host, port and user — not the password."
+/// - Does NOT save when validation fails.
+/// - Saves to root group with `CredentialSource::Prompt` and ZERO writes to
+///   `CredentialStore` / ZERO secret material in the persisted record.
+/// - Associates the new tab with `origin_connection_id == Some(saved_id)` and
+///   records recents so Duplicate / split-same / Launchpad recents work.
+/// - Resets unchecked every time Quick Connect opens.
+fn quick_connect_save_as_connection_gating_secrets_hygiene_and_origin() {
+    let (h, repo, provider, secrets) = harness_with_recording_secrets();
+
+    // 1. Gating: hidden when !workspace-writable or !qc-save-available.
+    h.ui.invoke_quick_connect();
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_qc_save_as_connection(),
+        "Save as connection starts unchecked"
+    );
+    let check = find_by_id(&h.ui, "QuickConnectForm::qc-save-as-connection-check");
+    assert_eq!(
+        check.accessible_label().as_deref(),
+        Some("Save as connection")
+    );
+    let helper = find_by_id(&h.ui, "QuickConnectForm::qc-save-helper");
+    assert_eq!(
+        helper.accessible_label().as_deref(),
+        Some("Saves host, port and user — not the password.")
+    );
+
+    h.ui.set_workspace_writable(false);
+    pump_ticks(1);
+    assert!(
+        find_by_id_opt(&h.ui, "QuickConnectForm::qc-save-as-connection-check").is_none(),
+        "Save as connection must hide when !workspace-writable"
+    );
+    h.ui.set_workspace_writable(true);
+    h.ui.set_qc_save_available(false);
+    pump_ticks(1);
+    assert!(
+        find_by_id_opt(&h.ui, "QuickConnectForm::qc-save-as-connection-check").is_none(),
+        "Save as connection must hide when !qc-save-available"
+    );
+    h.ui.set_qc_save_available(true);
+    pump_ticks(1);
+    find_by_id(&h.ui, "QuickConnectForm::qc-save-as-connection-check");
+
+    // 2. Validation failure (empty host) must NOT save anything even when checked.
+    h.ui.set_qc_host("".into());
+    h.ui.set_qc_username("ops".into());
+    h.ui.set_qc_save_as_connection(true);
+    find_by_id(&h.ui, "QuickConnectForm::qc-connect-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(
+        h.ui.get_quick_connect_open(),
+        "invalid Quick Connect submit must keep dialog open"
+    );
+    assert!(
+        repo.list_connections()
+            .expect("list_connections")
+            .is_empty(),
+        "invalid submit must not save a connection"
+    );
+    assert_eq!(secrets.store_calls(), 0);
+
+    // 3. SSH password submit with "Save as connection" checked.
+    const SSH_SECRET: &str = "SUPER-SECRET-SSH-PW-98765";
+    h.ui.set_qc_kind(0);
+    h.ui.set_qc_auth_method(1); // Password
+    h.ui.set_qc_host("web-prod-01.lab".into());
+    h.ui.set_qc_port("2222".into());
+    h.ui.set_qc_username("ops".into());
+    h.ui.set_qc_secret(SSH_SECRET.into());
+    h.ui.set_qc_save_as_connection(true);
+    find_by_id(&h.ui, "QuickConnectForm::qc-connect-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    assert!(!h.ui.get_quick_connect_open());
+    assert_eq!(h.ui.get_qc_secret().as_str(), "");
+    assert_eq!(provider.ssh_connect_count(), 1);
+    assert_eq!(
+        secrets.store_calls(),
+        0,
+        "Quick Connect Save as connection MUST NEVER write to CredentialStore"
+    );
+    assert_eq!(secrets.delete_calls(), 0);
+
+    let saved = repo.list_connections().expect("list_connections");
+    assert_eq!(saved.len(), 1);
+    let ssh_conn = &saved[0];
+    assert_eq!(ssh_conn.group_id, None, "must save into root group");
+    assert_eq!(ssh_conn.name, "ops@web-prod-01.lab");
+    assert_eq!(ssh_conn.kind, cm_core::ConnectionKind::Ssh);
+    assert_eq!(
+        ssh_conn.credential_source,
+        Some(cm_core::CredentialSource::Prompt),
+        "must persist prompt-style credential source with no stored secret"
+    );
+    match &ssh_conn.settings {
+        cm_core::ConnectionSettings::Ssh(s) => {
+            assert_eq!(s.host, "web-prod-01.lab");
+            assert_eq!(s.port, 2222);
+            assert_eq!(s.username, "ops");
+        }
+        other => panic!("expected SSH settings, got {other:?}"),
+    }
+    let serialized = serde_json::to_string(ssh_conn).expect("serialize saved connection");
+    assert!(
+        !serialized.contains(SSH_SECRET),
+        "saved connection record must contain zero secret material"
+    );
+
+    // Sidebar connection tree refreshed cleanly.
+    let conn_rows = h.ui.get_connections();
+    assert!(
+        (0..conn_rows.row_count()).any(|i| {
+            conn_rows
+                .row_data(i)
+                .is_some_and(|r| r.id.as_str() == ssh_conn.id.get().to_string())
+        }),
+        "sidebar connection tree must contain the newly saved connection"
+    );
+
+    // Tab carries origin_connection_id == Some(saved_id) and recents recorded.
+    let active_tab = h.ui.get_active_tab() as usize;
+    let tab_item = h.ui.get_tabs().row_data(active_tab).expect("active tab");
+    assert!(
+        tab_item.can_duplicate,
+        "Quick Connect tab saved as connection must set origin_connection_id (can_duplicate)"
+    );
+    let recents = repo.list_recents(10).expect("list_recents");
+    assert!(
+        recents.iter().any(|(id, _)| *id == ssh_conn.id),
+        "saved Quick Connect connection must be recorded in recents"
+    );
+    // Driving edit_failed_profile on the active tab resolves its origin_connection_id
+    // directly into ProfileEditor, proving exact ConnectionId association.
+    h.ui.invoke_edit_failed_profile();
+    pump_ticks(1);
+    assert!(h.ui.get_profile_editor_open());
+    assert_eq!(
+        h.ui.get_profile_form().id.as_str(),
+        ssh_conn.id.get().to_string(),
+        "active tab origin_connection_id must match the newly saved ConnectionId"
+    );
+    h.ui.set_profile_editor_open(false);
+
+    // 4. Reopening Quick Connect resets checkbox to unchecked.
+    h.ui.set_qc_save_as_connection(true);
+    h.ui.invoke_quick_connect();
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_qc_save_as_connection(),
+        "Save as connection checkbox must reset unchecked every time Quick Connect opens"
+    );
+
+    // 5. SSH Public key + passphrase submit with "Save as connection" checked:
+    //    never persists key path or passphrase.
+    const KEY_PATH_SENTINEL: &str = "/secret/path/id_ed25519_private";
+    const PASSPHRASE_SENTINEL: &str = "TOP-SECRET-PASSPHRASE-4321";
+    h.ui.set_qc_kind(0);
+    h.ui.set_qc_auth_method(0); // Public key
+    h.ui.set_qc_host("bastion.lab".into());
+    h.ui.set_qc_port("22".into());
+    h.ui.set_qc_username("admin".into());
+    h.ui.set_qc_secret(KEY_PATH_SENTINEL.into());
+    h.ui.set_qc_passphrase(PASSPHRASE_SENTINEL.into());
+    h.ui.set_qc_save_as_connection(true);
+    find_by_id(&h.ui, "QuickConnectForm::qc-connect-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    assert_eq!(secrets.store_calls(), 0);
+    let saved_after_key = repo.list_connections().expect("list_connections");
+    let key_conn = saved_after_key
+        .iter()
+        .find(|c| c.name == "admin@bastion.lab")
+        .expect("saved SSH key connection");
+    assert_eq!(
+        key_conn.credential_source,
+        Some(cm_core::CredentialSource::Prompt)
+    );
+    let key_json = serde_json::to_string(key_conn).expect("serialize key connection");
+    assert!(!key_json.contains(KEY_PATH_SENTINEL));
+    assert!(!key_json.contains(PASSPHRASE_SENTINEL));
+
+    // 6. RDP submit with domain + resolution + password + "Save as connection" checked.
+    const RDP_SECRET: &str = "SUPER-SECRET-RDP-PW-55555";
+    h.ui.invoke_quick_connect();
+    pump_ticks(1);
+    assert!(!h.ui.get_qc_save_as_connection());
+    h.ui.set_qc_kind(1);
+    h.ui.set_qc_host("win-01.lab".into());
+    h.ui.set_qc_port("3389".into());
+    h.ui.set_qc_username("administrator".into());
+    h.ui.set_qc_rdp_domain("CORP".into());
+    h.ui.set_qc_rdp_resolution("1920x1080".into());
+    h.ui.set_qc_secret(RDP_SECRET.into());
+    h.ui.set_qc_save_as_connection(true);
+    find_by_id(&h.ui, "QuickConnectForm::qc-connect-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    assert_eq!(secrets.store_calls(), 0);
+    let saved_after_rdp = repo.list_connections().expect("list_connections");
+    let rdp_conn = saved_after_rdp
+        .iter()
+        .find(|c| c.name == "administrator@win-01.lab")
+        .expect("saved RDP connection");
+    assert_eq!(rdp_conn.group_id, None);
+    assert_eq!(
+        rdp_conn.credential_source,
+        Some(cm_core::CredentialSource::Prompt)
+    );
+    match &rdp_conn.settings {
+        cm_core::ConnectionSettings::Rdp(s) => {
+            assert_eq!(s.host, "win-01.lab");
+            assert_eq!(s.port, 3389);
+            assert_eq!(s.username.as_deref(), Some("administrator"));
+            assert_eq!(s.domain.as_deref(), Some("CORP"));
+            assert_eq!((s.width, s.height), (1920, 1080));
+        }
+        other => panic!("expected RDP settings, got {other:?}"),
+    }
+    let rdp_json = serde_json::to_string(rdp_conn).expect("serialize RDP connection");
+    assert!(!rdp_json.contains(RDP_SECRET));
 }
 
 /// Save and a fresh Open already

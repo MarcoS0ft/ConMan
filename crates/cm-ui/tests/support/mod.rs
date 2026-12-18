@@ -167,6 +167,59 @@ pub(crate) fn harness_with_memory_secrets() -> (
     harness_with_services_and_secrets(true, None, None, Arc::new(MemoryCredentialStore::default()))
 }
 
+pub(crate) fn harness_with_recording_secrets() -> (
+    TestHarness,
+    Arc<dyn ConnectionRepository>,
+    Arc<MockSessionProvider>,
+    Arc<RecordingCredentialStore>,
+) {
+    let secrets = Arc::new(RecordingCredentialStore::default());
+    let (h, repo, provider) = harness_with_services_and_secrets(true, None, None, secrets.clone());
+    (h, repo, provider, secrets)
+}
+
+#[derive(Default)]
+pub(crate) struct RecordingCredentialStore {
+    store_calls: std::sync::atomic::AtomicUsize,
+    delete_calls: std::sync::atomic::AtomicUsize,
+    inner: MemoryCredentialStore,
+}
+
+impl RecordingCredentialStore {
+    pub(crate) fn store_calls(&self) -> usize {
+        self.store_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn delete_calls(&self) -> usize {
+        self.delete_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl cm_core::CredentialStore for RecordingCredentialStore {
+    fn store(
+        &self,
+        key: &cm_core::CredentialRef,
+        secret: &cm_core::Secret,
+    ) -> Result<(), cm_core::CredentialError> {
+        self.store_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.store(key, secret)
+    }
+
+    fn get(
+        &self,
+        key: &cm_core::CredentialRef,
+    ) -> Result<Option<cm_core::Secret>, cm_core::CredentialError> {
+        self.inner.get(key)
+    }
+
+    fn delete(&self, key: &cm_core::CredentialRef) -> Result<(), cm_core::CredentialError> {
+        self.delete_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.delete(key)
+    }
+}
+
 #[derive(Default)]
 struct MemoryCredentialStore(
     std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
