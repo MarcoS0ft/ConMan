@@ -14,9 +14,9 @@ use cm_core::{
 };
 use i_slint_backend_testing::ElementHandle;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition};
+use slint::{ComponentHandle, LogicalPosition, Model};
 
-use support::{harness, pump_ticks};
+use support::{find_by_id, harness, pump_ticks};
 
 #[test]
 fn terminal_selection_pointer_boundary_suite() {
@@ -33,6 +33,12 @@ fn terminal_selection_pointer_boundary_suite() {
     rdp_click_uses_geometry_from_the_mounted_surface_event();
     tab_switch_during_drag_releases_the_original_tui();
     first_drag_after_split_focus_survives_redraw_tick();
+    padding_band_presses_and_drags_map_to_nearest_edge_cells();
+    grid_size_and_frame_shrink_by_exact_terminal_padding();
+    split_panes_have_independent_padding_below_chrome_and_exact_mapping();
+    overlay_scrollbar_stays_flush_on_outer_right_edge();
+    terminal_background_tracks_terminal_theme_independently_of_app_theme();
+    rdp_surfaces_get_zero_padding_in_single_and_split_modes();
 }
 
 fn terminal_touch_areas(ui: &cm_ui::AppWindow) -> Vec<ElementHandle> {
@@ -540,5 +546,611 @@ fn first_drag_after_split_focus_survives_redraw_tick() {
     assert!(
         h.has_active_terminal_selection(),
         "the next redraw tick must not erase the focus-changing drag selection"
+    );
+}
+
+fn terminal_viewports(ui: &cm_ui::AppWindow) -> Vec<ElementHandle> {
+    let mut viewports: Vec<_> =
+        ElementHandle::find_by_element_id(ui, "TerminalSurface::viewport").collect();
+    viewports.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+    viewports
+}
+
+fn terminal_snapshot_sized(
+    size: TerminalSize,
+    scrollback_len: u32,
+    mouse_tracking: bool,
+) -> GridSnapshot {
+    GridSnapshot {
+        owner_content_revision: cm_core::TerminalContentRevision::new(
+            std::num::NonZeroU64::new(1).unwrap(),
+        ),
+        size,
+        cells: (0..usize::from(size.rows) * usize::from(size.cols))
+            .map(|_| Cell {
+                grapheme: "x".to_owned(),
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+                width: 1,
+            })
+            .collect(),
+        cursor: CursorState {
+            row: 0,
+            col: 0,
+            visible: false,
+            shape: CursorShape::Block,
+        },
+        scrollback_len,
+        scroll_offset: 0,
+        mouse_tracking,
+    }
+}
+
+fn drag_between(ui: &cm_ui::AppWindow, start: LogicalPosition, end: LogicalPosition) {
+    press_left(ui, start);
+    let mid = LogicalPosition::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: mid });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: end });
+    release_left(ui, end);
+}
+
+fn padding_band_presses_and_drags_map_to_nearest_edge_cells() {
+    let (h, _repo, provider) = harness();
+    pump_ticks(10); // Settle initial resize debounce so frame == viewport 1:1.
+
+    let pad = h.ui.global::<cm_ui::Theme>().get_terminal_padding();
+    assert_eq!(pad, 6.0, "Theme.terminal-padding must be 6px logical");
+
+    let settled = *provider
+        .resize_cells_for(0)
+        .last()
+        .expect("initial single-pane terminal must settle");
+    provider.publish_terminal_grid(0, terminal_snapshot_sized(settled, 0, true));
+    pump_ticks(1);
+
+    let area = terminal_touch_area(&h.ui);
+    let origin = area.absolute_position();
+    let size = area.size();
+    let mid_x = origin.x + size.width * 0.5;
+    let mid_y = origin.y + size.height * 0.5;
+    let last_col = settled.cols - 1;
+    let last_row = settled.rows - 1;
+
+    // 1) Mouse-tracking presses in all four 6px padding bands + corners map to
+    // the exact nearest edge cell rather than being dropped.
+    let cases: [(&str, LogicalPosition, Option<u16>, Option<u16>); 6] = [
+        (
+            "left padding band",
+            LogicalPosition::new(origin.x + 2.0, mid_y),
+            None,
+            Some(0),
+        ),
+        (
+            "right padding band",
+            LogicalPosition::new(origin.x + size.width - 2.0, mid_y),
+            None,
+            Some(last_col),
+        ),
+        (
+            "top padding band",
+            LogicalPosition::new(mid_x, origin.y + 2.0),
+            Some(0),
+            None,
+        ),
+        (
+            "bottom padding band",
+            LogicalPosition::new(mid_x, origin.y + size.height - 2.0),
+            Some(last_row),
+            None,
+        ),
+        (
+            "top-left padding corner",
+            LogicalPosition::new(origin.x + 1.0, origin.y + 1.0),
+            Some(0),
+            Some(0),
+        ),
+        (
+            "bottom-right padding corner",
+            LogicalPosition::new(origin.x + size.width - 1.0, origin.y + size.height - 1.0),
+            Some(last_row),
+            Some(last_col),
+        ),
+    ];
+
+    for (label, pos, expected_row, expected_col) in cases {
+        let before = provider.terminal_mouse_events_for(0).len();
+        press_left(&h.ui, pos);
+        release_left(&h.ui, pos);
+        let events = provider.terminal_mouse_events_for(0);
+        let slice = &events[before..];
+        assert_eq!(
+            slice.len(),
+            2,
+            "{label}: press+release in padding band must not be dropped (got {slice:?})"
+        );
+        assert_eq!(slice[0].action, MouseAction::Press);
+        assert_eq!(slice[1].action, MouseAction::Release);
+        if let Some(row) = expected_row {
+            assert_eq!(
+                slice[0].row, row,
+                "{label}: expected nearest edge row {row}, got {}",
+                slice[0].row
+            );
+        }
+        if let Some(col) = expected_col {
+            assert_eq!(
+                slice[0].col, col,
+                "{label}: expected nearest edge col {col}, got {}",
+                slice[0].col
+            );
+        }
+    }
+
+    // 2) Local selection drags starting in each of the four 6px padding bands
+    // must create a live terminal selection (e.g. selecting col 0 from the left gutter).
+    provider.publish_terminal_grid(0, terminal_snapshot_sized(settled, 0, false));
+    pump_ticks(1);
+
+    let drag_cases: [(&str, LogicalPosition, LogicalPosition); 4] = [
+        (
+            "left gutter drag",
+            LogicalPosition::new(origin.x + 2.0, mid_y),
+            LogicalPosition::new(origin.x + 80.0, mid_y),
+        ),
+        (
+            "right gutter drag",
+            LogicalPosition::new(origin.x + size.width - 2.0, mid_y),
+            LogicalPosition::new(origin.x + size.width - 80.0, mid_y),
+        ),
+        (
+            "top gutter drag",
+            LogicalPosition::new(mid_x, origin.y + 2.0),
+            LogicalPosition::new(mid_x + 60.0, origin.y + 60.0),
+        ),
+        (
+            "bottom gutter drag",
+            LogicalPosition::new(mid_x, origin.y + size.height - 2.0),
+            LogicalPosition::new(mid_x - 60.0, origin.y + size.height - 60.0),
+        ),
+    ];
+
+    for (label, start, end) in drag_cases {
+        // Plain click inside grid clears any previous selection before the next band test.
+        let clear = LogicalPosition::new(mid_x, mid_y);
+        press_left(&h.ui, clear);
+        release_left(&h.ui, clear);
+        assert!(!h.has_active_terminal_selection());
+
+        drag_between(&h.ui, start, end);
+        assert!(
+            h.has_active_terminal_selection(),
+            "{label}: drag starting in 6px padding band must create a terminal selection"
+        );
+    }
+}
+
+fn grid_size_and_frame_shrink_by_exact_terminal_padding() {
+    let (h, _repo, provider) = harness();
+    pump_ticks(10);
+
+    let pad = h.ui.global::<cm_ui::Theme>().get_terminal_padding();
+    assert_eq!(pad, 6.0);
+    let font_size = h.ui.get_settings_font_size() as f32;
+    let scale = h.ui.window().scale_factor();
+    let probe = cm_ui::TerminalRenderer::new(font_size, scale, cm_ui::TerminalTheme::dark());
+    let metrics = probe.cell_metrics();
+
+    // Pick a window size whose outer TerminalSurface lands just above an exact
+    // cell multiple on both axes so subtracting 12px (2 * 6px) strictly shrinks
+    // BOTH cols and rows compared to an unpadded surface.
+    let area_before = terminal_touch_area(&h.ui);
+    let chrome_w = 1600.0 - area_before.size().width;
+    let chrome_h = 1200.0 - area_before.size().height;
+    let target_outer_w = (metrics.cell_w * 100 + 4) as f32 / scale;
+    let target_outer_h = (metrics.cell_h * 40 + 4) as f32 / scale;
+    h.ui.window().set_size(slint::LogicalSize::new(
+        chrome_w + target_outer_w,
+        chrome_h + target_outer_h,
+    ));
+    pump_ticks(10);
+
+    let area = terminal_touch_area(&h.ui);
+    let viewports = terminal_viewports(&h.ui);
+    assert_eq!(viewports.len(), 1);
+    let viewport = &viewports[0];
+
+    let outer_w = area.size().width;
+    let outer_h = area.size().height;
+    assert!(
+        (viewport.absolute_position().x - (area.absolute_position().x + pad)).abs() < 0.5,
+        "viewport must be inset by 6px on the left"
+    );
+    assert!(
+        (viewport.absolute_position().y - (area.absolute_position().y + pad)).abs() < 0.5,
+        "viewport must be inset by 6px on the top"
+    );
+    assert!(
+        (viewport.size().width - (outer_w - 2.0 * pad)).abs() < 0.5,
+        "viewport width must shrink by exactly 2 * Theme.terminal-padding"
+    );
+    assert!(
+        (viewport.size().height - (outer_h - 2.0 * pad)).abs() < 0.5,
+        "viewport height must shrink by exactly 2 * Theme.terminal-padding"
+    );
+
+    let full_cols = ((outer_w * scale) as u32 / metrics.cell_w).max(1) as u16;
+    let full_rows = ((outer_h * scale) as u32 / metrics.cell_h).max(1) as u16;
+    let expected_cols = (((outer_w - 2.0 * pad) * scale) as u32 / metrics.cell_w).max(1) as u16;
+    let expected_rows = (((outer_h - 2.0 * pad) * scale) as u32 / metrics.cell_h).max(1) as u16;
+    assert!(
+        expected_cols < full_cols && expected_rows < full_rows,
+        "chosen window size must distinguish padded ({expected_cols}x{expected_rows}) from unpadded ({full_cols}x{full_rows})"
+    );
+
+    let settled = *provider
+        .resize_cells_for(0)
+        .last()
+        .expect("terminal must settle after window resize");
+    assert_eq!(
+        settled,
+        TerminalSize {
+            cols: expected_cols,
+            rows: expected_rows,
+        },
+        "settled grid must match the inner padded surface size exactly"
+    );
+
+    provider.publish_terminal_grid(0, terminal_snapshot_sized(settled, 0, false));
+    pump_ticks(1);
+    let frame_size = h.ui.get_frame().size();
+    assert_eq!(
+        (frame_size.width, frame_size.height),
+        (
+            (viewport.size().width * scale).round() as u32,
+            (viewport.size().height * scale).round() as u32,
+        ),
+        "rendered SharedPixelBuffer must match padded viewport pixel size 1:1"
+    );
+}
+
+fn split_panes_have_independent_padding_below_chrome_and_exact_mapping() {
+    let (h, _repo, provider) = harness();
+    pump_ticks(10);
+    h.ui.invoke_split_pane_h();
+    pump_ticks(10);
+
+    let pad = h.ui.global::<cm_ui::Theme>().get_terminal_padding();
+    let chrome_h = h.ui.global::<cm_ui::Theme>().get_pane_chrome_height();
+    let scale = h.ui.window().scale_factor();
+
+    let pane0_grid = *provider
+        .resize_cells_for(0)
+        .last()
+        .expect("split pane 0 must settle");
+    let pane1_grid = provider
+        .resize_cells_for(1)
+        .last()
+        .copied()
+        .or_else(|| provider.local_spawn_sizes().last().copied())
+        .expect("split pane 1 must have settled or spawned grid");
+    provider.publish_terminal_grid(0, terminal_snapshot_sized(pane0_grid, 0, true));
+    provider.publish_terminal_grid(1, terminal_snapshot_sized(pane1_grid, 0, true));
+    pump_ticks(2);
+
+    let mut contents: Vec<_> =
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-content").collect();
+    contents.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+    let mut chromes: Vec<_> =
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-chrome").collect();
+    chromes.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+    let viewports = terminal_viewports(&h.ui);
+    let areas = terminal_touch_areas(&h.ui);
+    assert_eq!(contents.len(), 2);
+    assert_eq!(chromes.len(), 2);
+    assert_eq!(viewports.len(), 2);
+    assert_eq!(areas.len(), 2);
+
+    let cells: Vec<_> = h.ui.get_pane_cells().iter().collect();
+    assert_eq!(cells.len(), 2);
+
+    for idx in 0..2 {
+        let chrome = &chromes[idx];
+        let content = &contents[idx];
+        let viewport = &viewports[idx];
+        assert!(
+            (chrome.size().height - chrome_h).abs() < 0.5,
+            "pane {idx} chrome height must match Theme.pane-chrome-height"
+        );
+        assert!(
+            (viewport.absolute_position().y - (chrome.absolute_position().y + chrome_h + pad))
+                .abs()
+                < 0.5,
+            "pane {idx} viewport must sit 6px below its pane header"
+        );
+        assert!(
+            (viewport.absolute_position().x - (content.absolute_position().x + pad)).abs() < 0.5,
+            "pane {idx} viewport must be inset 6px from pane-content left edge"
+        );
+        assert!(
+            (viewport.size().width - (content.size().width - 2.0 * pad)).abs() < 0.5,
+            "pane {idx} viewport width must equal pane-content width minus 12px"
+        );
+        assert!(
+            (viewport.size().height - (content.size().height - 2.0 * pad)).abs() < 0.5,
+            "pane {idx} viewport height must equal pane-content height minus 12px"
+        );
+
+        let cell = cells
+            .iter()
+            .find(|cell| cell.pane == idx as i32)
+            .expect("matching PaneCell");
+        let frame_size = cell.frame.size();
+        assert_eq!(
+            (frame_size.width, frame_size.height),
+            (
+                (viewport.size().width * scale).round() as u32,
+                (viewport.size().height * scale).round() as u32,
+            ),
+            "pane {idx} rendered frame must match its padded viewport 1:1"
+        );
+    }
+
+    // Verify padding-band edge-cell mapping in BOTH split panes (pane 1 is
+    // already focused; focus pane 0 via click, then test its padding bands too).
+    for (pane_idx, grid) in [(1usize, pane1_grid), (0usize, pane0_grid)] {
+        if h.ui.get_active_pane() != pane_idx as i32 {
+            h.ui.invoke_pane_focused(pane_idx as i32);
+            pump_ticks(1);
+        }
+        let area = &terminal_touch_areas(&h.ui)[pane_idx];
+        let origin = area.absolute_position();
+        let size = area.size();
+
+        // PaneDividerHandle is 12px centered on the 4px inter-pane gutter
+        // (overlapping 4px of the divider-adjacent edge), so 5px inside the
+        // horizontal 6px padding band still lands in the padding band while
+        // clearing the divider handle on both panes.
+        let left_top = LogicalPosition::new(origin.x + 5.0, origin.y + 2.0);
+        let before = provider.terminal_mouse_events_for(pane_idx).len();
+        press_left(&h.ui, left_top);
+        release_left(&h.ui, left_top);
+        let events = provider.terminal_mouse_events_for(pane_idx);
+        assert_eq!(events.len() - before, 2);
+        assert_eq!(
+            (events[before].row, events[before].col),
+            (0, 0),
+            "pane {pane_idx} top-left padding corner must map to (0, 0)"
+        );
+
+        let right_bottom =
+            LogicalPosition::new(origin.x + size.width - 5.0, origin.y + size.height - 2.0);
+        let before = provider.terminal_mouse_events_for(pane_idx).len();
+        press_left(&h.ui, right_bottom);
+        release_left(&h.ui, right_bottom);
+        let events = provider.terminal_mouse_events_for(pane_idx);
+        assert_eq!(events.len() - before, 2);
+        assert_eq!(
+            (events[before].row, events[before].col),
+            (grid.rows - 1, grid.cols - 1),
+            "pane {pane_idx} bottom-right padding corner must map to (last_row, last_col)"
+        );
+    }
+}
+
+fn overlay_scrollbar_stays_flush_on_outer_right_edge() {
+    let (h, _repo, provider) = harness();
+    pump_ticks(10);
+    let settled = *provider
+        .resize_cells_for(0)
+        .last()
+        .expect("single-pane terminal must settle");
+    provider.publish_terminal_grid(0, terminal_snapshot_sized(settled, 500, false));
+    pump_ticks(1);
+
+    let area = terminal_touch_area(&h.ui);
+    let rail = find_by_id(&h.ui, "TerminalScrollbar::sb-touch");
+    assert_eq!(rail.size().width, 10.0, "scrollbar rail must be visible");
+    assert!(
+        ((rail.absolute_position().x + rail.size().width)
+            - (area.absolute_position().x + area.size().width))
+            .abs()
+            < 0.5,
+        "single-pane overlay scrollbar must stay flush on outer right edge"
+    );
+    assert!(
+        (rail.absolute_position().y - area.absolute_position().y).abs() < 0.5
+            && (rail.size().height - area.size().height).abs() < 0.5,
+        "single-pane overlay scrollbar must span full outer height"
+    );
+
+    // Split pane: both overlay scrollbars stay flush on their own pane-content outer right edges.
+    h.ui.invoke_split_pane_h();
+    pump_ticks(10);
+    let pane0_grid = *provider.resize_cells_for(0).last().expect("pane 0 grid");
+    let pane1_grid = provider
+        .resize_cells_for(1)
+        .last()
+        .copied()
+        .or_else(|| provider.local_spawn_sizes().last().copied())
+        .expect("pane 1 grid");
+    provider.publish_terminal_grid(0, terminal_snapshot_sized(pane0_grid, 500, false));
+    provider.publish_terminal_grid(1, terminal_snapshot_sized(pane1_grid, 500, false));
+    pump_ticks(2);
+
+    let mut contents: Vec<_> =
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-content").collect();
+    contents.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+    let mut rails: Vec<_> =
+        ElementHandle::find_by_element_id(&h.ui, "TerminalScrollbar::sb-touch").collect();
+    rails.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+    assert_eq!(contents.len(), 2);
+    assert_eq!(rails.len(), 2);
+
+    for idx in 0..2 {
+        let content = &contents[idx];
+        let rail = &rails[idx];
+        assert_eq!(rail.size().width, 10.0);
+        assert!(
+            ((rail.absolute_position().x + rail.size().width)
+                - (content.absolute_position().x + content.size().width))
+                .abs()
+                < 0.5,
+            "split pane {idx} overlay scrollbar must stay flush on outer right edge"
+        );
+        assert!(
+            (rail.absolute_position().y - content.absolute_position().y).abs() < 0.5
+                && (rail.size().height - content.size().height).abs() < 0.5,
+            "split pane {idx} overlay scrollbar must span full outer pane-content height"
+        );
+    }
+}
+
+fn terminal_background_tracks_terminal_theme_independently_of_app_theme() {
+    let (h, _repo, _provider) = harness();
+    let dark_rgb = cm_ui::TerminalTheme::dark().bg;
+    let light_rgb = cm_ui::TerminalTheme::light().bg;
+    let current_rgb = |ui: &cm_ui::AppWindow| {
+        let color = ui.get_terminal_background().color();
+        (color.red(), color.green(), color.blue())
+    };
+
+    assert_eq!(
+        current_rgb(&h.ui),
+        dark_rgb,
+        "terminal-background must start at TerminalTheme::dark().bg"
+    );
+
+    // Switching App theme to Light must NOT alter terminal-background.
+    h.ui.invoke_theme_changed(1);
+    assert!(!h.ui.get_dark_mode(), "app theme switched to light");
+    assert_eq!(
+        current_rgb(&h.ui),
+        dark_rgb,
+        "app theme light must leave dark terminal-background unchanged"
+    );
+
+    // Switching Terminal theme to Light immediately updates terminal-background.
+    h.ui.invoke_settings_terminal_theme_changed(1);
+    assert_eq!(
+        current_rgb(&h.ui),
+        light_rgb,
+        "terminal theme light must update terminal-background to TerminalTheme::light().bg"
+    );
+
+    // Switching App theme back to Dark must NOT revert light terminal-background.
+    h.ui.invoke_theme_changed(0);
+    assert!(h.ui.get_dark_mode(), "app theme switched back to dark");
+    assert_eq!(
+        current_rgb(&h.ui),
+        light_rgb,
+        "app theme dark must leave light terminal-background unchanged"
+    );
+
+    // Switching Terminal theme back to Dark restores dark terminal-background.
+    h.ui.invoke_settings_terminal_theme_changed(0);
+    assert_eq!(
+        current_rgb(&h.ui),
+        dark_rgb,
+        "terminal theme dark must restore terminal-background to TerminalTheme::dark().bg"
+    );
+}
+
+fn rdp_surfaces_get_zero_padding_in_single_and_split_modes() {
+    let (h, _repo, provider) = harness();
+    pump_ticks(10);
+
+    let pad = h.ui.global::<cm_ui::Theme>().get_terminal_padding();
+    let scale = h.ui.window().scale_factor();
+    let term_outer = terminal_touch_area(&h.ui).size();
+
+    // 1) Single-pane RDP surface fills the full outer session-area with ZERO padding.
+    quick_connect_rdp(&h, &provider);
+    pump_ticks(10);
+    let rdp_area = rdp_touch_area(&h.ui);
+    assert!(
+        (rdp_area.size().width - term_outer.width).abs() < 0.5
+            && (rdp_area.size().height - term_outer.height).abs() < 0.5,
+        "single-pane RdpSurface must match full outer session area with zero padding"
+    );
+
+    // Resizing the window while single-pane RDP is active must emit the full
+    // unpadded surface size through `rdp-surface-resized` -> `resize_pixels`.
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1500.0, 1100.0));
+    pump_ticks(10);
+    let resized_rdp_area = rdp_touch_area(&h.ui);
+    assert_eq!(
+        provider.resize_pixels_for(1).last().copied(),
+        Some((
+            (resized_rdp_area.size().width * scale).round() as u32,
+            (resized_rdp_area.size().height * scale).round() as u32,
+        )),
+        "single-pane RDP resize must forward full unpadded pixel dimensions"
+    );
+
+    // 2) Mixed split (RDP pane 0 + Terminal pane 1): RDP gets ZERO padding while
+    // Terminal gets 6px padding on all four sides and a 1:1 padded frame.
+    h.ui.invoke_split_pane_h();
+    assert!(h.ui.get_palette_open());
+    h.ui.invoke_palette_activated(0); // Local shell in pane 1 (session 2)
+    pump_ticks(10);
+
+    let term_grid = provider
+        .resize_cells_for(2)
+        .last()
+        .copied()
+        .or_else(|| provider.local_spawn_sizes().last().copied())
+        .expect("terminal pane in mixed split must have a grid");
+    provider.publish_terminal_grid(1, terminal_snapshot_sized(term_grid, 0, false));
+    pump_ticks(2);
+
+    let mut contents: Vec<_> =
+        ElementHandle::find_by_element_id(&h.ui, "PaneSlot::pane-content").collect();
+    contents.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+    assert_eq!(contents.len(), 2);
+
+    let split_rdp = rdp_touch_area(&h.ui);
+    assert!(
+        (split_rdp.absolute_position().x - contents[0].absolute_position().x).abs() < 0.5
+            && (split_rdp.absolute_position().y - contents[0].absolute_position().y).abs() < 0.5
+            && (split_rdp.size().width - contents[0].size().width).abs() < 0.5
+            && (split_rdp.size().height - contents[0].size().height).abs() < 0.5,
+        "split RDP pane must fill 100% of PaneSlot::pane-content with zero padding"
+    );
+    assert_eq!(
+        provider.resize_pixels_for(1).last().copied(),
+        Some((
+            (contents[0].size().width * scale).round() as u32,
+            (contents[0].size().height * scale).round() as u32,
+        )),
+        "split RDP pane must negotiate full unpadded pane-content pixels"
+    );
+
+    let viewports = terminal_viewports(&h.ui);
+    assert_eq!(viewports.len(), 1);
+    let term_vp = &viewports[0];
+    assert!(
+        (term_vp.absolute_position().x - (contents[1].absolute_position().x + pad)).abs() < 0.5
+            && (term_vp.absolute_position().y - (contents[1].absolute_position().y + pad)).abs()
+                < 0.5
+            && (term_vp.size().width - (contents[1].size().width - 2.0 * pad)).abs() < 0.5
+            && (term_vp.size().height - (contents[1].size().height - 2.0 * pad)).abs() < 0.5,
+        "split terminal pane next to RDP must still be inset by 6px on all four sides"
+    );
+    let term_cell =
+        h.ui.get_pane_cells()
+            .iter()
+            .find(|cell| !cell.is_rdp)
+            .expect("terminal PaneCell");
+    assert_eq!(
+        (term_cell.frame.size().width, term_cell.frame.size().height),
+        (
+            (term_vp.size().width * scale).round() as u32,
+            (term_vp.size().height * scale).round() as u32,
+        ),
+        "split terminal frame next to RDP must match its padded viewport 1:1"
     );
 }
