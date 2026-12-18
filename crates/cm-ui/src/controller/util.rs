@@ -335,6 +335,7 @@ fn wire_open_quickconnect(ctx: &Ctx) {
         _ => 0,
     };
     ctx.ui.set_qc_kind(qc_kind);
+    ctx.ui.set_qc_save_as_connection(false);
     ctx.ui.set_quick_connect_open(true);
 }
 
@@ -349,6 +350,7 @@ fn wire_local_qc_autoconnect(ctx: &Ctx) {
         sessions::qc_connect_local(
             &ctx.state,
             &ctx.tab_model,
+            &ctx.conn_model,
             &ctx.ui,
             &ctx.toast_model,
             &ctx.toast_next_id,

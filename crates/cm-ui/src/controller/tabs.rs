@@ -711,7 +711,7 @@ pub(super) fn open_local_tab(
         let st = state.borrow();
         (st.current_grid(), st.local_settings.clone())
     };
-    spawn_local_tab(state, tab_model, ui, ls, size);
+    spawn_local_tab(state, tab_model, ui, ls, size, None);
 }
 
 /// Opens the sessionless Home / Launchpad tab (`Tab::is_empty == true`) without
@@ -907,9 +907,10 @@ pub(super) fn open_local_tab_quick(
     tab_model: &Rc<VecModel<TabItem>>,
     ui: &AppWindow,
     ls: LocalSettings,
+    origin_connection_id: Option<cm_core::ConnectionId>,
 ) {
     let size = state.borrow().current_grid();
-    spawn_local_tab(state, tab_model, ui, ls, size);
+    spawn_local_tab(state, tab_model, ui, ls, size, origin_connection_id);
 }
 
 /// Shared tail of [`open_local_tab`] / [`open_local_tab_quick`]: spawn
@@ -920,6 +921,7 @@ fn spawn_local_tab(
     ui: &AppWindow,
     ls: LocalSettings,
     size: TerminalSize,
+    origin_connection_id: Option<cm_core::ConnectionId>,
 ) {
     let provider = state.borrow().session_provider.clone();
     let options = cm_core::TerminalOptions {
@@ -947,7 +949,7 @@ fn spawn_local_tab(
             is_remote: false,
             title,
             initial_status: "connected",
-            origin_connection_id: None,
+            origin_connection_id,
             is_empty: false,
             identity: identity.clone(),
             kind: String::new(),

@@ -26,6 +26,7 @@ use super::*;
 
 pub(super) fn wire_tree_ctl(ctx: &Ctx) {
     ctx.ui.set_tree_drag_available(true);
+    ctx.ui.set_profile_save_and_connect_available(true);
     wire_conn_filter_changed(ctx);
     wire_toggle_conn_row(ctx);
     wire_select_conn_row(ctx);
@@ -36,7 +37,9 @@ pub(super) fn wire_tree_ctl(ctx: &Ctx) {
     wire_duplicate_conn_row(ctx);
     wire_connect_in_split_row(ctx);
     wire_delete_conn_row(ctx);
+    wire_profile_form_edited(ctx);
     wire_profile_save(ctx);
+    wire_profile_save_and_connect(ctx);
     wire_group_save(ctx);
     wire_reorder_conn_row(ctx);
     wire_reorder_group_row(ctx);
@@ -133,6 +136,7 @@ fn wire_new_connection(ctx: &Ctx) {
                 inline_has_secret: false,
             };
             drop(st);
+            ui.set_profile_save_error(SharedString::default());
             ui.set_profile_form(form);
             ui.set_profile_editor_open(true);
         }
@@ -265,6 +269,7 @@ fn wire_edit_conn(ctx: &Ctx) {
                 inline_has_secret,
             };
             drop(st);
+            ui.set_profile_save_error(SharedString::default());
             ui.set_profile_form(form);
             ui.set_profile_editor_open(true);
         }
@@ -683,6 +688,194 @@ pub(super) fn credential_source_from_form(
     }
 }
 
+fn wire_profile_form_edited(ctx: &Ctx) {
+    ctx.ui.on_profile_form_edited({
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade()
+                && !ui.get_profile_save_error().is_empty()
+            {
+                ui.set_profile_save_error(SharedString::default());
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_profile_from_editor(
+    ui: &AppWindow,
+    state: &Rc<RefCell<State>>,
+    conn_model: &Rc<VecModel<ConnRow>>,
+    cred_model: &Rc<VecModel<crate::CredRow>>,
+    repo_ps: &Arc<dyn cm_core::ConnectionRepository>,
+    secrets_ps: &Arc<dyn cm_core::CredentialStore>,
+    toast_model: &Rc<VecModel<crate::ToastEntry>>,
+    toast_next_id: &Rc<RefCell<i32>>,
+) -> Option<ConnectionId> {
+    let mut form = ui.get_profile_form();
+    if form.name.trim().is_empty() {
+        let msg = "Connection name is required.";
+        ui.set_profile_save_error(msg.into());
+        return None;
+    }
+    let Ok(form_id) = parse_connection_form_id(form.id.as_str()) else {
+        let msg = "Invalid connection ID";
+        ui.set_profile_save_error(msg.into());
+        push_error_toast(toast_model, toast_next_id, msg.to_owned());
+        return None;
+    };
+    let Ok(_raw_group_id) = parse_optional_group_id(form.group_id.as_str()) else {
+        let msg = "Invalid group ID";
+        ui.set_profile_save_error(msg.into());
+        push_error_toast(toast_model, toast_next_id, msg.to_owned());
+        return None;
+    };
+    // The picker index is UI-local; the form string is still parsed
+    // above so malformed bridge state can never silently become Root.
+    let group_id = {
+        let st = state.borrow();
+        group_id_from_name_idx(form.selected_group_idx, st.conn_tree.groups())
+    };
+    let cred_id = {
+        let st = state.borrow();
+        keys_ctl::resolve_cred_from_idx(
+            form.selected_cred_idx,
+            st.keys_panel.credentials(),
+            st.keys_panel.folders(),
+        )
+    };
+    let sort = {
+        let st = state.borrow();
+        match st.conn_tree.conn_by_id(form_id.get()) {
+            Some(existing) if form_id != ConnectionId::UNSAVED && existing.group_id == group_id => {
+                existing.sort
+            }
+            _ => st.conn_tree.next_sort_in_group(group_id),
+        }
+    };
+    let settings = settings_from_form(&form);
+    let kind = kind_from_form_int(form.kind);
+    if kind == ConnectionKind::Telnet {
+        form.selected_cred_idx = 0;
+        form.effective_cred_name = SharedString::from("");
+        form.effective_cred_username = SharedString::from("");
+        form.effective_inherited = false;
+        form.cred_mode = 2;
+        form.inline_password = SharedString::from("");
+        form.inline_has_secret = false;
+        form.username = SharedString::from("");
+        form.rdp_domain = SharedString::from("");
+    }
+    let now = crate::tree::now_secs();
+    let created_at = {
+        let st = state.borrow();
+        st.conn_tree
+            .conn_by_id(form_id.get())
+            .map(|c| c.created_at)
+            .unwrap_or(now)
+    };
+    // Item (d): was this connection Inline *before* this save?
+    // (`form_id == ConnectionId::UNSAVED` - a brand-new connection - can't have been.)
+    let old_was_inline = {
+        let st = state.borrow();
+        st.conn_tree
+            .conn_by_id(form_id.get())
+            .is_some_and(|c| matches!(c.credential_source, Some(CredentialSource::Inline { .. })))
+    };
+    if kind == ConnectionKind::Ssh && form.auth_method == 3 && old_was_inline {
+        let msg = "This inline profile cannot be converted to Keyboard Interactive yet. Create a new keyboard-interactive connection instead.";
+        ui.set_profile_save_error(msg.into());
+        push_error_toast(toast_model, toast_next_id, msg.to_owned());
+        return None;
+    }
+    let typed_password = form.inline_password.to_string();
+    // Telnet profiles always use server-driven interactive login.
+    // Enforce Prompt even if a caller bypasses the selector's UI
+    // clearing hook and writes the raw form properties directly.
+    let effective_cred_mode = if kind == ConnectionKind::Telnet
+        || (kind == ConnectionKind::Ssh && form.auth_method == 3)
+    {
+        2
+    } else {
+        form.cred_mode
+    };
+    let credential_source = credential_source_from_form(
+        effective_cred_mode,
+        cred_id,
+        form.username.as_str(),
+        form.rdp_domain.as_str(),
+        kind == ConnectionKind::Rdp,
+        !typed_password.is_empty(),
+        form.inline_has_secret,
+    );
+    let conn = match Connection::new(
+        form_id,
+        group_id,
+        form.name.to_string(),
+        kind,
+        settings,
+        credential_source,
+        sort,
+        created_at,
+        now,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("profile validation error: {e}");
+            ui.set_profile_save_error(e.to_string().into());
+            return None;
+        }
+    };
+    // SECURITY: clear the transient inline-password field immediately
+    // after capturing it above, before any further ops (mirrors
+    // keys_ctl::wire_cred_save's secret-hygiene ordering).
+    form.inline_password = SharedString::from("");
+    ui.set_profile_form(form.clone());
+
+    let saved_id = match repo_ps.upsert_connection(&conn) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!("upsert connection failed: {e}");
+            ui.set_profile_save_error(e.to_string().into());
+            return None;
+        }
+    };
+    // A newly typed Inline password overwrites the stored secret
+    // (keyed to the connection, never the SQLite row -).
+    if effective_cred_mode == 1 && !typed_password.is_empty() {
+        let key_ref = CredentialRef::for_connection(saved_id, CredentialPurpose::Password);
+        if let Err(e) = secrets_ps.store(&key_ref, &Secret::from_string(typed_password)) {
+            tracing::warn!("inline keychain store failed: {e}");
+            let msg = format!("Could not save connection password: {e}");
+            ui.set_profile_save_error(msg.as_str().into());
+            push_error_toast(toast_model, toast_next_id, msg);
+            return None;
+        }
+    }
+    // Item (d): switching AWAY from Inline deletes its keychain entry.
+    if should_delete_inline_secret(old_was_inline, effective_cred_mode) {
+        let key_ref = CredentialRef::for_connection(saved_id, CredentialPurpose::Password);
+        if let Err(e) = secrets_ps.delete(&key_ref) {
+            tracing::warn!("inline keychain delete-on-switch failed: {e}");
+        }
+    }
+
+    ui.set_profile_save_error(SharedString::default());
+    ui.set_profile_editor_open(false);
+    let mut st = state.borrow_mut();
+    if let Err(e) = st.conn_tree.reload(repo_ps.as_ref()) {
+        tracing::warn!("reload after save failed: {e}");
+    }
+    refresh_conn_model(&st, conn_model);
+    refresh_group_name_list(&st, ui);
+    super::launchpad::refresh_new_tab_recents(&st);
+    // #6: a save here may change which credential a connection
+    // directly references - keep the Keys panel's "used by N
+    // connections" badges in sync.
+    keys_ctl::refresh_cred_model(&st, cred_model);
+    Some(saved_id)
+}
+
 fn wire_profile_save(ctx: &Ctx) {
     ctx.ui.on_profile_save({
         let state = ctx.state.clone();
@@ -695,165 +888,65 @@ fn wire_profile_save(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            let mut form = ui.get_profile_form();
-            let Ok(form_id) = parse_connection_form_id(form.id.as_str()) else {
-                push_error_toast(
-                    &toast_model,
-                    &toast_next_id,
-                    "Invalid connection ID".to_owned(),
-                );
-                return;
-            };
-            let Ok(_raw_group_id) = parse_optional_group_id(form.group_id.as_str()) else {
-                push_error_toast(&toast_model, &toast_next_id, "Invalid group ID".to_owned());
-                return;
-            };
-            // The picker index is UI-local; the form string is still parsed
-            // above so malformed bridge state can never silently become Root.
-            let group_id = {
-                let st = state.borrow();
-                group_id_from_name_idx(form.selected_group_idx, st.conn_tree.groups())
-            };
-            let cred_id = {
-                let st = state.borrow();
-                keys_ctl::resolve_cred_from_idx(
-                    form.selected_cred_idx,
-                    st.keys_panel.credentials(),
-                    st.keys_panel.folders(),
-                )
-            };
-            let sort = {
-                let st = state.borrow();
-                match st.conn_tree.conn_by_id(form_id.get()) {
-                    Some(existing)
-                        if form_id != ConnectionId::UNSAVED && existing.group_id == group_id =>
-                    {
-                        existing.sort
-                    }
-                    _ => st.conn_tree.next_sort_in_group(group_id),
-                }
-            };
-            let settings = settings_from_form(&form);
-            let kind = kind_from_form_int(form.kind);
-            if kind == ConnectionKind::Telnet {
-                form.selected_cred_idx = 0;
-                form.effective_cred_name = SharedString::from("");
-                form.effective_cred_username = SharedString::from("");
-                form.effective_inherited = false;
-                form.cred_mode = 2;
-                form.inline_password = SharedString::from("");
-                form.inline_has_secret = false;
-                form.username = SharedString::from("");
-                form.rdp_domain = SharedString::from("");
-            }
-            let now = crate::tree::now_secs();
-            let created_at = {
-                let st = state.borrow();
-                st.conn_tree
-                    .conn_by_id(form_id.get())
-                    .map(|c| c.created_at)
-                    .unwrap_or(now)
-            };
-            // Item (d): was this connection Inline *before* this save?
-            // (`form_id == ConnectionId::UNSAVED` - a brand-new connection - can't have been.)
-            let old_was_inline = {
-                let st = state.borrow();
-                st.conn_tree.conn_by_id(form_id.get()).is_some_and(|c| {
-                    matches!(c.credential_source, Some(CredentialSource::Inline { .. }))
-                })
-            };
-            if kind == ConnectionKind::Ssh && form.auth_method == 3 && old_was_inline {
-                push_error_toast(
-                    &toast_model,
-                    &toast_next_id,
-                    "This inline profile cannot be converted to Keyboard Interactive yet. Create a new keyboard-interactive connection instead.".to_owned(),
-                );
-                return;
-            }
-            let typed_password = form.inline_password.to_string();
-            // Telnet profiles always use server-driven interactive login.
-            // Enforce Prompt even if a caller bypasses the selector's UI
-            // clearing hook and writes the raw form properties directly.
-            let effective_cred_mode = if kind == ConnectionKind::Telnet
-                || (kind == ConnectionKind::Ssh && form.auth_method == 3)
-            {
-                2
-            } else {
-                form.cred_mode
-            };
-            let credential_source = credential_source_from_form(
-                effective_cred_mode,
-                cred_id,
-                form.username.as_str(),
-                form.rdp_domain.as_str(),
-                kind == ConnectionKind::Rdp,
-                !typed_password.is_empty(),
-                form.inline_has_secret,
+            let _ = save_profile_from_editor(
+                &ui,
+                &state,
+                &conn_model,
+                &cred_model,
+                &repo_ps,
+                &secrets_ps,
+                &toast_model,
+                &toast_next_id,
             );
-            let conn = match Connection::new(
-                form_id,
-                group_id,
-                form.name.to_string(),
-                kind,
-                settings,
-                credential_source,
-                sort,
-                created_at,
-                now,
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!("profile validation error: {e}");
-                    return;
-                }
-            };
-            // SECURITY: clear the transient inline-password field immediately
-            // after capturing it above, before any further ops (mirrors
-            // keys_ctl::wire_cred_save's secret-hygiene ordering).
-            form.inline_password = SharedString::from("");
-            ui.set_profile_form(form.clone());
+        }
+    });
+}
 
-            let saved_id = match repo_ps.upsert_connection(&conn) {
-                Ok(id) => id,
-                Err(e) => {
-                    tracing::warn!("upsert connection failed: {e}");
-                    return;
-                }
+fn wire_profile_save_and_connect(ctx: &Ctx) {
+    ctx.ui.on_profile_save_and_connect({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let conn_model = ctx.conn_model.clone();
+        let cred_model = ctx.cred_model.clone();
+        let repo_ps = ctx.repo.clone();
+        let secrets_ps = ctx.secrets.clone();
+        let toast_model = ctx.toast_model.clone();
+        let toast_next_id = ctx.toast_next_id.clone();
+        let hk_pending = ctx.hk_pending.clone();
+        let kbd_pending = ctx.kbd_pending.clone();
+        let cert_pending = ctx.cert_pending.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(saved_id) = save_profile_from_editor(
+                &ui,
+                &state,
+                &conn_model,
+                &cred_model,
+                &repo_ps,
+                &secrets_ps,
+                &toast_model,
+                &toast_next_id,
+            ) else {
+                return;
             };
-            // A newly typed Inline password overwrites the stored secret
-            // (keyed to the connection, never the SQLite row -).
-            if effective_cred_mode == 1 && !typed_password.is_empty() {
-                let key_ref = CredentialRef::for_connection(saved_id, CredentialPurpose::Password);
-                if let Err(e) = secrets_ps.store(&key_ref, &Secret::from_string(typed_password)) {
-                    tracing::warn!("inline keychain store failed: {e}");
-                    push_error_toast(
-                        &toast_model,
-                        &toast_next_id,
-                        format!("Could not save connection password: {e}"),
-                    );
-                    return;
-                }
+            let conn = {
+                let st = state.borrow();
+                st.conn_tree.conn_by_id(saved_id.get()).cloned()
+            };
+            if let Some(conn) = conn {
+                sessions::launch_saved_connection(
+                    &state,
+                    &tab_model,
+                    &ui,
+                    &weak,
+                    &hk_pending,
+                    &kbd_pending,
+                    &cert_pending,
+                    &secrets_ps,
+                    &conn,
+                );
             }
-            // Item (d): switching AWAY from Inline deletes its keychain entry.
-            if should_delete_inline_secret(old_was_inline, effective_cred_mode) {
-                let key_ref = CredentialRef::for_connection(saved_id, CredentialPurpose::Password);
-                if let Err(e) = secrets_ps.delete(&key_ref) {
-                    tracing::warn!("inline keychain delete-on-switch failed: {e}");
-                }
-            }
-
-            ui.set_profile_editor_open(false);
-            let mut st = state.borrow_mut();
-            if let Err(e) = st.conn_tree.reload(repo_ps.as_ref()) {
-                tracing::warn!("reload after save failed: {e}");
-            }
-            refresh_conn_model(&st, &conn_model);
-            refresh_group_name_list(&st, &ui);
-            super::launchpad::refresh_new_tab_recents(&st);
-            // #6: a save here may change which credential a connection
-            // directly references - keep the Keys panel's "used by N
-            // connections" badges in sync.
-            keys_ctl::refresh_cred_model(&st, &cred_model);
         }
     });
 }

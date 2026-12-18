@@ -10,8 +10,9 @@ use std::time::Instant;
 use cm_core::latest::LatestReceiver;
 use cm_core::terminal::GridSnapshot;
 use cm_core::{
-    Connection, ConnectionSettings, CredentialPurpose, Group, LocalSettings, RdpSettings, Secret,
-    SshAuthMethod, SshSettings, TelnetSettings, TerminalOptions,
+    Connection, ConnectionId, ConnectionKind, ConnectionSettings, CredentialId, CredentialPurpose,
+    CredentialRef, CredentialSource, Group, LocalSettings, RdpSettings, Secret, SshAuthMethod,
+    SshSettings, TelnetSettings, TerminalOptions,
 };
 use cm_session::{
     CertDecision, CertInfo, CertVerifier, FailedSession, FocusDir, FrameUpdate, HostKeyDecision,
@@ -33,6 +34,7 @@ pub(super) struct PendingTerminalBufferCopy {
 }
 
 pub(super) fn wire_sessions(ctx: &Ctx) {
+    ctx.ui.set_qc_save_available(true);
     wire_key_input(ctx);
     wire_global_ctrl_shift_key(ctx);
     wire_session_actions(ctx);
@@ -1477,6 +1479,7 @@ fn wire_quick_connect(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move || {
             if let Some(ui) = weak.upgrade() {
+                ui.set_qc_save_as_connection(false);
                 ui.set_quick_connect_open(true);
             }
         }
@@ -1511,6 +1514,7 @@ fn wire_qc_connect(ctx: &Ctx) {
     ctx.ui.on_qc_connect({
         let state = ctx.state.clone();
         let tab_model = ctx.tab_model.clone();
+        let conn_model = ctx.conn_model.clone();
         let toast_model = ctx.toast_model.clone();
         let toast_next_id = ctx.toast_next_id.clone();
         let weak = ctx.ui.as_weak();
@@ -1520,17 +1524,146 @@ fn wire_qc_connect(ctx: &Ctx) {
         move || {
             let Some(ui) = weak.upgrade() else { return };
             match QcKind::from(ui.get_qc_kind()) {
-                QcKind::Ssh => {
-                    qc_connect_ssh(&state, &tab_model, &ui, &weak, &hk_pending, &kbd_pending)
+                QcKind::Ssh => qc_connect_ssh(
+                    &state,
+                    &tab_model,
+                    &conn_model,
+                    &ui,
+                    &weak,
+                    &hk_pending,
+                    &kbd_pending,
+                ),
+                QcKind::Rdp => {
+                    qc_connect_rdp(&state, &tab_model, &conn_model, &ui, &weak, &cert_pending)
                 }
-                QcKind::Rdp => qc_connect_rdp(&state, &tab_model, &ui, &weak, &cert_pending),
-                QcKind::Telnet => qc_connect_telnet(&state, &tab_model, &ui),
-                QcKind::Local => {
-                    qc_connect_local(&state, &tab_model, &ui, &toast_model, &toast_next_id)
-                }
+                QcKind::Telnet => qc_connect_telnet(&state, &tab_model, &conn_model, &ui),
+                QcKind::Local => qc_connect_local(
+                    &state,
+                    &tab_model,
+                    &conn_model,
+                    &ui,
+                    &toast_model,
+                    &toast_next_id,
+                ),
             }
         }
     });
+}
+
+/// Upper bound on connection names synthesized by Quick Connect's
+/// "Save as connection" option.
+const MAX_QC_SAVED_NAME_CHARS: usize = 128;
+
+/// Derives a clean, trimmed, bounded connection name for a Quick Connect
+/// target saved to the root group.
+fn qc_saved_connection_name(
+    kind: QcKind,
+    host: &str,
+    username: &str,
+    local_program: Option<&str>,
+) -> String {
+    let raw = match kind {
+        QcKind::Ssh | QcKind::Rdp => {
+            let user = username.trim();
+            let host = host.trim();
+            if user.is_empty() {
+                host.to_owned()
+            } else {
+                format!("{user}@{host}")
+            }
+        }
+        QcKind::Telnet => host.trim().to_owned(),
+        QcKind::Local => match local_program.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(prog) => std::path::Path::new(prog)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(prog)
+                .to_owned(),
+            None => "Local shell".to_owned(),
+        },
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Quick connection".to_owned();
+    }
+    trimmed.chars().take(MAX_QC_SAVED_NAME_CHARS).collect()
+}
+
+fn qc_ssh_auth_method_for_save(auth_method: i32) -> SshAuthMethod {
+    match auth_method {
+        0 => SshAuthMethod::PublicKey {
+            key_ref: CredentialRef::new(CredentialId::UNSAVED, CredentialPurpose::SshKey),
+        },
+        2 => SshAuthMethod::Agent,
+        3 => SshAuthMethod::KeyboardInteractive,
+        _ => SshAuthMethod::Password,
+    }
+}
+
+/// Persists a validated Quick Connect target to the root group when
+/// "Save as connection" is checked and permitted (`qc_save_available &&
+/// workspace_writable`).
+///
+/// SECURITY (CONVENTIONS §2): Always saves with `Some(CredentialSource::Prompt)`
+/// and NEVER accepts or touches `CredentialStore` or any typed secret.
+fn save_qc_connection_if_requested(
+    state: &Rc<RefCell<State>>,
+    conn_model: &Rc<VecModel<ConnRow>>,
+    ui: &AppWindow,
+    kind: ConnectionKind,
+    settings: ConnectionSettings,
+    name: String,
+) -> Option<ConnectionId> {
+    if !(ui.get_qc_save_as_connection()
+        && ui.get_qc_save_available()
+        && ui.get_workspace_writable())
+    {
+        return None;
+    }
+    let now = crate::tree::now_secs();
+    let (sort, repo) = {
+        let st = state.borrow();
+        (st.conn_tree.next_sort_in_group(None), st.io.repo.clone())
+    };
+    let conn = match Connection::new(
+        ConnectionId::UNSAVED,
+        None,
+        name,
+        kind,
+        settings,
+        Some(CredentialSource::Prompt),
+        sort,
+        now,
+        now,
+    ) {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::warn!("quick-connect save validation failed: {e}");
+            return None;
+        }
+    };
+    let saved_id = match repo.upsert_connection(&conn) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!("quick-connect save upsert failed: {e}");
+            return None;
+        }
+    };
+    if let Err(e) = repo.record_recent(saved_id, now) {
+        tracing::warn!("quick-connect save record_recent failed: {e}");
+    }
+    {
+        let mut st = state.borrow_mut();
+        if let Err(e) = st.conn_tree.reload(repo.as_ref()) {
+            tracing::warn!("reload after quick-connect save failed: {e}");
+        }
+        tree_ctl::refresh_conn_model(&st, conn_model);
+        launchpad::refresh_new_tab_recents(&st);
+    }
+    launchpad::refresh_recents(state, ui);
+    Some(saved_id)
 }
 
 /// Closes the quick-connect dialog and clears every secret-bearing field.
@@ -1542,6 +1675,7 @@ fn close_and_clear_qc_secrets(ui: &AppWindow) {
     ui.set_quick_connect_open(false);
     ui.set_qc_secret(Default::default());
     ui.set_qc_passphrase(Default::default());
+    ui.set_qc_save_as_connection(false);
 }
 
 /// Pure builder behind the SSH arm of quick-connect: turns the raw
@@ -1565,6 +1699,7 @@ fn qc_ssh_settings(host: &str, port: &str, username: &str) -> Option<SshSettings
 fn qc_connect_ssh(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
+    conn_model: &Rc<VecModel<ConnRow>>,
     ui: &AppWindow,
     weak: &slint::Weak<AppWindow>,
     hk_pending: &HkQueue,
@@ -1576,9 +1711,10 @@ fn qc_connect_ssh(
     let auth_method = ui.get_qc_auth_method();
     let secret_raw = ui.get_qc_secret().to_string();
     let pass_raw = ui.get_qc_passphrase().to_string();
-    let Some(settings) = qc_ssh_settings(&host, &port_str, &username) else {
+    let Some(mut settings) = qc_ssh_settings(&host, &port_str, &username) else {
         return;
     };
+    settings.auth_method = qc_ssh_auth_method_for_save(auth_method);
     let auth = match auth_method {
         0 => SshAuthInput::Key {
             path: PathBuf::from(secret_raw),
@@ -1600,9 +1736,16 @@ fn qc_connect_ssh(
         },
         _ => SshAuthInput::Agent,
     };
+    let origin_connection_id = save_qc_connection_if_requested(
+        state,
+        conn_model,
+        ui,
+        ConnectionKind::Ssh,
+        ConnectionSettings::Ssh(settings.clone()),
+        qc_saved_connection_name(QcKind::Ssh, &settings.host, &settings.username, None),
+    );
     close_and_clear_qc_secrets(ui);
     let verifier = ssh_host_key_verifier(state, weak, hk_pending);
-    // Quick-connect has no originating stored profile to edit on failure.
     open_ssh_tab(
         state,
         tab_model,
@@ -1611,8 +1754,11 @@ fn qc_connect_ssh(
         auth,
         AuthProvenance::Direct,
         verifier,
-        None,
+        origin_connection_id,
     );
+    if origin_connection_id.is_some() {
+        tree_ctl::refresh_conn_model(&state.borrow(), conn_model);
+    }
 }
 
 /// parses a "WIDTHxHEIGHT" resolution field (e.g. "1920x1080") into RDP
@@ -1667,6 +1813,7 @@ fn qc_rdp_settings(
 fn qc_connect_rdp(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
+    conn_model: &Rc<VecModel<ConnRow>>,
     ui: &AppWindow,
     weak: &slint::Weak<AppWindow>,
     cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
@@ -1686,9 +1833,21 @@ fn qc_connect_rdp(
         password: Secret::from_string(password_raw),
         domain: settings.domain.clone(),
     };
+    let origin_connection_id = save_qc_connection_if_requested(
+        state,
+        conn_model,
+        ui,
+        ConnectionKind::Rdp,
+        ConnectionSettings::Rdp(settings.clone()),
+        qc_saved_connection_name(
+            QcKind::Rdp,
+            &settings.host,
+            settings.username.as_deref().unwrap_or(""),
+            None,
+        ),
+    );
     close_and_clear_qc_secrets(ui);
     let verifier = rdp_certificate_verifier(state, weak, cert_pending);
-    // Quick-connect has no originating stored profile to edit on failure.
     open_rdp_tab(
         state,
         tab_model,
@@ -1697,8 +1856,11 @@ fn qc_connect_rdp(
         auth,
         AuthProvenance::Direct,
         verifier,
-        None,
+        origin_connection_id,
     );
+    if origin_connection_id.is_some() {
+        tree_ctl::refresh_conn_model(&state.borrow(), conn_model);
+    }
 }
 
 /// Builds a Telnet quick-connect target. Login is performed interactively by
@@ -1717,6 +1879,7 @@ fn qc_telnet_settings(host: &str, port: &str) -> Option<TelnetSettings> {
 fn qc_connect_telnet(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
+    conn_model: &Rc<VecModel<ConnRow>>,
     ui: &AppWindow,
 ) {
     let host = ui.get_qc_host().to_string();
@@ -1724,12 +1887,23 @@ fn qc_connect_telnet(
     let Some(settings) = qc_telnet_settings(&host, &port) else {
         return;
     };
+    let origin_connection_id = save_qc_connection_if_requested(
+        state,
+        conn_model,
+        ui,
+        ConnectionKind::Telnet,
+        ConnectionSettings::Telnet(settings.clone()),
+        qc_saved_connection_name(QcKind::Telnet, &settings.host, "", None),
+    );
     // A prior SSH/RDP form visit may have populated these shared fields.
     // Telnet never consumes them; clear them before opening the session.
     close_and_clear_qc_secrets(ui);
     ui.set_qc_username(Default::default());
     ui.set_qc_rdp_domain(Default::default());
-    open_telnet_tab(state, tab_model, ui, settings, None);
+    open_telnet_tab(state, tab_model, ui, settings, origin_connection_id);
+    if origin_connection_id.is_some() {
+        tree_ctl::refresh_conn_model(&state.borrow(), conn_model);
+    }
 }
 
 /// Pure builder behind the Local arm of quick-connect: a
@@ -1767,6 +1941,7 @@ fn qc_local_settings(program: &str, args: &str, cwd: &str) -> LocalSettings {
 pub(super) fn qc_connect_local(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
+    conn_model: &Rc<VecModel<ConnRow>>,
     ui: &AppWindow,
     toast_model: &Rc<VecModel<ToastEntry>>,
     toast_next_id: &Rc<RefCell<i32>>,
@@ -1778,8 +1953,19 @@ pub(super) fn qc_connect_local(
     let args = ui.get_qc_local_args().to_string();
     let cwd = ui.get_qc_local_cwd().to_string();
     let ls = qc_local_settings(&program, &args, &cwd);
-    ui.set_quick_connect_open(false);
-    tabs::open_local_tab_quick(state, tab_model, ui, ls);
+    let origin_connection_id = save_qc_connection_if_requested(
+        state,
+        conn_model,
+        ui,
+        ConnectionKind::LocalTerminal,
+        ConnectionSettings::Local(ls.clone()),
+        qc_saved_connection_name(QcKind::Local, "", "", ls.program.as_deref()),
+    );
+    close_and_clear_qc_secrets(ui);
+    tabs::open_local_tab_quick(state, tab_model, ui, ls, origin_connection_id);
+    if origin_connection_id.is_some() {
+        tree_ctl::refresh_conn_model(&state.borrow(), conn_model);
+    }
 }
 
 fn local_terminal_available(
@@ -7108,5 +7294,53 @@ mod tests {
             0,
             "dropping the final lazy PresentedRdpFrame must release all staging credits"
         );
+    }
+
+    #[test]
+    fn qc_saved_connection_name_handles_empty_normal_and_maximal_inputs() {
+        assert_eq!(
+            qc_saved_connection_name(QcKind::Ssh, "web-01.lab", "ops", None),
+            "ops@web-01.lab"
+        );
+        assert_eq!(
+            qc_saved_connection_name(QcKind::Rdp, "  win-01.lab  ", "  ", None),
+            "win-01.lab"
+        );
+        assert_eq!(
+            qc_saved_connection_name(QcKind::Telnet, "switch-01", "ignored", None),
+            "switch-01"
+        );
+        assert_eq!(
+            qc_saved_connection_name(QcKind::Local, "", "", None),
+            "Local shell"
+        );
+        assert_eq!(
+            qc_saved_connection_name(QcKind::Local, "", "", Some("/usr/bin/zsh")),
+            "zsh"
+        );
+        assert_eq!(
+            qc_saved_connection_name(QcKind::Ssh, "   ", "   ", None),
+            "Quick connection"
+        );
+        let huge = "a".repeat(512);
+        let bounded = qc_saved_connection_name(QcKind::Ssh, &huge, "user", None);
+        assert_eq!(bounded.chars().count(), MAX_QC_SAVED_NAME_CHARS);
+    }
+
+    #[test]
+    fn qc_ssh_auth_method_for_save_maps_without_persisting_secrets() {
+        assert_eq!(
+            qc_ssh_auth_method_for_save(0),
+            SshAuthMethod::PublicKey {
+                key_ref: CredentialRef::new(CredentialId::UNSAVED, CredentialPurpose::SshKey)
+            }
+        );
+        assert_eq!(qc_ssh_auth_method_for_save(1), SshAuthMethod::Password);
+        assert_eq!(qc_ssh_auth_method_for_save(2), SshAuthMethod::Agent);
+        assert_eq!(
+            qc_ssh_auth_method_for_save(3),
+            SshAuthMethod::KeyboardInteractive
+        );
+        assert_eq!(qc_ssh_auth_method_for_save(99), SshAuthMethod::Password);
     }
 }

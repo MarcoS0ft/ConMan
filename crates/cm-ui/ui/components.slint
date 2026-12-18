@@ -275,6 +275,7 @@ export component PrimaryButton {
   in property <string> text: "Connect";
   in property <bool>   enabled: true;
   in property <bool>   destructive: false;
+  in property <bool>   secondary: false;
   in property <bool>   keyboard-focused: false;
   callback clicked();
   out property <bool> has-focus: button-focus.has-focus;
@@ -286,8 +287,9 @@ export component PrimaryButton {
   forward-focus: button-focus;
 
   property <color> bg:
-    !enabled    ? Theme.color-hover :
+    !enabled    ? (secondary ? Theme.color-card : Theme.color-hover) :
     destructive ? transparent :
+    secondary   ? (touch.has-hover ? Theme.color-hover : Theme.color-card) :
     touch.has-hover ? Theme.color-accent-hover : Theme.color-accent;
 
   preferred-height: Theme.control-height;
@@ -299,15 +301,18 @@ export component PrimaryButton {
     height: parent.height;
     border-radius: Theme.radius-sm;
     background: bg;
-    border-width: root.destructive || root.has-focus || root.keyboard-focused ? 1px : 0px;
+    border-width: root.has-focus || root.keyboard-focused ? (root.secondary ? 2px : 1px)
+                : (root.destructive || root.secondary) ? 1px : 0px;
     border-color: root.has-focus || root.keyboard-focused
       ? Theme.color-accent
+      : root.secondary ? Theme.color-stroke
       : Theme.color-error.with-alpha(0.5);
 
     Text {
       text: root.text;
       color: !root.enabled ? Theme.color-text-disabled
            : root.destructive ? Theme.color-error
+           : root.secondary ? Theme.color-text
            : Theme.color-accent-text;
       font-size: Theme.font-base;
       font-family: Theme.font-family;

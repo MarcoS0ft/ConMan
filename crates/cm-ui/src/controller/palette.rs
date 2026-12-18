@@ -735,7 +735,10 @@ pub(super) fn dispatch_palette_action(
     }
     match payload {
         // ── ACTIONS ───────────────────────────────────────────────────────────
-        PalettePayload::Command(PaletteCommand::QuickConnect) => ui.set_quick_connect_open(true),
+        PalettePayload::Command(PaletteCommand::QuickConnect) => {
+            ui.set_qc_save_as_connection(false);
+            ui.set_quick_connect_open(true);
+        }
         PalettePayload::Command(PaletteCommand::NewLocalTab) => {
             tabs::open_local_tab(state, tab_model, ui)
         }
@@ -766,6 +769,7 @@ pub(super) fn dispatch_palette_action(
                 inline_password: SharedString::from(""),
                 inline_has_secret: false,
             };
+            ui.set_profile_save_error(SharedString::default());
             ui.set_profile_form(form);
             ui.set_profile_editor_open(true);
         }
@@ -796,6 +800,7 @@ pub(super) fn dispatch_palette_action(
                 inline_password: SharedString::from(""),
                 inline_has_secret: false,
             };
+            ui.set_profile_save_error(SharedString::default());
             ui.set_profile_form(form);
             ui.set_profile_editor_open(true);
         }
@@ -823,6 +828,7 @@ pub(super) fn dispatch_palette_action(
                 inline_password: SharedString::from(""),
                 inline_has_secret: false,
             };
+            ui.set_profile_save_error(SharedString::default());
             ui.set_profile_form(form);
             ui.set_profile_editor_open(true);
         }

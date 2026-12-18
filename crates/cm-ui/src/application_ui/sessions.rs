@@ -2147,6 +2147,7 @@ fn wire_quick_connect_opener(ui: &AppWindow) {
             ui.set_qc_local_args(SharedString::default());
             ui.set_qc_local_cwd(SharedString::default());
             ui.set_qc_kind(0);
+            ui.set_qc_save_as_connection(false);
             ui.set_quick_connect_open(true);
         }
     });

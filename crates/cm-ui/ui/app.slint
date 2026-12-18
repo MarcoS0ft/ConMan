@@ -3326,6 +3326,9 @@ export component AppWindow inherits Window {
     in property <bool> qc-browser-password-only: false;
     in property <bool> qc-connect-enabled: true;
     in property <bool> qc-password-connect-available: true;
+    // Native-only gate for Quick Connect's "Save as connection" checkbox.
+    in property <bool> qc-save-available: false;
+    in-out property <bool> qc-save-as-connection: false;
     callback qc-connect();
 
     // ── Host-key dialog ────────────────────────────────────────
@@ -3721,7 +3724,9 @@ export component AppWindow inherits Window {
     // ── Profile editor modal ───────────────────────────────────
     in-out property <bool>        profile-editor-open: false;
     in-out property <ConnProfile> profile-form;
+    in property <bool>            profile-save-and-connect-available: false;
     callback profile-save();
+    callback profile-save-and-connect();
 
     // ── Group editor modal ──────────────────────────────────────
     in-out property <bool>      group-editor-open: false;
@@ -5961,6 +5966,7 @@ export component AppWindow inherits Window {
         dismissed => {
             root.qc-secret = "";
             root.qc-passphrase = "";
+            root.qc-save-as-connection = false;
             root.quick-connect-open = false;
         }
         quick-connect-dialog := QuickConnectForm {
@@ -5985,6 +5991,8 @@ export component AppWindow inherits Window {
                     || (root.qc-kind == 3
                         ? root.local-terminal-available
                         : root.qc-password-connect-available));
+            save-available: root.qc-save-available && root.workspace-writable;
+            save-as-connection <=> root.qc-save-as-connection;
             connect => {
                 if root.qc-kind != 3 || root.local-terminal-available {
                     root.qc-connect();
@@ -5993,6 +6001,7 @@ export component AppWindow inherits Window {
             cancel  => {
                 root.qc-secret = "";
                 root.qc-passphrase = "";
+                root.qc-save-as-connection = false;
                 root.quick-connect-open = false;
             }
         }
@@ -6098,6 +6107,7 @@ export component AppWindow inherits Window {
             root.profile-editor-cancelled();
         }
         profile-editor-dialog := ProfileEditor {
+            available-width: root.resolved-window-width * 1px;
             form <=> root.profile-form;
             browser-mode: root.shared-browser-credential-mode;
             cred-name-list: root.cred-name-list;
@@ -6105,8 +6115,10 @@ export component AppWindow inherits Window {
             save-pending: root.profile-save-pending;
             mutation-blocked: !root.workspace-writable || root.workspace-refresh-required;
             save-error: root.profile-save-error;
+            save-and-connect-available: root.profile-save-and-connect-available;
             form-edited => { root.profile-form-edited(); }
             save   => { root.profile-save(); }
+            save-and-connect => { root.profile-save-and-connect(); }
             // Inline password otherwise lingers in `profile-form` until the
             // next editor-open (save/open already clear it - see
             // tree_ctl::wire_profile_save / wire_edit_conn) - close the gap

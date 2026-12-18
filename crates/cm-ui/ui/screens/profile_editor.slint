@@ -79,6 +79,8 @@ export struct GroupForm {
 // available window height and scrolls internally so Save/Cancel are never
 // pushed off the bottom on a short window.
 export component ProfileEditor inherits Rectangle {
+    // Resolved AppWindow width supplied at the mount (mirrors QuickConnectForm).
+    in property <length> available-width: 568px;
     in-out property <ConnProfile> form;
     in property <bool> browser-mode: false;
     // Flat list of credential names for the ComboBox.
@@ -92,7 +94,11 @@ export component ProfileEditor inherits Rectangle {
     in property <bool> save-pending: false;
     in property <bool> mutation-blocked: false;
     in property <string> save-error: "";
+    // Dual-consumer gate: native enables "Save and connect"; WASM keeps false
+    // so no dead action button is displayed.
+    in property <bool> save-and-connect-available: false;
     callback save();
+    callback save-and-connect();
     callback cancel();
     callback form-edited();
 
@@ -100,7 +106,9 @@ export component ProfileEditor inherits Rectangle {
     accessible-role: groupbox;
     accessible-label: (root.form.id == "" ? "New connection" : "Edit connection") + " dialog";
 
-    width: 520px;
+    // 24px clear space at each side on narrow windows; desktop dialogs retain
+    // their established 520px width (mirrors QuickConnectForm).
+    width: min(520px, max(0px, root.available-width - Theme.space-6 * 2));
     // Nearly-fill the Modal's centering region vertically, leaving a small
     // top/bottom gutter (alignment:center in the Modal, screens/dialogs.slint,
     // splits the remainder evenly). A bare percentage literal is the one
@@ -126,7 +134,7 @@ export component ProfileEditor inherits Rectangle {
 
         // ── Title ──────────────────────────────────────────────────────
         Text {
-            text: root.form.id == "" ? "New Connection" : "Edit Connection";
+            text: root.form.id == "" ? "New connection" : "Edit connection";
             color: Theme.color-text;
             font-size: Theme.font-lg;
             font-family: Theme.font-family;
@@ -228,18 +236,46 @@ export component ProfileEditor inherits Rectangle {
                     }
                 }
 
-                // ── Host / Port (SSH + RDP) ───────────────────────────
-                if root.form.kind != 3 : profile-host-field := FormField {
-                    label: "Host";
-                    placeholder: "hostname or IP address";
-                    text <=> root.form.host;
-                    edited(_) => { root.form-edited(); }
+                // ── Host / Port (SSH + RDP + Telnet; mirrors QuickConnectForm) ──
+                if root.form.kind != 3 && root.width >= 440px : profile-host-port-row := HorizontalLayout {
+                    spacing: Theme.space-3;
+                    profile-host-field := FormField {
+                        horizontal-stretch: 1;
+                        label: "Host";
+                        placeholder: "hostname or IP address";
+                        text <=> root.form.host;
+                        edited(_) => { root.form-edited(); }
+                    }
+                    profile-port-field := FormField {
+                        min-width: 100px;
+                        max-width: 100px;
+                        horizontal-stretch: 0;
+                        label: "Port";
+                        placeholder: root.form.kind == 0 ? "22" : root.form.kind == 1 ? "3389" : "23";
+                        text <=> root.form.port;
+                        edited(_) => { root.form-edited(); }
+                    }
                 }
-                if root.form.kind != 3 : profile-port-field := FormField {
-                    label: "Port";
-                    placeholder: root.form.kind == 0 ? "22" : root.form.kind == 1 ? "3389" : "23";
-                    text <=> root.form.port;
-                    edited(_) => { root.form-edited(); }
+                if root.form.kind != 3 && root.width < 440px : profile-host-port-stack := VerticalLayout {
+                    spacing: Theme.space-4;
+                    profile-host-field-narrow := FormField {
+                        label: "Host";
+                        placeholder: "hostname or IP address";
+                        text <=> root.form.host;
+                        edited(_) => { root.form-edited(); }
+                    }
+                    HorizontalLayout {
+                        profile-port-field-narrow := FormField {
+                            min-width: 120px;
+                            max-width: 120px;
+                            horizontal-stretch: 0;
+                            label: "Port";
+                            placeholder: root.form.kind == 0 ? "22" : root.form.kind == 1 ? "3389" : "23";
+                            text <=> root.form.port;
+                            edited(_) => { root.form-edited(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
                 }
 
                 // ── Username (SSH + RDP) ──────────────────────────────
@@ -275,14 +311,14 @@ export component ProfileEditor inherits Rectangle {
                 if root.form.kind == 0 : VerticalLayout {
                     spacing: Theme.space-2;
                     Text {
-                        text: "Authentication";
+                        text: "Auth method";
                         color: Theme.color-text-secondary;
                         font-size: Theme.font-sm;
                         font-family: Theme.font-family;
                         font-weight: 600;
                     }
                     SegmentedControl {
-                        options: ["Public Key", "Password", "Agent", "Keyboard Interactive"];
+                        options: ["Public key", "Password", "Agent", "Keyboard interactive"];
                         selected <=> root.form.auth-method;
                         changed(_) => { root.form-edited(); }
                     }
@@ -464,17 +500,38 @@ export component ProfileEditor inherits Rectangle {
             wrap: word-wrap;
         }
         HorizontalLayout {
-            spacing: Theme.space-3;
+            spacing: root.width < 440px ? Theme.space-2 : Theme.space-3;
             alignment: end;
             padding-top: Theme.space-2;
             profile-cancel-btn := SecondaryButton {
+                min-width: 72px;
+                preferred-width: 88px;
                 text: "Cancel";
                 clicked => { root.cancel(); }
             }
             profile-save-btn := PrimaryButton {
+                secondary: root.save-and-connect-available && root.form.id == "";
+                min-width: 72px;
+                preferred-width: 88px;
                 text: root.save-pending ? "Saving…" : "Save";
                 enabled: root.form.name != "" && !root.save-pending && !root.mutation-blocked;
-                clicked => { root.save(); }
+                clicked => {
+                    if root.form.name != "" && !root.save-pending && !root.mutation-blocked {
+                        root.save();
+                    }
+                }
+            }
+            if root.save-and-connect-available : profile-save-and-connect-btn := PrimaryButton {
+                secondary: root.form.id != "";
+                min-width: 144px;
+                preferred-width: 152px;
+                text: root.save-pending ? "Saving…" : "Save and connect";
+                enabled: root.form.name != "" && !root.save-pending && !root.mutation-blocked;
+                clicked => {
+                    if root.form.name != "" && !root.save-pending && !root.mutation-blocked {
+                        root.save-and-connect();
+                    }
+                }
             }
         }
     }

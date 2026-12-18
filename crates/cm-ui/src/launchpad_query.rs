@@ -122,6 +122,7 @@ pub(crate) fn prefill_quick_connect_ssh(ui: &crate::AppWindow, target: &ParsedSs
     ui.set_qc_username(SharedString::from(target.username.as_str()));
     ui.set_qc_secret(SharedString::default());
     ui.set_qc_passphrase(SharedString::default());
+    ui.set_qc_save_as_connection(false);
     ui.set_quick_connect_open(true);
 }
 
