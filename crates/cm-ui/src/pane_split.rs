@@ -4,7 +4,88 @@
 //! Pure data and classification only — no Slint handles, no session handles,
 //! and no I/O. Compiled for both native and `wasm32` targets.
 
-use cm_core::{ConnectionId, ConnectionKind};
+use cm_core::{
+    ConnectionId, ConnectionKind,
+    pane::{FocusDir, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneDivider, PaneGroup},
+};
+
+/// Ratio step applied by `Ctrl+Shift+Alt+Arrows` keyboard divider resize (5%
+/// of the split container's axis).
+pub(crate) const KEY_RESIZE_STEP: f32 = 0.05;
+
+/// Pick the split divider adjacent to `group.focused()` that should move for a
+/// keyboard resize in `dir`, returning `(split_id, next_ratio)` clamped to
+/// `[MIN_SPLIT_RATIO, MAX_SPLIT_RATIO]`.
+///
+/// Prefers the focused pane's trailing edge (right for `Left`/`Right`, bottom
+/// for `Up`/`Down`) and falls back to its leading edge when the focused pane
+/// sits on the outer boundary. Returns `None` when no matching divider exists
+/// or when the chosen divider is already clamped at its limit in `dir`.
+#[must_use]
+pub(crate) fn keyboard_resize_target(group: &PaneGroup, dir: FocusDir) -> Option<(usize, f32)> {
+    if group.count() <= 1 {
+        return None;
+    }
+    let focused = group.focused();
+    let rects = group.rects();
+    let focused_rect = rects.iter().find(|r| r.pane == focused)?;
+    let is_horiz = matches!(dir, FocusDir::Left | FocusDir::Right);
+    let delta = match dir {
+        FocusDir::Right | FocusDir::Down => KEY_RESIZE_STEP,
+        FocusDir::Left | FocusDir::Up => -KEY_RESIZE_STEP,
+    };
+    const EPS: f32 = 1e-3;
+
+    let mut trailing: Option<PaneDivider> = None;
+    let mut leading: Option<PaneDivider> = None;
+
+    for d in group.dividers() {
+        if d.is_vertical != is_horiz {
+            continue;
+        }
+        let (d_axis, d_cross_start, f_axis_start, f_axis_end, f_cross_start, f_cross_end) =
+            if is_horiz {
+                (
+                    d.x,
+                    d.y,
+                    focused_rect.x,
+                    focused_rect.x + focused_rect.w,
+                    focused_rect.y,
+                    focused_rect.y + focused_rect.h,
+                )
+            } else {
+                (
+                    d.y,
+                    d.x,
+                    focused_rect.y,
+                    focused_rect.y + focused_rect.h,
+                    focused_rect.x,
+                    focused_rect.x + focused_rect.w,
+                )
+            };
+        let cross_covers =
+            d_cross_start <= f_cross_start + EPS && d_cross_start + d.extent >= f_cross_end - EPS;
+        if !cross_covers {
+            continue;
+        }
+        if (d_axis - f_axis_end).abs() <= EPS {
+            if trailing.is_none_or(|prev| d.axis_extent < prev.axis_extent) {
+                trailing = Some(d);
+            }
+        } else if (d_axis - f_axis_start).abs() <= EPS
+            && leading.is_none_or(|prev| d.axis_extent < prev.axis_extent)
+        {
+            leading = Some(d);
+        }
+    }
+
+    let chosen = trailing.or(leading)?;
+    let next = (chosen.ratio + delta).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+    if (next - chosen.ratio).abs() <= 1e-5 {
+        return None;
+    }
+    Some((chosen.split, next))
+}
 
 /// Facts about the currently focused pane needed to decide what a default
 /// `Split right` / `Split down` opens.

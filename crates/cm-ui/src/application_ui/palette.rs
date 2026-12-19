@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cm_core::pane::{MAX_PANES, PaneLayout, Side};
+use cm_core::pane::{FocusDir, MAX_PANES, PaneLayout, Side};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::palette::{
@@ -508,15 +508,39 @@ fn dispatch_palette_payload(ui: &AppWindow, shared: &SharedUiState, payload: Pal
                 super::sessions::open_gateway_terminal_in_split(ui, shared, layout, Side::After);
             }
         }
+        PalettePayload::Command(PaletteCommand::EqualizePanes) => {
+            if ui.get_pane_manip_available() {
+                super::sessions::equalize_browser_panes(ui, shared);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::ToggleZoomPane) => {
+            if ui.get_pane_manip_available() {
+                super::sessions::toggle_browser_pane_zoom(ui, shared);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::SwapPaneLeft) => {
+            if ui.get_pane_manip_available() {
+                super::sessions::swap_browser_pane_dir(ui, shared, FocusDir::Left);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::SwapPaneRight) => {
+            if ui.get_pane_manip_available() {
+                super::sessions::swap_browser_pane_dir(ui, shared, FocusDir::Right);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::SwapPaneUp) => {
+            if ui.get_pane_manip_available() {
+                super::sessions::swap_browser_pane_dir(ui, shared, FocusDir::Up);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::SwapPaneDown) => {
+            if ui.get_pane_manip_available() {
+                super::sessions::swap_browser_pane_dir(ui, shared, FocusDir::Down);
+            }
+        }
         // Unwired yet or permanently hidden in browser (gated behind capability flags that stay `false`).
         PalettePayload::Command(
-            PaletteCommand::EqualizePanes
-            | PaletteCommand::ToggleZoomPane
-            | PaletteCommand::SwapPaneLeft
-            | PaletteCommand::SwapPaneRight
-            | PaletteCommand::SwapPaneUp
-            | PaletteCommand::SwapPaneDown
-            | PaletteCommand::MovePaneToNewTab
+            PaletteCommand::MovePaneToNewTab
             | PaletteCommand::SaveLayoutAs
             | PaletteCommand::DetachSession
             | PaletteCommand::ToggleBroadcast
@@ -736,7 +760,7 @@ mod tests {
         let (app, ui, _controller) = setup_bootstrapped_browser();
         assert!(!ui.get_native_settings_available());
         assert!(ui.get_pane_split_available());
-        assert!(!ui.get_pane_manip_available());
+        assert!(ui.get_pane_manip_available());
         assert!(!ui.get_session_drag_available());
         assert!(!ui.get_pane_move_available());
         assert!(!ui.get_pane_detach_available());
