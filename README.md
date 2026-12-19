@@ -10,7 +10,10 @@ The companion `conmanctl` program provides a scriptable interface for listing,
 importing, and exporting connections and configuration. Saved connections live
 in SQLite, credentials use the operating system's credential store, and user
 preferences remain in an editable `conman.ini` file. Desktop terminals support
-history search and copying the entire scrollback.
+history search, copying the entire scrollback, restoring split layouts across
+launches, saving and reopening named tab layouts (from the tab menu, Home
+screen, or `Ctrl+K` Command Palette), and opening a connection group's direct
+children as a balanced split grid (**Open all in split**).
 
 ## Project status
 

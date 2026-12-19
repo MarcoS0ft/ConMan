@@ -84,7 +84,7 @@ Boolean values are exactly `true` or `false`; values are case-sensitive.
 | `command` | Executable path; empty by default | Local terminal command. Empty uses the platform default shell. Applies to new local sessions. |
 | `command-args` | Command-line text; empty by default | Arguments for new local terminal sessions. |
 | `working-directory` | Directory path; empty by default | Working directory for new local terminal sessions. Empty uses the user's home directory. |
-| `startup` | `clean` (default), `restore` | Start with a clean workspace or restore the previous session layout on the next launch. |
+| `startup` | `clean` (default), `restore` | Start with a clean workspace or restore the previous open tabs, split pane arrangements, saved connections, and local shells on the next launch (unsaved remote Quick Connect panes are omitted). |
 | `renderer-backend` | `auto` (default), `software`, `accelerated` | Renderer selection for the next launch. `auto` probes and caches a working backend. |
 | `plain-copy-paste-shortcuts` | `true` (default) | Enables context-aware Ctrl+C and Ctrl+V terminal shortcuts in addition to shifted aliases. |
 | `copy-on-select` | `false` (default) | Copies a completed terminal selection and clears it after a successful clipboard write. |
@@ -105,6 +105,29 @@ manual check button is disabled when no update worker is present.
 Most visual and interaction settings apply immediately when changed through
 the UI. Settings explicitly described as affecting new sessions or the next
 launch do not retroactively rebuild existing sessions.
+
+## Session restore and saved layouts
+
+When `startup = restore` is set (or **Settings → Startup → Restore last
+session** is enabled), ConMan persists the open tabs and their recursive split
+pane layouts locally and reopens them on the next launch:
+
+- **What is restored:** each non-Home tab's split directions, divider ratios,
+  focused pane, saved connections (SSH, Telnet, RDP, and Local profiles), and
+  genuine local shell panes.
+- **What is omitted:** unsaved remote Quick Connect panes (SSH, Telnet, or RDP
+  without a saved profile) are never persisted or converted into local shells;
+  their parent split collapses so surviving sibling panes take the space, and
+  tabs with no persistable panes are skipped. Deleted saved connections are
+  pruned the same way on restore.
+- **Failure handling:** if one pane fails to connect during restore, sibling
+  panes stay open and the failing pane uses the normal connection-failure
+  presentation. Corrupt or unreadable stored layout data is ignored safely and
+  falls back to a clean Home start.
+- **Named layouts:** desktop builds also let you save a tab's split arrangement
+  under a name (up to 50 machine-local layouts, stored in local app state and
+  not included in connection JSON exports) and reopen, rename, or delete it from
+  Home or the Command Palette (`Ctrl+K`).
 
 ## Security-sensitive settings
 
