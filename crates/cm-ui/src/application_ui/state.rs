@@ -2,7 +2,8 @@ use slint::VecModel;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use super::PendingUiAction;
-use crate::ToastEntry;
+use crate::palette::{PaletteMode, PalettePayload};
+use crate::{PaletteAction, RecentItem, ToastEntry};
 use cm_core::application::{
     Application, ApplicationControl, BootstrapDto, GatewayPreferences, RequestId, WorkspaceDto,
     WorkspaceMutation, WorkspaceRevision,
@@ -145,6 +146,10 @@ pub(crate) struct UiState {
     pub desired_preferences: Option<GatewayPreferences>,
     pub next_order_plan_generation: u64,
     pub ordering_plan: Option<WorkspaceReorderPlan>,
+    pub palette_mode: PaletteMode,
+    pub palette_model: Rc<VecModel<PaletteAction>>,
+    pub palette_payloads: Rc<RefCell<Vec<PalettePayload>>>,
+    pub launchpad_recents_model: Rc<VecModel<RecentItem>>,
     pub sessions: super::sessions::SessionUiState,
 }
 
@@ -196,6 +201,10 @@ impl UiState {
             desired_preferences: None,
             next_order_plan_generation: 0,
             ordering_plan: None,
+            palette_mode: PaletteMode::Normal,
+            palette_model: Rc::new(VecModel::default()),
+            palette_payloads: Rc::new(RefCell::new(Vec::new())),
+            launchpad_recents_model: Rc::new(VecModel::default()),
             sessions: super::sessions::SessionUiState::new(),
         }
     }

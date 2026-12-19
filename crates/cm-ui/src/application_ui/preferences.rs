@@ -128,7 +128,27 @@ pub(super) fn wire_preferences(ui: &crate::AppWindow, shared: &SharedUiState) {
     changed!(on_settings_confirm_close_active_tab_changed);
 }
 
-fn queue_preferences(ui: &crate::AppWindow, shared: &SharedUiState) {
+pub(super) fn apply_theme_mode(ui: &crate::AppWindow, shared: &SharedUiState, mode: ThemeMode) {
+    let idx = match mode {
+        ThemeMode::Dark => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::System => 2,
+    };
+    ui.invoke_apply_theme_mode(idx);
+    queue_preferences(ui, shared);
+}
+
+pub(super) fn apply_terminal_theme(
+    ui: &crate::AppWindow,
+    shared: &SharedUiState,
+    theme: TerminalTheme,
+) {
+    ui.set_settings_terminal_theme(i32::from(theme == TerminalTheme::Light));
+    super::sessions::apply_terminal_theme(ui, shared, theme);
+    queue_preferences(ui, shared);
+}
+
+pub(super) fn queue_preferences(ui: &crate::AppWindow, shared: &SharedUiState) {
     let desired = {
         let mut state = shared.borrow_mut();
         let Some(current) = state.preferences.clone() else {

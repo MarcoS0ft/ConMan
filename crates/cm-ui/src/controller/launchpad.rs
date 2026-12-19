@@ -8,20 +8,22 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cm_core::Connection;
+use cm_core::ConnectionId;
 use slint::{ComponentHandle, Model, SharedString};
 
 use crate::RecentItem;
-use crate::domain_ui_id::{connection_id_text, parse_connection_id};
-use crate::launchpad_query::{parse_ssh_quick_query, prefill_quick_connect_ssh};
-use crate::tree::conn_host_kind;
+use crate::domain_ui_id::parse_connection_id;
+pub(super) use crate::launchpad_query::current_greeting;
+#[cfg(test)]
+use crate::launchpad_query::greeting_for_hour;
+#[cfg(test)]
+use crate::launchpad_query::relative_time_secs;
+use crate::launchpad_query::{
+    MAX_LAUNCHPAD_RESULTS as MAX_RESULTS, NEW_TAB_MAX_RECENTS, build_recent_items,
+    parse_ssh_quick_query, prefill_quick_connect_ssh, recent_id_at, search_launchpad_connections,
+};
 
 use super::*;
-
-/// How many recents to show by default (query empty) and how many search
-/// results to show while typing.
-const MAX_RESULTS: usize = 10;
-const NEW_TAB_MAX_RECENTS: usize = 5;
 
 pub(super) fn wire_launchpad(ctx: &Ctx) {
     wire_launchpad_edited(ctx);
@@ -154,20 +156,6 @@ fn wire_open_new_tab_recent(ctx: &Ctx) {
     });
 }
 
-/// Resolves `idx` (a `RecentItem` list position, from `on_open_recent`) to
-/// the connection id displayed at that position, or `None` if out of range.
-/// Pulled out of the wired closure so it's testable without a live
-/// `AppWindow`/model (mirrors `overlays::resolve_edit_action`) - the actual
-/// list at click time may be the true recents or a live search-filtered
-/// list, so this always resolves against *whatever* is currently displayed,
-/// never a stale/cached recents snapshot.
-fn recent_id_at(items: &[RecentItem], idx: i32) -> Option<cm_core::ConnectionId> {
-    usize::try_from(idx)
-        .ok()
-        .and_then(|i| items.get(i))
-        .and_then(|item| parse_connection_id(item.id.as_str()).ok())
-}
-
 // Recents / search content
 
 fn search_or_recent(st: &State, query: &str) -> Vec<RecentItem> {
@@ -175,7 +163,9 @@ fn search_or_recent(st: &State, query: &str) -> Vec<RecentItem> {
     if q.is_empty() {
         recent_items(st, MAX_RESULTS)
     } else {
-        search_items(st, q, MAX_RESULTS)
+        search_launchpad_connections(st.conn_tree.connections(), q, MAX_RESULTS, |id| {
+            status_for(st, id)
+        })
     }
 }
 
@@ -190,93 +180,21 @@ fn recent_items(st: &State, limit: usize) -> Vec<RecentItem> {
         }
     };
     let now = crate::tree::now_secs();
-    rows.into_iter()
-        .filter_map(|(id, opened_at)| {
-            st.conn_tree
-                .conn_by_id(id.get())
-                .map(|conn| (conn, opened_at))
-        })
-        .map(|(conn, opened_at)| {
-            let status = status_for(st, conn.id.get());
-            recent_item_for(conn, relative_time_secs(now, opened_at), status)
-        })
-        .collect()
-}
-
-/// Search-to-connect: every saved connection whose name or host/target
-/// string contains `query` (case-insensitive), `meta` set to the host/target
-/// string so results stay disambiguated even when several share a name.
-fn search_items(st: &State, query: &str, limit: usize) -> Vec<RecentItem> {
-    let q = query.to_lowercase();
-    st.conn_tree
-        .connections()
-        .iter()
-        .filter(|c| {
-            let (host, _) = conn_host_kind(&c.settings);
-            c.name.to_lowercase().contains(&q) || host.to_lowercase().contains(&q)
-        })
-        .take(limit)
-        .map(|conn| {
-            let (host, _) = conn_host_kind(&conn.settings);
-            let status = status_for(st, conn.id.get());
-            recent_item_for(conn, host, status)
-        })
-        .collect()
-}
-
-fn recent_item_for(conn: &Connection, meta: String, status: &'static str) -> RecentItem {
-    let (_, kind) = conn_host_kind(&conn.settings);
-    RecentItem {
-        id: connection_id_text(conn.id),
-        name: SharedString::from(conn.name.clone()),
-        meta: SharedString::from(meta),
-        kind: SharedString::from(kind),
-        status: SharedString::from(status),
-    }
+    build_recent_items(&rows, st.conn_tree.connections(), now, limit, |id| {
+        status_for(st, id)
+    })
 }
 
 /// The status dot for a connection's Launchpad row: reflects a currently-open
 /// tab launched from it, if any, else "disconnected" (not currently open).
-fn status_for(st: &State, conn_id: i64) -> &'static str {
-    let tab = st.tabs.iter().find(|t| {
-        t.primary_pane().origin_connection_id == Some(cm_core::ConnectionId::new(conn_id))
-    });
+fn status_for(st: &State, conn_id: ConnectionId) -> &'static str {
+    let tab = st
+        .tabs
+        .iter()
+        .find(|t| t.primary_pane().origin_connection_id == Some(conn_id));
     match tab {
         Some(tab) => super::session_status_dot(&tab.primary_pane().session.status()),
         None => "disconnected",
-    }
-}
-
-/// "just now" / "Nm ago" / "Nh ago" / "Nd ago" - pure function of two epoch
-/// timestamps so it's unit-testable without wall-clock flakiness.
-fn relative_time_secs(now: i64, then: i64) -> String {
-    let delta = (now - then).max(0);
-    match delta {
-        0..=59 => "just now".to_owned(),
-        60..=3599 => format!("{}m ago", delta / 60),
-        3600..=86399 => format!("{}h ago", delta / 3600),
-        _ => format!("{}d ago", delta / 86400),
-    }
-}
-
-/// A real (if coarse) greeting: UTC-hour buckets rather than a literal
-/// hardcoded string. Deliberately not locale/timezone-aware: pulling in a
-/// local-time crate is not justified for a cosmetic greeting.
-pub(super) fn current_greeting() -> String {
-    greeting_for_hour(current_utc_hour()).to_owned()
-}
-
-fn current_utc_hour() -> u32 {
-    let secs = crate::tree::now_secs().max(0) as u64;
-    ((secs / 3600) % 24) as u32
-}
-
-fn greeting_for_hour(hour_utc: u32) -> &'static str {
-    match hour_utc {
-        5..=11 => "Good morning.",
-        12..=17 => "Good afternoon.",
-        18..=22 => "Good evening.",
-        _ => "Welcome back.",
     }
 }
 

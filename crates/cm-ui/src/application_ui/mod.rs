@@ -16,6 +16,7 @@ use crate::{AppWindow, BuildIdentity, ToastEntry};
 mod browser_clipboard;
 mod events;
 mod import_export;
+mod palette;
 mod preferences;
 mod recovery;
 mod sessions;
@@ -343,12 +344,17 @@ pub fn attach_application_ui(
     window.set_workspace_control_request_available(false);
     window.set_workspace_control_request_pending(false);
     window.set_local_terminal_available(config.native_local_terminal_available);
+    window.set_launchpad_greeting(crate::launchpad_query::current_greeting().into());
+    window.set_launchpad_recents(ModelRc::from(
+        state.borrow().launchpad_recents_model.clone(),
+    ));
     window.set_launchpad_shortcuts(ModelRc::from(Rc::new(VecModel::from(
         crate::shortcuts::home_shortcut_items(),
     ))));
     browser_clipboard::initialize(window, &state, config.browser_clipboard.as_ref());
     import_export::initialize(window, &state, config.browser_import_export.as_ref());
     sessions::wire(window, &state);
+    palette::wire(window, &state);
     workspace::wire_refresh(window, &state);
     workspace::wire_workspace(window, &state);
     recovery::wire_recovery(window, &state);

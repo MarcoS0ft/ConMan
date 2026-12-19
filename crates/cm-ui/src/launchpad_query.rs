@@ -6,7 +6,18 @@
 
 use std::net::Ipv6Addr;
 
+use cm_core::{Connection, ConnectionId};
 use slint::SharedString;
+
+use crate::RecentItem;
+use crate::domain_ui_id::{connection_id_text, parse_connection_id};
+use crate::tree::conn_host_kind;
+
+/// Maximum Launchpad recents / search results displayed at once.
+pub(crate) const MAX_LAUNCHPAD_RESULTS: usize = 10;
+/// Maximum recent connections listed in the "+" button's context menu.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const NEW_TAB_MAX_RECENTS: usize = 5;
 
 /// Default SSH TCP port when omitted from a quick-connect query.
 pub const DEFAULT_SSH_PORT: u16 = 22;
@@ -124,6 +135,116 @@ pub(crate) fn prefill_quick_connect_ssh(ui: &crate::AppWindow, target: &ParsedSs
     ui.set_qc_passphrase(SharedString::default());
     ui.set_qc_save_as_connection(false);
     ui.set_quick_connect_open(true);
+}
+
+/// Format elapsed seconds between two Unix timestamps as `"just now"`,
+/// `"Nm ago"`, `"Nh ago"`, or `"Nd ago"`.
+#[must_use]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn relative_time_secs(now: i64, then: i64) -> String {
+    let delta = (now - then).max(0);
+    match delta {
+        0..=59 => "just now".to_owned(),
+        60..=3599 => format!("{}m ago", delta / 60),
+        3600..=86399 => format!("{}h ago", delta / 3600),
+        _ => format!("{}d ago", delta / 86400),
+    }
+}
+
+/// Time-of-day Launchpad greeting bucketed by UTC hour.
+#[must_use]
+pub(crate) fn greeting_for_hour(hour_utc: u32) -> &'static str {
+    match hour_utc {
+        5..=11 => "Good morning.",
+        12..=17 => "Good afternoon.",
+        18..=22 => "Good evening.",
+        _ => "Welcome back.",
+    }
+}
+
+/// Coarse UTC-hour Launchpad greeting (works on both native and `wasm32`).
+#[must_use]
+pub(crate) fn current_greeting() -> String {
+    let secs = crate::tree::now_secs().max(0) as u64;
+    let hour_utc = ((secs / 3600) % 24) as u32;
+    greeting_for_hour(hour_utc).to_owned()
+}
+
+/// Resolve a Launchpad `RecentItem` list index to its saved [`ConnectionId`].
+#[must_use]
+pub(crate) fn recent_id_at(items: &[RecentItem], idx: i32) -> Option<ConnectionId> {
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| items.get(i))
+        .and_then(|item| parse_connection_id(item.id.as_str()).ok())
+}
+
+/// Build a single [`RecentItem`] row for the Launchpad or `"+"` recents menu.
+#[must_use]
+pub(crate) fn recent_item_for(conn: &Connection, meta: String, status: &'static str) -> RecentItem {
+    let (_, kind) = conn_host_kind(&conn.settings);
+    RecentItem {
+        id: connection_id_text(conn.id),
+        name: SharedString::from(conn.name.clone()),
+        meta: SharedString::from(meta),
+        kind: SharedString::from(kind),
+        status: SharedString::from(status),
+    }
+}
+
+/// Search saved connections for the Launchpad search box (case-insensitive
+/// substring match against name or formatted host/target, bounded by `limit`).
+#[must_use]
+pub(crate) fn search_launchpad_connections(
+    connections: &[Connection],
+    query: &str,
+    limit: usize,
+    status_for: impl Fn(ConnectionId) -> &'static str,
+) -> Vec<RecentItem> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    connections
+        .iter()
+        .filter(|c| {
+            let (host, _) = conn_host_kind(&c.settings);
+            c.name.to_lowercase().contains(&q) || host.to_lowercase().contains(&q)
+        })
+        .take(limit)
+        .map(|conn| {
+            let (host, _) = conn_host_kind(&conn.settings);
+            let status = status_for(conn.id);
+            recent_item_for(conn, host, status)
+        })
+        .collect()
+}
+
+/// Resolve `(ConnectionId, opened_at)` recents against the live connection
+/// slice, formatting relative timestamps via [`relative_time_secs`].
+#[must_use]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn build_recent_items(
+    recents: &[(ConnectionId, i64)],
+    connections: &[Connection],
+    now: i64,
+    limit: usize,
+    status_for: impl Fn(ConnectionId) -> &'static str,
+) -> Vec<RecentItem> {
+    recents
+        .iter()
+        .filter_map(|&(id, opened_at)| {
+            connections
+                .iter()
+                .find(|c| c.id == id)
+                .map(|conn| (conn, opened_at))
+        })
+        .take(limit)
+        .map(|(conn, opened_at)| {
+            let status = status_for(conn.id);
+            recent_item_for(conn, relative_time_secs(now, opened_at), status)
+        })
+        .collect()
 }
 
 fn is_valid_ssh_username(user: &str) -> bool {

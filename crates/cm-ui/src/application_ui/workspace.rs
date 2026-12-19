@@ -414,6 +414,54 @@ fn next_sort<T>(values: impl Iterator<Item = T>, sort: impl Fn(T) -> i64) -> Opt
         .unwrap_or(Some(0))
 }
 
+pub(super) fn open_new_profile_editor(ui: &crate::AppWindow, shared: &SharedUiState, kind: i32) {
+    let Some(workspace) = shared.borrow().workspace.clone() else {
+        return;
+    };
+    shared.borrow_mut().profile_duplicate_settings = None;
+    let default_port = match kind {
+        1 => "3389",
+        2 => "23",
+        _ => "22",
+    };
+    let form = ConnProfile {
+        id: SharedString::default(),
+        name: "New Connection".into(),
+        group_id: SharedString::default(),
+        kind,
+        host: "".into(),
+        port: default_port.into(),
+        username: "".into(),
+        auth_method: 1,
+        selected_cred_idx: 0,
+        effective_cred_name: "".into(),
+        effective_cred_username: "".into(),
+        effective_inherited: false,
+        selected_group_idx: group_index(None, &workspace.groups),
+        rdp_domain: "".into(),
+        rdp_resolution: format!(
+            "{}x{}",
+            RdpSettings::DEFAULT_WIDTH,
+            RdpSettings::DEFAULT_HEIGHT
+        )
+        .into(),
+        cred_mode: if kind == 2 { 2 } else { 0 },
+        inline_password: "".into(),
+        inline_has_secret: false,
+        color: 0,
+        inherited_color: 0,
+        ssh_keepalive_secs: "".into(),
+        ssh_startup_command: "".into(),
+    };
+    ui.set_profile_save_error(SharedString::default());
+    ui.set_profile_ssh_keepalive_error(SharedString::default());
+    ui.set_profile_ssh_startup_command_error(SharedString::default());
+    ui.set_profile_ssh_advanced_expanded(false);
+    ui.set_profile_form(form);
+    begin_editor(shared, ui, super::state::EditorKind::Profile);
+    ui.set_profile_editor_open(true);
+}
+
 fn wire_new_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
     let weak = ui.as_weak();
     let state = shared.clone();

@@ -863,7 +863,113 @@ fn show_no_session_presentation(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_connecting_kind(SharedString::default());
     ui.set_session_insecure(false);
     ui.set_terminal_search_open(false);
+    ui.set_launchpad_greeting(crate::launchpad_query::current_greeting().into());
     ui.set_launchpad_open(true);
+}
+
+pub(super) fn open_saved_connection_new_tab(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    id: ConnectionId,
+) {
+    open_saved_connection(ui, shared, id, OpenPlacement::NewTab);
+}
+
+pub(super) fn palette_tabs(
+    ui: &AppWindow,
+    state: &super::state::UiState,
+) -> Vec<crate::palette::PaletteTabEntry> {
+    let tabs_model = ui.get_tabs();
+    state
+        .sessions
+        .tab_order
+        .iter()
+        .enumerate()
+        .filter_map(|(tab_idx, group_id)| {
+            let group = state.sessions.pane_groups.get(group_id)?;
+            let title = tabs_model
+                .row_data(tab_idx)
+                .map(|row| row.title.to_string())
+                .or_else(|| {
+                    group
+                        .focused_key()
+                        .and_then(|key| state.sessions.view(key))
+                        .map(|view| view.title.clone())
+                })
+                .unwrap_or_default();
+            Some(crate::palette::PaletteTabEntry {
+                tab_idx,
+                tab_id: u32::try_from(group.row_id).unwrap_or(tab_idx as u32 + 1),
+                title,
+                is_home: false,
+                pane_count: group.panes.len(),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn active_tab_pane_summary(
+    ui: &AppWindow,
+    state: &super::state::UiState,
+) -> (Option<usize>, usize, bool) {
+    let Some(tab_idx) = usize::try_from(ui.get_active_tab()).ok() else {
+        return (None, 0, false);
+    };
+    let Some(group_id) = state.sessions.tab_order.get(tab_idx).copied() else {
+        return (None, 0, false);
+    };
+    let Some(group) = state.sessions.pane_groups.get(&group_id) else {
+        return (None, 0, false);
+    };
+    (
+        Some(tab_idx),
+        group.panes.len(),
+        group.zoomed_pane.is_some(),
+    )
+}
+
+pub(super) fn focused_session_kind(
+    state: &super::state::UiState,
+) -> crate::palette::FocusedSessionKind {
+    let Some(view) = state.sessions.current.as_ref() else {
+        return crate::palette::FocusedSessionKind::None;
+    };
+    if view.status != "connected" {
+        return crate::palette::FocusedSessionKind::None;
+    }
+    match view.kind {
+        ConnectionKind::Rdp => crate::palette::FocusedSessionKind::Rdp,
+        ConnectionKind::Ssh | ConnectionKind::Telnet | ConnectionKind::LocalTerminal => {
+            crate::palette::FocusedSessionKind::Terminal {
+                has_selection: view.selection.selection().is_some(),
+            }
+        }
+    }
+}
+
+pub(super) fn status_for_saved_connection(
+    state: &super::state::UiState,
+    conn_id: ConnectionId,
+) -> &'static str {
+    let status = state
+        .sessions
+        .current
+        .as_ref()
+        .filter(|view| view.saved_connection_id == Some(conn_id))
+        .or_else(|| {
+            state
+                .sessions
+                .background
+                .values()
+                .find(|view| view.saved_connection_id == Some(conn_id))
+        })
+        .map(|view| view.status.as_str());
+    match status {
+        Some("connected") => "connected",
+        Some("connecting" | "reconnecting") => "connecting",
+        Some("error") => "error",
+        _ => "disconnected",
+    }
 }
 
 impl SessionUiState {
@@ -1771,6 +1877,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_qc_browser_password_only(cfg!(target_arch = "wasm32"));
     wire_quick_connect_opener(ui);
     wire_launchpad_submitted(ui);
+    wire_launchpad_search(ui, shared);
     #[cfg(target_arch = "wasm32")]
     wire_browser_quick_connect(ui, shared);
     #[cfg(target_arch = "wasm32")]
@@ -2440,6 +2547,54 @@ fn wire_launchpad_submitted(ui: &AppWindow) {
             if let Some(target) = crate::launchpad_query::parse_ssh_quick_query(query.as_str()) {
                 crate::launchpad_query::prefill_quick_connect_ssh(&ui, &target);
             }
+        }
+    });
+}
+
+fn wire_launchpad_search(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_launchpad_edited({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |query| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_launchpad_selected(-1);
+            }
+            let (model, items) = {
+                let state = shared.borrow();
+                let model = state.launchpad_recents_model.clone();
+                let q = query.trim();
+                let items = if q.is_empty() {
+                    Vec::new()
+                } else if let Some(ws) = state.workspace.as_ref() {
+                    crate::launchpad_query::search_launchpad_connections(
+                        &ws.connections,
+                        q,
+                        crate::launchpad_query::MAX_LAUNCHPAD_RESULTS,
+                        |id| status_for_saved_connection(&state, id),
+                    )
+                } else {
+                    Vec::new()
+                };
+                (model, items)
+            };
+            model.set_vec(items);
+        }
+    });
+
+    ui.on_open_recent({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let conn_id = {
+                let state = shared.borrow();
+                let items: Vec<crate::RecentItem> = (0..state.launchpad_recents_model.row_count())
+                    .filter_map(|i| state.launchpad_recents_model.row_data(i))
+                    .collect();
+                crate::launchpad_query::recent_id_at(&items, idx)
+            };
+            let Some(conn_id) = conn_id else { return };
+            open_saved_connection(&ui, &shared, conn_id, OpenPlacement::NewTab);
         }
     });
 }

@@ -1,0 +1,748 @@
+//! Browser (`Application`-backed) command palette wiring, sharing the
+//! target-neutral [`crate::palette`] model and multi-token filter with the
+//! native controller.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use cm_core::pane::PaneLayout;
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+
+use crate::palette::{
+    DEFAULT_PALETTE_PLACEHOLDER, FocusedSessionKind, PaletteActiveTabContext, PaletteCapabilities,
+    PaletteCommand, PaletteMode, PalettePayload, PaletteTabEntry,
+    SAVED_CONNECTIONS_PALETTE_PLACEHOLDER, SavedConnectionEntry, filter_palette_entries_for,
+    filter_saved_connections_entries, ordered_palette_connections,
+};
+use crate::{AppWindow, PaletteAction};
+
+use super::state::{SharedUiState, UiState};
+
+pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
+    let model = shared.borrow().palette_model.clone();
+    ui.set_palette_actions(ModelRc::from(model));
+
+    wire_open_palette(ui, shared);
+    wire_open_saved_connection_palette(ui, shared);
+    wire_palette_closed(ui, shared);
+    wire_palette_edited(ui, shared);
+    wire_palette_activated(ui, shared);
+}
+
+fn collect_saved_connections(state: &UiState) -> Vec<SavedConnectionEntry> {
+    state.workspace.as_ref().map_or_else(Vec::new, |ws| {
+        ordered_palette_connections(&ws.groups, &ws.connections)
+    })
+}
+
+fn collect_active_tab_context(ui: &AppWindow, state: &UiState) -> PaletteActiveTabContext {
+    let settings_page_open = ui.get_settings_page_open();
+    let launchpad_open = ui.get_launchpad_open();
+    let (active_tab, active_pane_count, active_is_zoomed) =
+        super::sessions::active_tab_pane_summary(ui, state);
+    let pane_split_available = ui.get_pane_split_available();
+    let pane_move_available = ui.get_pane_move_available();
+    PaletteActiveTabContext {
+        active_tab: if launchpad_open { None } else { active_tab },
+        active_is_home: launchpad_open || active_tab.is_none(),
+        active_pane_count: if launchpad_open { 0 } else { active_pane_count },
+        active_is_zoomed: !launchpad_open && active_is_zoomed,
+        pane_split_available: pane_split_available && !settings_page_open,
+        pane_move_available: pane_move_available && !settings_page_open,
+        layouts_available: ui.get_layouts_available(),
+        agent_mode_available: ui.get_agent_mode_available(),
+        settings_page_open,
+        capabilities: PaletteCapabilities {
+            local_terminal_available: ui.get_local_terminal_available(),
+            workspace_writable: ui.get_workspace_writable(),
+            workspace_export_supported: ui.get_workspace_export_supported(),
+            workspace_import_supported: ui.get_workspace_import_supported(),
+            native_settings_available: ui.get_native_settings_available(),
+            pane_split_commands_available: pane_split_available,
+            pane_manip_available: false,
+            pane_detach_available: ui.get_pane_detach_available(),
+            pane_broadcast_available: ui.get_pane_broadcast_available(),
+            session_copy_visible_available: true,
+            session_copy_all_available: ui.get_session_copy_all_available(),
+            session_terminal_paste_available: ui.get_session_terminal_paste_available(),
+        },
+    }
+}
+
+fn apply_palette_entries(
+    pal_model: &Rc<VecModel<PaletteAction>>,
+    pal_payloads: &Rc<RefCell<Vec<PalettePayload>>>,
+    filtered: Vec<(PaletteAction, PalettePayload)>,
+) {
+    let mut actions = Vec::with_capacity(filtered.len());
+    let mut payloads = Vec::with_capacity(filtered.len());
+    for (action, payload) in filtered {
+        actions.push(action);
+        payloads.push(payload);
+    }
+    pal_model.set_vec(actions);
+    *pal_payloads.borrow_mut() = payloads;
+}
+
+fn rebuild_normal_palette(ui: &AppWindow, shared: &SharedUiState, query: &str) {
+    let (pal_model, pal_payloads, saved, tabs, focused, active_ctx) = {
+        let state = shared.borrow();
+        let saved = collect_saved_connections(&state);
+        let tabs: Vec<PaletteTabEntry> = super::sessions::palette_tabs(ui, &state);
+        let focused = if ui.get_settings_page_open() || ui.get_launchpad_open() {
+            FocusedSessionKind::None
+        } else {
+            super::sessions::focused_session_kind(&state)
+        };
+        let active_ctx = collect_active_tab_context(ui, &state);
+        (
+            state.palette_model.clone(),
+            state.palette_payloads.clone(),
+            saved,
+            tabs,
+            focused,
+            active_ctx,
+        )
+    };
+    let filtered = filter_palette_entries_for(query, &[], &tabs, &saved, &[], focused, active_ctx);
+    apply_palette_entries(&pal_model, &pal_payloads, filtered);
+}
+
+fn wire_open_palette(ui: &AppWindow, shared: &SharedUiState) {
+    let weak = ui.as_weak();
+    let shared = shared.clone();
+    ui.on_open_palette(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        shared.borrow_mut().palette_mode = PaletteMode::Normal;
+        rebuild_normal_palette(&ui, &shared, "");
+        ui.set_session_actions_open(false);
+        ui.set_tab_list_open(false);
+        ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
+        ui.set_palette_hint(SharedString::default());
+        ui.set_palette_query(SharedString::default());
+        ui.set_palette_selected(0);
+        ui.set_palette_open(true);
+        ui.set_palette_open_revision(ui.get_palette_open_revision().wrapping_add(1));
+    });
+}
+
+fn wire_open_saved_connection_palette(ui: &AppWindow, shared: &SharedUiState) {
+    let weak = ui.as_weak();
+    let shared = shared.clone();
+    ui.on_open_saved_connection_palette(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let (pal_model, pal_payloads, saved) = {
+            let mut state = shared.borrow_mut();
+            state.palette_mode = PaletteMode::SavedConnections;
+            (
+                state.palette_model.clone(),
+                state.palette_payloads.clone(),
+                collect_saved_connections(&state),
+            )
+        };
+        apply_palette_entries(
+            &pal_model,
+            &pal_payloads,
+            filter_saved_connections_entries("", &saved),
+        );
+        ui.set_session_actions_open(false);
+        ui.set_tab_list_open(false);
+        ui.set_palette_placeholder(SharedString::from(SAVED_CONNECTIONS_PALETTE_PLACEHOLDER));
+        ui.set_palette_hint(SharedString::default());
+        ui.set_palette_query(SharedString::default());
+        ui.set_palette_selected(0);
+        ui.set_palette_open(true);
+        ui.set_palette_open_revision(ui.get_palette_open_revision().wrapping_add(1));
+    });
+}
+
+fn wire_palette_closed(ui: &AppWindow, shared: &SharedUiState) {
+    let weak = ui.as_weak();
+    let shared = shared.clone();
+    ui.on_palette_closed(move || {
+        shared.borrow_mut().palette_mode = PaletteMode::Normal;
+        let weak = weak.clone();
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_palette_open() || ui.get_blocking_modal_open() {
+                return;
+            }
+            if ui.get_settings_page_open() {
+                ui.set_settings_open_revision(ui.get_settings_open_revision().wrapping_add(1));
+            } else if !ui.get_launchpad_open() {
+                ui.invoke_focus_active_session();
+            }
+        });
+    });
+}
+
+fn wire_palette_edited(ui: &AppWindow, shared: &SharedUiState) {
+    let weak = ui.as_weak();
+    let shared = shared.clone();
+    ui.on_palette_edited(move |query| {
+        let Some(ui) = weak.upgrade() else { return };
+        let mode = shared.borrow().palette_mode;
+        match mode {
+            PaletteMode::Normal => {
+                rebuild_normal_palette(&ui, &shared, query.as_str());
+            }
+            PaletteMode::SavedConnections => {
+                let (pal_model, pal_payloads, saved) = {
+                    let state = shared.borrow();
+                    (
+                        state.palette_model.clone(),
+                        state.palette_payloads.clone(),
+                        collect_saved_connections(&state),
+                    )
+                };
+                apply_palette_entries(
+                    &pal_model,
+                    &pal_payloads,
+                    filter_saved_connections_entries(query.as_str(), &saved),
+                );
+            }
+            PaletteMode::SplitPicker {
+                layout: PaneLayout::Single | PaneLayout::HSplit | PaneLayout::VSplit,
+            }
+            | PaletteMode::MovePaneTarget { .. } => {}
+        }
+        ui.set_palette_query(query);
+        ui.set_palette_selected(0);
+    });
+}
+
+fn wire_palette_activated(ui: &AppWindow, shared: &SharedUiState) {
+    let weak = ui.as_weak();
+    let shared = shared.clone();
+    ui.on_palette_activated(move |idx| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(idx) = usize::try_from(idx) else {
+            return;
+        };
+        let payload = {
+            let payloads = shared.borrow().palette_payloads.clone();
+            let borrowed = payloads.borrow();
+            borrowed.get(idx).cloned()
+        };
+        let Some(payload) = payload else { return };
+        if ui.get_settings_page_open() && payload.is_occluded_by_settings() {
+            return;
+        }
+        dispatch_palette_payload(&ui, &shared, payload);
+    });
+}
+
+fn dispatch_palette_payload(ui: &AppWindow, shared: &SharedUiState, payload: PalettePayload) {
+    match payload {
+        PalettePayload::Command(PaletteCommand::QuickConnect) => {
+            ui.set_qc_save_as_connection(false);
+            ui.set_quick_connect_open(true);
+        }
+        PalettePayload::Command(PaletteCommand::NewLocalTab) => {
+            if ui.get_local_terminal_available() {
+                ui.set_settings_page_open(false);
+                ui.invoke_new_tab();
+            }
+        }
+        PalettePayload::Command(PaletteCommand::NewSshConnection) => {
+            if ui.get_workspace_writable() {
+                super::workspace::open_new_profile_editor(ui, shared, 0);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::NewRdpConnection) => {
+            if ui.get_workspace_writable() {
+                super::workspace::open_new_profile_editor(ui, shared, 1);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::NewTelnetConnection) => {
+            if ui.get_workspace_writable() {
+                super::workspace::open_new_profile_editor(ui, shared, 2);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::CloseCurrentTab) => {
+            if ui.get_tabs().row_count() > 0 && !ui.get_launchpad_open() {
+                ui.invoke_close_tab(ui.get_active_tab());
+            }
+        }
+        PalettePayload::Command(PaletteCommand::ToggleSidebar) => {
+            ui.set_sidebar_collapsed(!ui.get_sidebar_collapsed());
+        }
+        PalettePayload::Command(PaletteCommand::FocusConnections) => {
+            ui.invoke_select_panel(0);
+        }
+        PalettePayload::Command(PaletteCommand::FocusKeys) => {
+            ui.invoke_select_panel(1);
+        }
+        PalettePayload::Command(PaletteCommand::OpenSettings) => {
+            ui.invoke_open_settings_page();
+        }
+        PalettePayload::OpenSettingsSection(section) => {
+            ui.invoke_open_settings_page_section(section as i32);
+        }
+        PalettePayload::ApplyTheme(mode) => {
+            super::preferences::apply_theme_mode(ui, shared, mode);
+            if !ui.get_settings_page_open() && !ui.get_launchpad_open() {
+                ui.invoke_focus_active_session();
+            }
+        }
+        PalettePayload::ApplyTerminalTheme(theme) => {
+            super::preferences::apply_terminal_theme(ui, shared, theme);
+            if !ui.get_settings_page_open() && !ui.get_launchpad_open() {
+                ui.invoke_focus_active_session();
+            }
+        }
+        PalettePayload::Command(PaletteCommand::ExportConnections) => {
+            if ui.get_workspace_export_supported() {
+                ui.invoke_browser_export_requested();
+            }
+        }
+        PalettePayload::Command(PaletteCommand::ImportConnections) => {
+            if ui.get_workspace_import_supported() {
+                ui.invoke_browser_import_requested();
+            }
+        }
+        PalettePayload::Command(PaletteCommand::CopySelection) => {
+            ui.invoke_session_copy_selection();
+        }
+        PalettePayload::Command(PaletteCommand::CopyVisibleScreen) => {
+            ui.invoke_session_copy_visible();
+        }
+        PalettePayload::Command(PaletteCommand::CopyAllScrollback) => {
+            ui.invoke_session_copy_all();
+        }
+        PalettePayload::Command(PaletteCommand::Paste) => {
+            ui.invoke_session_paste();
+        }
+        PalettePayload::Command(PaletteCommand::Find) => {
+            ui.invoke_session_find();
+        }
+        PalettePayload::Command(PaletteCommand::SendCtrlAltDelete) => {
+            ui.invoke_session_rdp_ctrl_alt_delete();
+        }
+        PalettePayload::Command(PaletteCommand::SendWindowsKey) => {
+            ui.invoke_session_rdp_windows_key();
+        }
+        PalettePayload::Command(PaletteCommand::SendAltTab) => {
+            ui.invoke_session_rdp_alt_tab();
+        }
+        PalettePayload::Command(PaletteCommand::ReleaseModifiers) => {
+            ui.invoke_session_rdp_release_modifiers();
+        }
+        PalettePayload::ConnectSaved(conn_id) => {
+            ui.set_settings_page_open(false);
+            super::sessions::open_saved_connection_new_tab(ui, shared, conn_id);
+        }
+        PalettePayload::SelectTab(tab_idx) => {
+            ui.set_settings_page_open(false);
+            if tab_idx < ui.get_tabs().row_count() {
+                ui.invoke_request_tab_select(tab_idx as i32);
+            }
+        }
+        // Unwired in Part A (gated behind capability flags that stay `false`).
+        PalettePayload::Command(
+            PaletteCommand::SplitRight
+            | PaletteCommand::SplitDown
+            | PaletteCommand::SplitRightWith
+            | PaletteCommand::SplitDownWith
+            | PaletteCommand::EqualizePanes
+            | PaletteCommand::ToggleZoomPane
+            | PaletteCommand::SwapPaneLeft
+            | PaletteCommand::SwapPaneRight
+            | PaletteCommand::SwapPaneUp
+            | PaletteCommand::SwapPaneDown
+            | PaletteCommand::MovePaneToNewTab
+            | PaletteCommand::SaveLayoutAs
+            | PaletteCommand::ClosePane
+            | PaletteCommand::DetachSession
+            | PaletteCommand::ToggleBroadcast
+            | PaletteCommand::BroadcastTarget,
+        )
+        | PalettePayload::ConnectInSplitSaved(_)
+        | PalettePayload::JoinTab(_)
+        | PalettePayload::ReattachDetached(_)
+        | PalettePayload::ReattachInSplit(_)
+        | PalettePayload::OpenLayout(_)
+        | PalettePayload::RenameLayout(_)
+        | PalettePayload::DeleteLayout(_)
+        | PalettePayload::SplitWithSaved { .. }
+        | PalettePayload::SplitWithLocal(_)
+        | PalettePayload::MovePaneToTab { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use cm_core::application::{
+        AppCommand, AppEvent, AppResult, Application, ApplicationControl, ApplicationMailbox,
+        ApplicationSessionStatus, BootstrapDto, BundledFont, EffectiveLimits, GatewayPreferences,
+        RequestId, ResultClass, SessionDto, SessionId, SessionTarget, SubmitError, WorkspaceDto,
+        WorkspaceMutation, WorkspaceRevision,
+    };
+    use cm_core::{
+        AccentColor, Connection, ConnectionId, ConnectionKind, ConnectionSettings, Density, Group,
+        GroupId, SshAuthMethod, SshSettings, TerminalTheme, ThemeMode,
+    };
+    use slint::Model;
+
+    use super::*;
+    use crate::application_ui::{
+        CommonApplicationUiConfig, NoopRdpPresentationObserver, TerminalPresentationObserver,
+        attach_application_ui,
+    };
+
+    #[derive(Default)]
+    struct NoopTerminalObserver;
+    impl TerminalPresentationObserver for NoopTerminalObserver {
+        fn presented(
+            &self,
+            _session_id: SessionId,
+            _generation: u64,
+            _snapshot: &std::sync::Arc<cm_core::terminal::GridSnapshot>,
+        ) {
+        }
+        fn retired(
+            &self,
+            _session_id: SessionId,
+            _generation: u64,
+            _snapshot: std::sync::Arc<cm_core::terminal::GridSnapshot>,
+        ) {
+        }
+    }
+
+    #[derive(Default)]
+    struct TestApp(RefCell<ApplicationMailbox>);
+
+    impl Application for TestApp {
+        fn submit(&self, command: AppCommand) -> Result<RequestId, SubmitError> {
+            let class = if matches!(
+                command,
+                AppCommand::Bootstrap | AppCommand::ListWorkspace | AppCommand::QueryOutcome { .. }
+            ) {
+                ResultClass::Workspace
+            } else {
+                ResultClass::Standard
+            };
+            let mut mailbox = self.0.borrow_mut();
+            let id = mailbox.accept(command)?;
+            mailbox.reserve_result(id, class)?;
+            Ok(id)
+        }
+
+        fn try_recv(&self) -> Option<AppEvent> {
+            self.0.borrow_mut().try_recv()
+        }
+    }
+
+    fn setup_bootstrapped_browser() -> (
+        Rc<TestApp>,
+        AppWindow,
+        crate::application_ui::ApplicationUiController,
+    ) {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = Rc::new(TestApp::default());
+        let ui = AppWindow::new().expect("AppWindow::new");
+        let mut controller = attach_application_ui(
+            &ui,
+            CommonApplicationUiConfig {
+                application: app.clone(),
+                terminal_presentation_observer: Rc::new(NoopTerminalObserver),
+                rdp_presentation_observer: Rc::new(NoopRdpPresentationObserver),
+                rdp_geometry_observer: None,
+                browser_clipboard: None,
+                browser_import_export: None,
+                native_local_terminal_available: false,
+                stream_staging_budget: cm_core::StreamStagingBudget::browser(),
+                build_identity: crate::BuildIdentity::default(),
+            },
+        )
+        .expect("attach_application_ui");
+
+        let (bootstrap_req, _) = app.0.borrow_mut().take_command().expect("bootstrap");
+        let group = Group {
+            id: GroupId::new(10),
+            parent_id: None,
+            name: "Production".into(),
+            sort: 0,
+            color: None,
+            default_credential: None,
+        };
+        let prod_web = Connection::new(
+            ConnectionId::new(101),
+            Some(group.id),
+            "Prod Web".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings::new(
+                "web.prod.example",
+                22,
+                "deploy",
+                SshAuthMethod::Password,
+            )),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        let staging_db = Connection::new(
+            ConnectionId::new(102),
+            None,
+            "Staging DB".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings::new(
+                "db.staging.example",
+                2222,
+                "postgres",
+                SshAuthMethod::Password,
+            )),
+            None,
+            1,
+            0,
+            0,
+        )
+        .unwrap();
+        let bootstrap = BootstrapDto {
+            workspace_revision: WorkspaceRevision(1),
+            control: ApplicationControl::ControlledByThisApplication,
+            capabilities: Vec::new(),
+            limits: EffectiveLimits {
+                max_sessions: 8,
+                max_rdp_sessions: 2,
+                max_terminal_cols: 512,
+                max_terminal_rows: 256,
+                max_rdp_width: 1920,
+                max_rdp_height: 1080,
+                max_rdp_aggregate_pixels: 4_000_000,
+                max_terminal_history_bytes: 64 * 1024 * 1024,
+                max_import_bytes: 1024 * 1024,
+                max_clipboard_bytes: 1024 * 1024,
+                max_secret_bytes: 64 * 1024,
+            },
+            workspace: WorkspaceDto {
+                recovery_required: Box::new([]),
+                revision: WorkspaceRevision(1),
+                groups: vec![group],
+                connections: vec![prod_web, staging_db],
+                credentials: Vec::new(),
+                credential_folders: Vec::new(),
+            },
+            preferences: GatewayPreferences {
+                theme: ThemeMode::Dark,
+                accent_color: AccentColor::Blue,
+                density: Density::Compact,
+                terminal_theme: TerminalTheme::Dark,
+                bundled_font: BundledFont::JetBrainsMonoNerdFontMono,
+                font_size: 14,
+                scrollback_limit: 10_000,
+                always_show_scrollbar: false,
+                plain_copy_paste_shortcuts: false,
+                copy_on_select: false,
+                confirm_close_active_tab: true,
+            },
+            sessions: vec![
+                SessionDto {
+                    id: SessionId(1),
+                    generation: 1,
+                    kind: ConnectionKind::Ssh,
+                    status: ApplicationSessionStatus::Connected,
+                    saved_connection_id: Some(ConnectionId::new(101)),
+                    rdp_resize_ready: false,
+                },
+                SessionDto {
+                    id: SessionId(2),
+                    generation: 1,
+                    kind: ConnectionKind::Ssh,
+                    status: ApplicationSessionStatus::Connected,
+                    saved_connection_id: Some(ConnectionId::new(102)),
+                    rdp_resize_ready: false,
+                },
+            ],
+        };
+        app.0
+            .borrow_mut()
+            .enqueue_completion(bootstrap_req, Ok(AppResult::Bootstrap(bootstrap)))
+            .unwrap();
+        controller.poll();
+        // Drain any post-bootstrap SetViewport commands.
+        while app.0.borrow_mut().take_command().is_some() {}
+        (app, ui, controller)
+    }
+
+    #[test]
+    fn browser_palette_gates_unwired_commands_and_dispatches_wired_actions() {
+        let (app, ui, _controller) = setup_bootstrapped_browser();
+        assert!(!ui.get_native_settings_available());
+        assert!(!ui.get_pane_split_available());
+        assert!(!ui.get_pane_move_available());
+        assert!(!ui.get_pane_detach_available());
+        assert!(!ui.get_pane_broadcast_available());
+        assert!(!ui.get_layouts_available());
+
+        ui.invoke_open_palette();
+        assert!(ui.get_palette_open());
+        assert_eq!(
+            ui.get_palette_placeholder().as_str(),
+            DEFAULT_PALETTE_PLACEHOLDER
+        );
+
+        let labels: Vec<String> = (0..ui.get_palette_actions().row_count())
+            .filter_map(|i| ui.get_palette_actions().row_data(i))
+            .map(|row| row.label.to_string())
+            .collect();
+        for forbidden in [
+            "Split right",
+            "Split down",
+            "Split right with\u{2026}",
+            "Detach session",
+            "Toggle broadcast",
+            "Save layout as\u{2026}",
+            "Settings: Startup",
+            "Settings: Updates",
+            "Settings: Security",
+            "Settings: Rendering",
+            "Settings: Configuration file",
+        ] {
+            assert!(
+                !labels.iter().any(|l| l == forbidden),
+                "unwired/native-only palette action must stay hidden in browser: {forbidden}"
+            );
+        }
+        for required in [
+            "Settings: Appearance",
+            "Settings: Terminal",
+            "Settings: Confirmations",
+            "Theme: Light",
+            "Terminal theme: Light",
+            "Connect: Prod Web",
+            "Connect: Staging DB",
+        ] {
+            assert!(
+                labels.iter().any(|l| l == required),
+                "expected wired browser palette action: {required}"
+            );
+        }
+
+        // Multi-token filter against saved connection group + name and activate.
+        ui.invoke_palette_edited("production web".into());
+        assert_eq!(ui.get_palette_actions().row_count(), 1);
+        assert_eq!(
+            ui.get_palette_actions().row_data(0).unwrap().label.as_str(),
+            "Connect: Prod Web"
+        );
+        ui.invoke_palette_activated(0);
+        let (_, cmd) = app.0.borrow_mut().take_command().expect("open saved");
+        assert!(matches!(
+            cmd,
+            AppCommand::OpenSession {
+                target: SessionTarget::Saved(connection_id),
+                ..
+            } if connection_id == ConnectionId::new(101)
+        ));
+
+        // Switch to tab 1 via palette SelectTab.
+        ui.invoke_open_palette();
+        ui.invoke_palette_edited("switch to staging".into());
+        assert_eq!(ui.get_palette_actions().row_count(), 1);
+        ui.invoke_palette_activated(0);
+        assert_eq!(ui.get_active_tab(), 1);
+
+        // Quick Theme: Light toggle persists preferences.
+        ui.invoke_open_palette();
+        ui.invoke_palette_edited("theme light day".into());
+        assert_eq!(ui.get_palette_actions().row_count(), 1);
+        assert_eq!(
+            ui.get_palette_actions().row_data(0).unwrap().label.as_str(),
+            "Theme: Light"
+        );
+        ui.invoke_palette_activated(0);
+        assert_eq!(ui.get_theme_mode(), 1);
+        let (_, pref_cmd) = app.0.borrow_mut().take_command().expect("theme pref");
+        assert!(matches!(
+            pref_cmd,
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::SetPreferences { value },
+                ..
+            } if value.theme == ThemeMode::Light
+        ));
+
+        // Quick Terminal theme: Light updates terminal theme.
+        ui.invoke_open_palette();
+        ui.invoke_palette_edited("terminal theme: light".into());
+        assert_eq!(ui.get_palette_actions().row_count(), 1);
+        assert_eq!(
+            ui.get_palette_actions().row_data(0).unwrap().label.as_str(),
+            "Terminal theme: Light"
+        );
+        ui.invoke_palette_activated(0);
+        assert_eq!(ui.get_settings_terminal_theme(), 1);
+
+        // Settings deep-link opens Settings page.
+        ui.invoke_open_palette();
+        ui.invoke_palette_edited("settings: appearance".into());
+        assert_eq!(ui.get_palette_actions().row_count(), 1);
+        ui.invoke_palette_activated(0);
+        assert!(ui.get_settings_page_open());
+
+        // Saved-connections-only palette mode.
+        ui.invoke_open_saved_connection_palette();
+        assert_eq!(
+            ui.get_palette_placeholder().as_str(),
+            SAVED_CONNECTIONS_PALETTE_PLACEHOLDER
+        );
+        assert_eq!(ui.get_palette_actions().row_count(), 2);
+        ui.invoke_palette_edited("db.staging".into());
+        assert_eq!(ui.get_palette_actions().row_count(), 1);
+        ui.invoke_palette_activated(0);
+        assert!(!ui.get_settings_page_open());
+        let (_, saved_cmd) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("open staging saved");
+        assert!(matches!(
+            saved_cmd,
+            AppCommand::OpenSession {
+                target: SessionTarget::Saved(connection_id),
+                ..
+            } if connection_id == ConnectionId::new(102)
+        ));
+        let _ = TerminalTheme::Light;
+    }
+
+    #[test]
+    fn browser_launchpad_greeting_search_and_open_recent() {
+        let (app, ui, _controller) = setup_bootstrapped_browser();
+        let greeting = ui.get_launchpad_greeting().to_string();
+        assert!(
+            matches!(
+                greeting.as_str(),
+                "Good morning." | "Good afternoon." | "Good evening." | "Welcome back."
+            ),
+            "unexpected greeting: {greeting}"
+        );
+
+        ui.invoke_launchpad_edited("staging".into());
+        assert_eq!(ui.get_launchpad_recents().row_count(), 1);
+        let row = ui.get_launchpad_recents().row_data(0).unwrap();
+        assert_eq!(row.name.as_str(), "Staging DB");
+        assert_eq!(row.status.as_str(), "connected");
+
+        ui.invoke_open_recent(0);
+        let (_, cmd) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("open recent connection");
+        assert!(matches!(
+            cmd,
+            AppCommand::OpenSession {
+                target: SessionTarget::Saved(connection_id),
+                ..
+            } if connection_id == ConnectionId::new(102)
+        ));
+
+        ui.invoke_launchpad_edited("".into());
+        assert_eq!(ui.get_launchpad_recents().row_count(), 0);
+    }
+}
