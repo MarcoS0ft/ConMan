@@ -3489,7 +3489,7 @@ export component AppWindow inherits Window {
     in-out property <length> drop-zone-w: 0px;
     in-out property <length> drop-zone-h: 0px;
     in-out property <string> drag-status-hint: "";
-    property <int>           drop-drag-cancel-rev: 0;
+    out property <int>       drop-drag-cancel-rev: 0;
     property <bool>          drop-escape-swallowed: false;
     // Live connection-tree drag state (P14.14 Slice b). Safe inert defaults.
     in property <bool>       tree-drag-available: false;

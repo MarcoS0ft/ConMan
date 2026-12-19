@@ -620,11 +620,15 @@ pub(super) fn suspend_for_reconnect(ui: &slint::Weak<AppWindow>, shared: &Shared
         state.sessions.challenge = None;
         state.sessions.pending_challenges.clear();
         state.sessions.early_status.clear();
+        state.sessions.zoom_deferred_terminal.clear();
+        rdp.extend(state.sessions.zoom_deferred_rdp.drain());
         state.sessions.clear_rdp_input();
         state.sessions.terminal_search = TerminalSearchUiState::default();
         (terminal, rdp)
     };
     if let Some(ui) = ui.upgrade() {
+        clear_browser_drop_overlay(&ui, shared);
+        ui.invoke_cancel_active_drags();
         ui.set_frame(Image::default());
         ui.set_rdp_frame(Image::default());
         ui.set_rdp_active(false);
@@ -833,6 +837,7 @@ pub(super) fn reconcile_bootstrap_roster(
         ui.set_active_tab(index as i32);
     }
     clear_browser_drop_overlay(ui, shared);
+    ui.invoke_cancel_active_drags();
     refresh_browser_pane_move_targets(ui, shared);
     let current = {
         let state = shared.borrow();
@@ -948,6 +953,7 @@ fn show_no_session_presentation(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_rdp_active(false);
     ui.set_pane_layout(0);
     clear_browser_drop_overlay(ui, shared);
+    ui.invoke_cancel_active_drags();
     clear_browser_pane_cells(ui, shared);
     ui.set_active_pane(0);
     ui.set_session_status("disconnected".into());
@@ -1624,7 +1630,7 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
     if was_active {
         invalidate_rdp_geometry(shared);
     }
-    let (retired, removed_active_challenge, remaining, group_removed, promoted) = {
+    let (retired, removed_active_challenge, remaining, closed_group_id, group_removed, promoted) = {
         let mut state = shared.borrow_mut();
         let group_id = state.sessions.group_for_key(key);
         let mut remaining = None;
@@ -1647,6 +1653,7 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
                     .tab_order
                     .retain(|candidate| *candidate != group_id);
             }
+            sync_terminal_search_target_location(&mut state.sessions);
         }
         state.sessions.pressed_rdp_keys.remove(&key);
         state.sessions.rdp_input_batches.remove(&key);
@@ -1690,6 +1697,7 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
             retired,
             removed_active_challenge,
             remaining,
+            group_id,
             group_removed,
             promoted,
         )
@@ -1730,6 +1738,9 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
     if let Some(view) = retired {
         retire_view(ui, shared, view, was_active);
     }
+    if !group_removed && let Some(closed_group_id) = closed_group_id {
+        catch_up_zoom_deferred_panes(ui, shared, closed_group_id);
+    }
     if let Some(next_key) = promoted {
         let next_index = tab_index(shared, next_key).unwrap_or(0);
         ui.set_active_tab(next_index as i32);
@@ -1762,13 +1773,10 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
         ui.set_active_tab(active_index as i32);
     }
     if !group_removed {
-        let group_id = active_session_group_id(ui, &shared.borrow());
-        if let Some(group_id) = group_id {
-            catch_up_zoom_deferred_panes(ui, shared, group_id);
-        }
         rebuild_browser_pane_cells(ui, shared);
     }
     clear_browser_drop_overlay(ui, shared);
+    ui.invoke_cancel_active_drags();
     refresh_browser_pane_move_targets(ui, shared);
     refresh_session_actions(ui, shared);
 }
@@ -2717,6 +2725,7 @@ fn open_home_view(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_session_actions_open(false);
     ui.set_tab_list_open(false);
     clear_browser_drop_overlay(ui, shared);
+    ui.invoke_cancel_active_drags();
     shared.borrow_mut().sessions.launchpad_query.clear();
     ui.set_launchpad_greeting(crate::launchpad_query::current_greeting().into());
     ui.set_launchpad_selected(-1);
@@ -3680,10 +3689,11 @@ fn catch_up_zoom_deferred_panes(ui: &AppWindow, shared: &SharedUiState, group_id
         if let Some(source) = deferred_rdp {
             let budget = {
                 let state = shared.borrow();
-                let valid = state
-                    .sessions
-                    .view(key)
-                    .is_some_and(|view| view.kind == ConnectionKind::Rdp && view.status != "error");
+                let valid = state.sessions.view(key).is_some_and(|view| {
+                    view.kind == ConnectionKind::Rdp
+                        && view.status != "error"
+                        && view.status != "reconnecting"
+                });
                 if !valid {
                     drop(state);
                     shared.borrow().rdp_presentation_observer.retired(
@@ -3724,11 +3734,11 @@ fn catch_up_zoom_deferred_panes(ui: &AppWindow, shared: &SharedUiState, group_id
             let image = rendered.image.clone();
             let (previous, active) = {
                 let mut state = shared.borrow_mut();
-                let Some(view) = state
-                    .sessions
-                    .view_mut(key)
-                    .filter(|view| view.kind == ConnectionKind::Rdp)
-                else {
+                let Some(view) = state.sessions.view_mut(key).filter(|view| {
+                    view.kind == ConnectionKind::Rdp
+                        && view.status != "error"
+                        && view.status != "reconnecting"
+                }) else {
                     drop(state);
                     drop(rendered);
                     shared.borrow().rdp_presentation_observer.retired(
@@ -4175,11 +4185,13 @@ fn move_browser_pane_to_tab(
         let Some(dst_group) = state.sessions.pane_groups.get_mut(&dst_group_id) else {
             return false;
         };
+        let prev_dst_focused = dst_group.focused_key();
         dst_group.zoomed_pane = None;
         let Some(new_pane_id) = dst_group.split_at(dst_pane, layout, side, src_key) else {
             return false;
         };
         dst_group.set_focused(new_pane_id);
+        sync_terminal_search_target_location(&mut state.sessions);
         let final_dst_tab = state
             .sessions
             .tab_order
@@ -4196,10 +4208,10 @@ fn move_browser_pane_to_tab(
         {
             state.sessions.background.insert(prev_view.key, prev_view);
         }
-        (final_dst_tab, new_pane_id, !src_single)
+        (final_dst_tab, new_pane_id, !src_single, prev_dst_focused)
     };
 
-    let (final_dst_tab, new_pane_id, src_survived) = outcome;
+    let (final_dst_tab, new_pane_id, src_survived, prev_dst_focused) = outcome;
     if src_survived {
         catch_up_zoom_deferred_panes(ui, shared, src_group_id);
     }
@@ -4230,6 +4242,12 @@ fn move_browser_pane_to_tab(
             },
         );
         repaint_terminal_frame(ui, shared, old_key);
+    }
+    if let Some(prev_dst) = prev_dst_focused
+        && prev_dst != src_key
+        && Some(prev_dst) != old_current.map(|(k, _)| k)
+    {
+        repaint_terminal_frame(ui, shared, prev_dst);
     }
     repaint_terminal_frame(ui, shared, src_key);
     rebuild_browser_tab_rows(ui, shared);
@@ -4331,7 +4349,7 @@ fn move_browser_pane_to_new_tab(
     invalidate_rdp_geometry(shared);
 
     let used_ids: HashSet<i32> = ui.get_tabs().iter().map(|row| row.id).collect();
-    let insert_idx = {
+    let (insert_idx, next_src_focused) = {
         let mut state = shared.borrow_mut();
         let Some(src_group) = state.sessions.pane_groups.get_mut(&src_group_id) else {
             return false;
@@ -4340,6 +4358,7 @@ fn move_browser_pane_to_new_tab(
         if src_group.remove_pane(src_pane) != Some(src_key) {
             return false;
         }
+        let next_src_focused = src_group.focused_key();
         let row_id = state.sessions.allocate_tab_row_id(&used_ids);
         state.sessions.next_group_id = state.sessions.next_group_id.wrapping_add(1).max(1);
         let new_group_id = TabGroupId(state.sessions.next_group_id);
@@ -4349,6 +4368,7 @@ fn move_browser_pane_to_new_tab(
             .insert(new_group_id, SessionPaneGroup::single(row_id, src_key));
         let insert_idx = (src_tab + 1).min(state.sessions.tab_order.len());
         state.sessions.tab_order.insert(insert_idx, new_group_id);
+        sync_terminal_search_target_location(&mut state.sessions);
         if state
             .sessions
             .current
@@ -4359,7 +4379,7 @@ fn move_browser_pane_to_new_tab(
         {
             state.sessions.background.insert(prev_view.key, prev_view);
         }
-        insert_idx
+        (insert_idx, next_src_focused)
     };
 
     catch_up_zoom_deferred_panes(ui, shared, src_group_id);
@@ -4400,6 +4420,12 @@ fn move_browser_pane_to_new_tab(
             },
         );
         repaint_terminal_frame(ui, shared, old_key);
+    }
+    if let Some(next_src) = next_src_focused
+        && next_src != src_key
+        && Some(next_src) != old_current.map(|(k, _)| k)
+    {
+        repaint_terminal_frame(ui, shared, next_src);
     }
     repaint_terminal_frame(ui, shared, src_key);
     rebuild_browser_tab_rows(ui, shared);
@@ -4908,6 +4934,7 @@ fn resplit_browser_pane_within_active_tab(
         let Some(new_id) = group.split_at(adjusted_dst, layout, side, key) else {
             return false;
         };
+        sync_terminal_search_target_location(&mut state.sessions);
         new_id
     };
     let _ = focus_browser_pane(ui, shared, new_pane);
@@ -5973,6 +6000,20 @@ fn terminal_search_available(shared: &SharedUiState) -> bool {
             .capabilities
             .contains(&cm_core::application::Capability::Search)
     })
+}
+
+fn sync_terminal_search_target_location(sessions: &mut SessionUiState) {
+    let Some(target) = sessions.terminal_search.target.as_mut() else {
+        return;
+    };
+    let key = target.key;
+    for group in sessions.pane_groups.values() {
+        if let Some(pane) = group.panes.iter().position(|candidate| *candidate == key) {
+            target.tab_id = group.row_id;
+            target.pane = pane;
+            return;
+        }
+    }
 }
 
 fn terminal_search_target_is_live(
@@ -8245,8 +8286,16 @@ fn present_rdp_frame(
                 .presented(key.id, key.generation, source);
             return;
         }
-        state.stream_staging_budget.clone()
+        let stale_deferred = state.sessions.zoom_deferred_rdp.remove(&key);
+        (state.stream_staging_budget.clone(), stale_deferred)
     };
+    let (budget, stale_deferred) = budget;
+    if let Some(stale_deferred) = stale_deferred {
+        shared
+            .borrow()
+            .rdp_presentation_observer
+            .retired(key.id, key.generation, stale_deferred);
+    }
     #[cfg(test)]
     {
         *shared
@@ -8805,6 +8854,12 @@ pub(super) fn handle_completion(
                 }
             }
             ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(rows))));
+            if pane_count > 1 {
+                let gid = shared.borrow().sessions.tab_order.get(tab_index).copied();
+                if let Some(gid) = gid {
+                    catch_up_zoom_deferred_panes(ui, shared, gid);
+                }
+            }
             if focused {
                 invalidate_rdp_geometry(shared);
                 ui.set_active_tab(tab_index as i32);
@@ -8826,22 +8881,10 @@ pub(super) fn handle_completion(
                 if let Some(outgoing) = unfocused_anchor {
                     repaint_terminal_frame(ui, shared, outgoing);
                 }
-                if pane_count > 1 {
-                    let gid = shared.borrow().sessions.tab_order.get(tab_index).copied();
-                    if let Some(gid) = gid {
-                        catch_up_zoom_deferred_panes(ui, shared, gid);
-                    }
-                }
                 repaint_terminal_frame(ui, shared, key);
                 rebuild_browser_pane_cells(ui, shared);
                 ui.invoke_focus_active_session();
             } else if ui.get_active_tab() == tab_index as i32 {
-                if pane_count > 1 {
-                    let gid = shared.borrow().sessions.tab_order.get(tab_index).copied();
-                    if let Some(gid) = gid {
-                        catch_up_zoom_deferred_panes(ui, shared, gid);
-                    }
-                }
                 rebuild_browser_pane_cells(ui, shared);
             }
             refresh_browser_pane_move_targets(ui, shared);
@@ -16744,6 +16787,536 @@ mod tests {
                 .unwrap()
                 .message
                 .contains("read-only")
+        );
+    }
+
+    #[test]
+    fn browser_zoom_suspend_retires_deferred_rdp_and_background_close_catches_up() {
+        let rdp_observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(rdp_observer.clone());
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap.workspace.connections = vec![
+            test_ssh_conn(2801, "SSH A"),
+            test_rdp_conn(2802, "RDP A"),
+            test_ssh_conn(2803, "SSH B"),
+        ];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+
+        let open_new = |conn_id: i64, sid: u64, kind: ConnectionKind| {
+            open_saved_connection(
+                &ui,
+                &shared,
+                ConnectionId::new(conn_id),
+                OpenPlacement::NewTab,
+            );
+            let (req, _) = app.0.borrow_mut().take_command().expect("open");
+            let key = SessionKey {
+                id: SessionId(sid),
+                generation: 1,
+            };
+            assert!(handle_completion(
+                &ui,
+                &shared,
+                req,
+                &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: key.id,
+                    generation: key.generation,
+                    kind,
+                    status: cm_core::application::ApplicationSessionStatus::Connected,
+                    saved_connection_id: Some(ConnectionId::new(conn_id)),
+                    rdp_resize_ready: kind == ConnectionKind::Rdp,
+                }))
+            ));
+            while app.0.borrow_mut().take_command().is_some() {}
+            key
+        };
+
+        // Tab 0: SSH A (pane 0) + RDP A (pane 1).
+        let k0 = open_new(2801, 2801, ConnectionKind::Ssh);
+        open_saved_connection_in_split(
+            &ui,
+            &shared,
+            ConnectionId::new(2802),
+            PaneLayout::HSplit,
+            Side::After,
+        );
+        let (req_rdp, _) = app.0.borrow_mut().take_command().expect("open rdp split");
+        let k_rdp = SessionKey {
+            id: SessionId(2802),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req_rdp,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k_rdp.id,
+                generation: k_rdp.generation,
+                kind: ConnectionKind::Rdp,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(2802)),
+                rdp_resize_ready: true,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        // Present initial visible RDP frame, focus SSH pane 0, and zoom Tab 0.
+        let init_rdp = rdp_frame(2, 2, vec![0x11; 16]);
+        present_rdp_frame(&ui, &shared, k_rdp, &init_rdp);
+        ui.invoke_pane_focused(0);
+        ui.invoke_toggle_pane_zoom();
+        assert!(ui.get_pane_zoomed());
+
+        // Deliver a hidden RDP frame while zoomed -> stored in zoom_deferred_rdp, not rasterized.
+        let deferred_1 = rdp_frame(2, 2, vec![0x22; 16]);
+        present_rdp_frame(&ui, &shared, k_rdp, &deferred_1);
+        assert_eq!(
+            shared.borrow().sessions.rdp_raster_counts.get(&k_rdp),
+            Some(&1)
+        );
+        assert!(
+            shared
+                .borrow()
+                .sessions
+                .zoom_deferred_rdp
+                .contains_key(&k_rdp)
+        );
+
+        // 1. suspend_for_reconnect drains zoom_deferred_rdp and retires deferred_1 cleanly.
+        let retired_before = rdp_observer.retired.borrow().len();
+        suspend_for_reconnect(&ui.as_weak(), &shared);
+        assert!(shared.borrow().sessions.zoom_deferred_rdp.is_empty());
+        assert!(shared.borrow().sessions.zoom_deferred_terminal.is_empty());
+        // Both init_rdp (from view.rdp_frame) and deferred_1 (from zoom_deferred_rdp) were retired.
+        assert_eq!(rdp_observer.retired.borrow().len(), retired_before + 2);
+        assert!(
+            rdp_observer
+                .retired
+                .borrow()
+                .iter()
+                .any(|entry| Arc::ptr_eq(&entry.frame, &deferred_1)),
+            "deferred RDP frame must be retired on suspend_for_reconnect"
+        );
+
+        // 2. If a deferred RDP frame is present while view.status == "reconnecting",
+        // catch_up_zoom_deferred_panes must retire it without rasterizing or marking surface_valid.
+        let stale_reconnecting = rdp_frame(2, 2, vec![0x33; 16]);
+        let tab0_gid = shared.borrow().sessions.tab_order[0];
+        {
+            let mut state = shared.borrow_mut();
+            state
+                .sessions
+                .pane_groups
+                .get_mut(&tab0_gid)
+                .unwrap()
+                .zoomed_pane = None;
+            state
+                .sessions
+                .zoom_deferred_rdp
+                .insert(k_rdp, stale_reconnecting.clone());
+        }
+        let retired_before_recon = rdp_observer.retired.borrow().len();
+        catch_up_zoom_deferred_panes(&ui, &shared, tab0_gid);
+        assert_eq!(
+            shared.borrow().sessions.rdp_raster_counts.get(&k_rdp),
+            Some(&1)
+        );
+        assert!(!shared.borrow().sessions.view(k_rdp).unwrap().surface_valid);
+        assert_eq!(
+            rdp_observer.retired.borrow().len(),
+            retired_before_recon + 1
+        );
+        assert!(Arc::ptr_eq(
+            &rdp_observer.retired.borrow().last().unwrap().frame,
+            &stale_reconnecting
+        ));
+
+        // 3. Background zoomed tab: closing the zoomed pane catches up surviving RDP sibling immediately.
+        {
+            let mut state = shared.borrow_mut();
+            state.sessions.view_mut(k0).unwrap().status = "connected".into();
+            state.sessions.view_mut(k_rdp).unwrap().status = "connected".into();
+            state
+                .sessions
+                .pane_groups
+                .get_mut(&tab0_gid)
+                .unwrap()
+                .zoomed_pane = Some(0);
+        }
+        // Open Tab 1 so Tab 0 becomes a background zoomed tab.
+        let _k_other = open_new(2803, 2803, ConnectionKind::Ssh);
+        assert_eq!(ui.get_active_tab(), 1);
+        let bg_deferred = rdp_frame(2, 2, vec![0x44; 16]);
+        present_rdp_frame(&ui, &shared, k_rdp, &bg_deferred);
+        assert_eq!(
+            shared.borrow().sessions.rdp_raster_counts.get(&k_rdp),
+            Some(&1)
+        );
+        // Close zoomed pane k0 in background Tab 0 -> Tab 0 auto-unzooms and catches up k_rdp!
+        close_session_view(&ui, &shared, k0);
+        assert_eq!(
+            shared.borrow().sessions.rdp_raster_counts.get(&k_rdp),
+            Some(&2),
+            "closing zoomed pane in background tab must catch up surviving deferred RDP sibling"
+        );
+        assert!(shared.borrow().sessions.zoom_deferred_rdp.is_empty());
+        assert!(
+            shared
+                .borrow()
+                .sessions
+                .view(k_rdp)
+                .unwrap()
+                .rdp_frame
+                .as_ref()
+                .is_some_and(|f| Arc::ptr_eq(&f.source, &bg_deferred))
+        );
+
+        // 4. Residual zoom_deferred_rdp entry on visible path is retired on next present_rdp_frame.
+        let residual = rdp_frame(2, 2, vec![0x55; 16]);
+        let fresh = rdp_frame(2, 2, vec![0x66; 16]);
+        shared
+            .borrow_mut()
+            .sessions
+            .zoom_deferred_rdp
+            .insert(k_rdp, residual.clone());
+        let retired_before_vis = rdp_observer.retired.borrow().len();
+        present_rdp_frame(&ui, &shared, k_rdp, &fresh);
+        assert!(shared.borrow().sessions.zoom_deferred_rdp.is_empty());
+        assert!(
+            rdp_observer.retired.borrow()[retired_before_vis..]
+                .iter()
+                .any(|entry| Arc::ptr_eq(&entry.frame, &residual)),
+            "visible present_rdp_frame must retire any residual deferred RDP frame"
+        );
+    }
+
+    #[test]
+    fn browser_terminal_search_target_remaps_across_join_separate_resplit_and_sibling_close() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap
+            .capabilities
+            .push(cm_core::application::Capability::Search);
+        bootstrap.workspace.connections = vec![
+            test_ssh_conn(2901, "Alpha"),
+            test_ssh_conn(2902, "Beta"),
+            test_ssh_conn(2903, "Gamma"),
+        ];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+
+        let open_new = |conn_id: i64, sid: u64| {
+            open_saved_connection(
+                &ui,
+                &shared,
+                ConnectionId::new(conn_id),
+                OpenPlacement::NewTab,
+            );
+            let (req, _) = app.0.borrow_mut().take_command().expect("open");
+            let key = SessionKey {
+                id: SessionId(sid),
+                generation: 1,
+            };
+            assert!(handle_completion(
+                &ui,
+                &shared,
+                req,
+                &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: key.id,
+                    generation: key.generation,
+                    kind: ConnectionKind::Ssh,
+                    status: cm_core::application::ApplicationSessionStatus::Connected,
+                    saved_connection_id: Some(ConnectionId::new(conn_id)),
+                    rdp_resize_ready: false,
+                }))
+            ));
+            while app.0.borrow_mut().take_command().is_some() {}
+            present_terminal_surface(&ui, &shared, key, &terminal_search_surface(20, 0));
+            key
+        };
+
+        let k0 = open_new(2901, 2901);
+        let k1 = open_new(2902, 2902);
+        // Active is Tab 1 (k1). Open terminal Find on k1.
+        open_terminal_search(&ui, &shared);
+        assert!(ui.get_terminal_search_open());
+        let assert_search_live = |expected_pane: usize| {
+            let target = shared
+                .borrow()
+                .sessions
+                .terminal_search
+                .target
+                .expect("search target");
+            assert_eq!(target.key, k1);
+            assert_eq!(target.pane, expected_pane);
+            assert!(
+                terminal_search_target_is_live(&ui, &shared, target),
+                "Find target must stay live after pane move/re-split/close"
+            );
+            edit_terminal_search(&ui, &shared, "needle");
+            assert_ne!(
+                ui.get_terminal_search_status().as_str(),
+                "Search target ended"
+            );
+            while app.0.borrow_mut().take_command().is_some() {}
+        };
+
+        // 1. Cross-tab join: Tab 1 (k1) joins Tab 0 (k0) -> k1 is now Tab 0 pane 1.
+        assert!(move_browser_pane_to_tab(
+            &ui,
+            &shared,
+            BrowserPaneMoveSpec {
+                src_tab: 1,
+                src_pane: 0,
+                dst_tab: 0,
+                dst_pane: 0,
+                layout: PaneLayout::HSplit,
+                side: Side::After,
+            },
+        ));
+        assert_search_live(1);
+
+        // 2. C5 outer-edge re-split: re-split pane 1 (k1) onto Top edge of pane 0 (k0) -> k1 stays pane 1.
+        assert!(resplit_browser_pane_within_active_tab(
+            &ui,
+            &shared,
+            1,
+            0,
+            PaneLayout::VSplit,
+            Side::Before,
+        ));
+        assert_search_live(1);
+
+        // 3. Earlier sibling close: close pane 0 (k0) -> k1 shifts from pane 1 to pane 0.
+        close_session_view(&ui, &shared, k0);
+        assert_search_live(0);
+
+        // 4. Separate: open k2 in a split alongside k1, focus k1 (pane 0), open Find on k1,
+        // then separate k1 into a new tab -> k1 moves to new tab row_id, pane 0 with Find still live!
+        open_saved_connection_in_split(
+            &ui,
+            &shared,
+            ConnectionId::new(2903),
+            PaneLayout::HSplit,
+            Side::After,
+        );
+        let (req_k2, _) = app.0.borrow_mut().take_command().expect("open split k2");
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req_k2,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(2903),
+                generation: 1,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(2903)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        ui.invoke_pane_focused(0);
+        open_terminal_search(&ui, &shared);
+        assert_search_live(0);
+        assert!(move_browser_pane_to_new_tab(&ui, &shared, 0, 0));
+        assert_search_live(0);
+    }
+
+    #[test]
+    fn browser_pane_join_and_separate_repaint_sibling_terminal_cursors() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap.workspace.connections =
+            vec![test_ssh_conn(3001, "Alpha"), test_ssh_conn(3002, "Beta")];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+
+        let open_new = |conn_id: i64, sid: u64| {
+            open_saved_connection(
+                &ui,
+                &shared,
+                ConnectionId::new(conn_id),
+                OpenPlacement::NewTab,
+            );
+            let (req, _) = app.0.borrow_mut().take_command().expect("open");
+            let key = SessionKey {
+                id: SessionId(sid),
+                generation: 1,
+            };
+            assert!(handle_completion(
+                &ui,
+                &shared,
+                req,
+                &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: key.id,
+                    generation: key.generation,
+                    kind: ConnectionKind::Ssh,
+                    status: cm_core::application::ApplicationSessionStatus::Connected,
+                    saved_connection_id: Some(ConnectionId::new(conn_id)),
+                    rdp_resize_ready: false,
+                }))
+            ));
+            while app.0.borrow_mut().take_command().is_some() {}
+            present_terminal_surface(&ui, &shared, key, &snapshot("hi"));
+            key
+        };
+
+        let k0 = open_new(3001, 3001);
+        let k1 = open_new(3002, 3002);
+        // Active is Tab 1 (k1). Tab 0 (k0) is a background tab whose focused pane is k0.
+        let k0_rasters_before_join = *shared
+            .borrow()
+            .sessions
+            .terminal_raster_counts
+            .get(&k0)
+            .unwrap();
+
+        // Join active Tab 1 (k1) into background Tab 0 (k0): k0 loses focus in Tab 0
+        // and must repaint (solid -> hollow cursor) even though old_current was k1.
+        assert!(move_browser_pane_to_tab(
+            &ui,
+            &shared,
+            BrowserPaneMoveSpec {
+                src_tab: 1,
+                src_pane: 0,
+                dst_tab: 0,
+                dst_pane: 0,
+                layout: PaneLayout::HSplit,
+                side: Side::After,
+            },
+        ));
+        assert_eq!(current_key(&shared), Some(k1));
+        let k0_rasters_after_join = *shared
+            .borrow()
+            .sessions
+            .terminal_raster_counts
+            .get(&k0)
+            .unwrap();
+        assert_eq!(
+            k0_rasters_after_join,
+            k0_rasters_before_join + 1,
+            "destination tab's previously focused terminal pane must repaint unfocused cursor on join"
+        );
+
+        // Separate focused pane 1 (k1) to a new tab: k0 becomes focused pane 0 in Tab 0
+        // and must repaint (hollow -> solid cursor) even though old_current was k1.
+        assert!(move_browser_pane_to_new_tab(&ui, &shared, 0, 1));
+        assert_eq!(current_key(&shared), Some(k1));
+        let k0_rasters_after_sep = *shared
+            .borrow()
+            .sessions
+            .terminal_raster_counts
+            .get(&k0)
+            .unwrap();
+        assert_eq!(
+            k0_rasters_after_sep,
+            k0_rasters_after_join + 1,
+            "source tab's newly focused terminal pane must repaint focused cursor on separate"
+        );
+    }
+
+    #[test]
+    fn browser_lifecycle_boundaries_cancel_active_drags_even_with_same_active_tab_index() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap.workspace.connections =
+            vec![test_ssh_conn(3101, "Tab 0"), test_ssh_conn(3102, "Tab 1")];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+
+        let open_new = |conn_id: i64, sid: u64| {
+            open_saved_connection(
+                &ui,
+                &shared,
+                ConnectionId::new(conn_id),
+                OpenPlacement::NewTab,
+            );
+            let (req, _) = app.0.borrow_mut().take_command().expect("open");
+            let key = SessionKey {
+                id: SessionId(sid),
+                generation: 1,
+            };
+            assert!(handle_completion(
+                &ui,
+                &shared,
+                req,
+                &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: key.id,
+                    generation: key.generation,
+                    kind: ConnectionKind::Ssh,
+                    status: cm_core::application::ApplicationSessionStatus::Connected,
+                    saved_connection_id: Some(ConnectionId::new(conn_id)),
+                    rdp_resize_ready: false,
+                }))
+            ));
+            while app.0.borrow_mut().take_command().is_some() {}
+            key
+        };
+
+        let k0 = open_new(3101, 3101);
+        let k1 = open_new(3102, 3102);
+        select_session_tab(&ui, &shared, 0);
+        assert_eq!(ui.get_active_tab(), 0);
+
+        // 1. clear_browser_drop_overlay alone must NOT bump drop_drag_cancel_rev
+        // (so tree-to-session -> back-to-tree dragging keeps conn-tree reorder alive).
+        let rev0 = ui.get_drop_drag_cancel_rev();
+        clear_browser_drop_overlay(&ui, &shared);
+        assert_eq!(ui.get_drop_drag_cancel_rev(), rev0);
+
+        // 2. Closing Tab 0 shifts Tab 1 into active_tab == 0 (same numeric index)
+        // and MUST still bump drop_drag_cancel_rev via cancel-active-drags.
+        close_session_view(&ui, &shared, k0);
+        assert_eq!(ui.get_active_tab(), 0);
+        let rev1 = ui.get_drop_drag_cancel_rev();
+        assert!(rev1 > rev0, "close_session_view must cancel active drags");
+
+        // 3. open_home_view cancels active drags.
+        open_home_view(&ui, &shared);
+        let rev2 = ui.get_drop_drag_cancel_rev();
+        assert!(rev2 > rev1, "open_home_view must cancel active drags");
+
+        // 4. suspend_for_reconnect cancels active drags.
+        suspend_for_reconnect(&ui.as_weak(), &shared);
+        let rev3 = ui.get_drop_drag_cancel_rev();
+        assert!(
+            rev3 > rev2,
+            "suspend_for_reconnect must cancel active drags"
+        );
+
+        // 5. reconcile_bootstrap_roster cancels active drags.
+        reconcile_bootstrap_roster(
+            &ui,
+            &shared,
+            &[cm_core::application::SessionDto {
+                id: k1.id,
+                generation: k1.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3102)),
+                rdp_resize_ready: false,
+            }],
+        );
+        let rev4 = ui.get_drop_drag_cancel_rev();
+        assert!(
+            rev4 > rev3,
+            "reconcile_bootstrap_roster must cancel active drags"
         );
     }
 }
