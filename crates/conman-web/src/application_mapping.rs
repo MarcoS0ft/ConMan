@@ -373,12 +373,16 @@ pub(crate) fn connection(source: ConnectionDto) -> Result<Connection, MappingErr
             height: value.height,
             color_depth: value.color_depth,
         }),
-        ConnectionSettingsDto::Ssh(value) => ConnectionSettings::Ssh(SshSettings::new(
-            value.host,
-            value.port,
-            value.username,
-            ssh_auth(value.auth_method),
-        )),
+        ConnectionSettingsDto::Ssh(value) => ConnectionSettings::Ssh(
+            SshSettings::new(
+                value.host,
+                value.port,
+                value.username,
+                ssh_auth(value.auth_method),
+            )
+            .with_keepalive_secs(value.keepalive_secs.0)
+            .with_startup_command(value.startup_command.0),
+        ),
         ConnectionSettingsDto::Telnet(value) => ConnectionSettings::Telnet(TelnetSettings {
             host: value.host,
             port: value.port,
@@ -462,38 +466,47 @@ pub(crate) fn to_connection_dto(source: Connection) -> Result<ConnectionDto, Map
             height: value.height,
             color_depth: value.color_depth,
         }),
-        ConnectionSettings::Ssh(value) => Settings::Ssh(Ssh {
-            host: value.host,
-            port: value.port,
-            username: value.username,
-            auth_method: match value.auth_method {
-                SshAuthMethod::Password => Auth::Password {},
-                SshAuthMethod::Agent => Auth::Agent {},
-                SshAuthMethod::KeyboardInteractive => Auth::KeyboardInteractive {},
-                SshAuthMethod::PublicKey { key_ref } => {
-                    let account = key_ref.account();
-                    let (owner, id) = if let Some(rest) = account.strip_prefix("cred:") {
-                        (cm_web_protocol::SecretOwnerDto::Credential, rest)
-                    } else if let Some(rest) = account.strip_prefix("conn:") {
-                        (cm_web_protocol::SecretOwnerDto::Connection, rest)
-                    } else {
-                        return Err(MappingError::InvalidConnection);
-                    };
-                    let (id, suffix) = id.split_once(':').ok_or(MappingError::InvalidConnection)?;
-                    let id = id.parse().map_err(|_| MappingError::InvalidConnection)?;
-                    if suffix != "ssh-key" {
-                        return Err(MappingError::InvalidConnection);
+        ConnectionSettings::Ssh(mut value) => {
+            value.normalize();
+            value
+                .validate()
+                .map_err(|_| MappingError::InvalidConnection)?;
+            Settings::Ssh(Ssh {
+                host: value.host,
+                port: value.port,
+                username: value.username,
+                auth_method: match value.auth_method {
+                    SshAuthMethod::Password => Auth::Password {},
+                    SshAuthMethod::Agent => Auth::Agent {},
+                    SshAuthMethod::KeyboardInteractive => Auth::KeyboardInteractive {},
+                    SshAuthMethod::PublicKey { key_ref } => {
+                        let account = key_ref.account();
+                        let (owner, id) = if let Some(rest) = account.strip_prefix("cred:") {
+                            (cm_web_protocol::SecretOwnerDto::Credential, rest)
+                        } else if let Some(rest) = account.strip_prefix("conn:") {
+                            (cm_web_protocol::SecretOwnerDto::Connection, rest)
+                        } else {
+                            return Err(MappingError::InvalidConnection);
+                        };
+                        let (id, suffix) =
+                            id.split_once(':').ok_or(MappingError::InvalidConnection)?;
+                        let id = id.parse().map_err(|_| MappingError::InvalidConnection)?;
+                        if suffix != "ssh-key" {
+                            return Err(MappingError::InvalidConnection);
+                        }
+                        Auth::PublicKey {
+                            key_ref: CredentialRefDto {
+                                owner,
+                                entity_id: cm_web_protocol::DecimalI64(id),
+                                purpose: cm_web_protocol::SecretPurposeDto::SshKey,
+                            },
+                        }
                     }
-                    Auth::PublicKey {
-                        key_ref: CredentialRefDto {
-                            owner,
-                            entity_id: cm_web_protocol::DecimalI64(id),
-                            purpose: cm_web_protocol::SecretPurposeDto::SshKey,
-                        },
-                    }
-                }
-            },
-        }),
+                },
+                keepalive_secs: cm_web_protocol::RequiredNullable(value.keepalive_secs),
+                startup_command: cm_web_protocol::RequiredNullable(value.startup_command),
+            })
+        }
         ConnectionSettings::Telnet(value) => Settings::Telnet(Telnet {
             host: value.host,
             port: value.port,
@@ -742,6 +755,158 @@ mod tests {
             .unwrap();
             assert_eq!(mapped_ws.groups[0].color, color);
             assert_eq!(mapped_ws.connections[0].color, color);
+        }
+    }
+
+    #[test]
+    fn ssh_options_round_trip_normalize_and_validate_in_browser_mapping() {
+        use super::{connection, to_connection_dto};
+        use cm_core::{
+            Connection, ConnectionId, ConnectionKind, ConnectionSettings, SshAuthMethod,
+            SshSettings,
+        };
+        use cm_web_protocol::{
+            ConnectionDto, ConnectionKindDto, ConnectionSettingsDto, RequiredNullable,
+            SshAuthMethodDto, SshSettingsDto,
+        };
+
+        let max_cmd = "b".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES);
+        for (ka, cmd) in [
+            (None, None),
+            (
+                Some(SshSettings::KEEPALIVE_MIN_SECS),
+                Some("tmux attach".to_owned()),
+            ),
+            (Some(SshSettings::KEEPALIVE_MAX_SECS), Some(max_cmd.clone())),
+        ] {
+            let core_conn = Connection::new(
+                ConnectionId::new(10),
+                None,
+                "ssh-web".to_owned(),
+                ConnectionKind::Ssh,
+                ConnectionSettings::Ssh(
+                    SshSettings::new("ssh.example", 22, "ops", SshAuthMethod::Agent)
+                        .with_keepalive_secs(ka)
+                        .with_startup_command(cmd.clone()),
+                ),
+                None,
+                0,
+                1,
+                2,
+            )
+            .unwrap();
+            let wire = to_connection_dto(core_conn.clone()).unwrap();
+            let ConnectionSettingsDto::Ssh(wire_ssh) = &wire.settings else {
+                panic!("expected wire ssh");
+            };
+            assert_eq!(wire_ssh.keepalive_secs, RequiredNullable(ka));
+            assert_eq!(wire_ssh.startup_command, RequiredNullable(cmd.clone()));
+            assert_eq!(connection(wire).unwrap(), core_conn);
+        }
+
+        let make_wire =
+            |keepalive_secs: Option<u16>, startup_command: Option<String>| ConnectionDto {
+                id: DecimalI64(11),
+                group_id: RequiredNullable(None),
+                name: "ssh-wire".to_owned(),
+                kind: ConnectionKindDto::Ssh,
+                settings: ConnectionSettingsDto::Ssh(SshSettingsDto {
+                    host: "ssh.example".to_owned(),
+                    port: 22,
+                    username: "ops".to_owned(),
+                    auth_method: SshAuthMethodDto::Agent {},
+                    keepalive_secs: RequiredNullable(keepalive_secs),
+                    startup_command: RequiredNullable(startup_command),
+                }),
+                credential_source: RequiredNullable(None),
+                color: RequiredNullable(None),
+                sort: DecimalI64(0),
+                created_at: DecimalI64(0),
+                updated_at: DecimalI64(0),
+            };
+
+        // Empty startup_command normalizes to None on wire -> domain.
+        let normalized = connection(make_wire(Some(60), Some(String::new()))).unwrap();
+        let ConnectionSettings::Ssh(norm_ssh) = &normalized.settings else {
+            panic!("expected ssh");
+        };
+        assert_eq!(norm_ssh.keepalive_secs, Some(60));
+        assert_eq!(norm_ssh.startup_command, None);
+
+        // Out-of-range keepalive rejected in both directions.
+        for bad_ka in [0_u16, 9, 3601] {
+            assert_eq!(
+                connection(make_wire(Some(bad_ka), None)),
+                Err(MappingError::InvalidConnection)
+            );
+            let mut bad_core = Connection::new(
+                ConnectionId::new(12),
+                None,
+                "bad".to_owned(),
+                ConnectionKind::Ssh,
+                ConnectionSettings::Ssh(SshSettings::new(
+                    "ssh.example",
+                    22,
+                    "ops",
+                    SshAuthMethod::Agent,
+                )),
+                None,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+            if let ConnectionSettings::Ssh(ssh) = &mut bad_core.settings {
+                ssh.keepalive_secs = Some(bad_ka);
+            }
+            assert_eq!(
+                to_connection_dto(bad_core),
+                Err(MappingError::InvalidConnection)
+            );
+        }
+
+        // Over-limit and control/line-separator startup_command rejected in both directions.
+        let over_cmd = "a".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES + 1);
+        for bad_cmd in [
+            over_cmd.as_str(),
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            "a\tb",
+            "a\x1bb",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            assert_eq!(
+                connection(make_wire(Some(30), Some(bad_cmd.to_owned()))),
+                Err(MappingError::InvalidConnection),
+                "expected InvalidConnection from wire for {bad_cmd:?}"
+            );
+            let mut bad_core = Connection::new(
+                ConnectionId::new(13),
+                None,
+                "bad".to_owned(),
+                ConnectionKind::Ssh,
+                ConnectionSettings::Ssh(SshSettings::new(
+                    "ssh.example",
+                    22,
+                    "ops",
+                    SshAuthMethod::Agent,
+                )),
+                None,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+            if let ConnectionSettings::Ssh(ssh) = &mut bad_core.settings {
+                ssh.startup_command = Some(bad_cmd.to_owned());
+            }
+            assert_eq!(
+                to_connection_dto(bad_core),
+                Err(MappingError::InvalidConnection),
+                "expected InvalidConnection to wire for {bad_cmd:?}"
+            );
         }
     }
 }

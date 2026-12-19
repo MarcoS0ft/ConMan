@@ -204,12 +204,15 @@ impl Connection {
         group_id: Option<GroupId>,
         name: String,
         kind: ConnectionKind,
-        settings: ConnectionSettings,
+        mut settings: ConnectionSettings,
         credential_source: Option<CredentialSource>,
         sort: i64,
         created_at: i64,
         updated_at: i64,
     ) -> Result<Self, DomainError> {
+        if let ConnectionSettings::Ssh(ssh) = &mut settings {
+            ssh.normalize();
+        }
         let conn = Self {
             id,
             group_id,
@@ -244,13 +247,19 @@ impl Connection {
                 found,
             });
         }
-        if let ConnectionSettings::Telnet(settings) = &self.settings {
-            if settings.host.trim().is_empty() {
-                return Err(DomainError::TelnetHostEmpty);
+        match &self.settings {
+            ConnectionSettings::Ssh(settings) => {
+                settings.validate()?;
             }
-            if self.credential_source != Some(CredentialSource::Prompt) {
-                return Err(DomainError::TelnetCredentialSourceMustPrompt);
+            ConnectionSettings::Telnet(settings) => {
+                if settings.host.trim().is_empty() {
+                    return Err(DomainError::TelnetHostEmpty);
+                }
+                if self.credential_source != Some(CredentialSource::Prompt) {
+                    return Err(DomainError::TelnetCredentialSourceMustPrompt);
+                }
             }
+            ConnectionSettings::Rdp(_) | ConnectionSettings::Local(_) => {}
         }
         Ok(())
     }

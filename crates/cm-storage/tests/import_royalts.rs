@@ -124,7 +124,11 @@ fn royalts_fixture_round_trips_into_a_real_repo_and_keychain() {
         .find(|c| c.name == "no-port-ssh")
         .expect("port-defaulted ssh connection persisted");
     match &no_port_ssh.settings {
-        ConnectionSettings::Ssh(s) => assert_eq!(s.port, 22),
+        ConnectionSettings::Ssh(s) => {
+            assert_eq!(s.port, 22);
+            assert_eq!(s.keepalive_secs, None);
+            assert_eq!(s.startup_command, None);
+        }
         other => panic!("expected Ssh settings, got {other:?}"),
     }
 

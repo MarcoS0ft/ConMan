@@ -2492,15 +2492,26 @@ fn add_connection_settings(
             }
         }
         ConnectionSettings::Ssh(v) => {
-            add_string(total, &v.host)?;
-            add_string(total, &v.username)?;
-            match &v.auth_method {
+            let crate::SshSettings {
+                host,
+                port: _,
+                username,
+                auth_method,
+                keepalive_secs: _,
+                startup_command,
+            } = v;
+            add_string(total, host)?;
+            add_string(total, username)?;
+            match auth_method {
                 crate::SshAuthMethod::PublicKey { key_ref } => {
                     add_cap(total, key_ref.allocated_bytes())?
                 }
                 crate::SshAuthMethod::Password
                 | crate::SshAuthMethod::Agent
                 | crate::SshAuthMethod::KeyboardInteractive => {}
+            }
+            if let Some(cmd) = startup_command {
+                add_string(total, cmd)?;
             }
         }
         ConnectionSettings::Telnet(v) => add_string(total, &v.host)?,
@@ -4221,6 +4232,9 @@ mod tests {
         let host_bytes = host.capacity();
         let username = String::with_capacity(33);
         let username_bytes = username.capacity();
+        let mut startup_command = String::with_capacity(128);
+        startup_command.push_str("tmux attach");
+        let startup_bytes = startup_command.capacity();
         let name = String::with_capacity(41);
         let name_bytes = name.capacity();
         let key_ref = CredentialRef::new(CredentialId::new(5), CredentialPurpose::SshKey);
@@ -4230,12 +4244,16 @@ mod tests {
             None,
             name,
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(crate::SshSettings::new(
-                host,
-                22,
-                username,
-                crate::SshAuthMethod::PublicKey { key_ref },
-            )),
+            ConnectionSettings::Ssh(
+                crate::SshSettings::new(
+                    host,
+                    22,
+                    username,
+                    crate::SshAuthMethod::PublicKey { key_ref },
+                )
+                .with_keepalive_secs(Some(60))
+                .with_startup_command(Some(startup_command)),
+            ),
             None,
             0,
             0,
@@ -4258,6 +4276,7 @@ mod tests {
             + name_bytes
             + host_bytes
             + username_bytes
+            + startup_bytes
             + ref_bytes
             + secret_bytes;
         assert_eq!(command_capacity(&command).unwrap(), expected);

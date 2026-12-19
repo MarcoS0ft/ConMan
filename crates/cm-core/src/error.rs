@@ -60,4 +60,10 @@ pub enum DomainError {
     TelnetHostEmpty,
     #[error("Telnet connections must use CredentialSource::Prompt")]
     TelnetCredentialSourceMustPrompt,
+    #[error("SSH keepalive interval ({value}s) must be between {min} and {max} seconds")]
+    SshKeepaliveOutOfRange { value: u16, min: u16, max: u16 },
+    #[error("SSH startup command exceeds maximum length of {max} bytes ({len} bytes)")]
+    SshStartupCommandTooLong { len: usize, max: usize },
+    #[error("SSH startup command must be a single line without control characters")]
+    SshStartupCommandInvalidChars,
 }

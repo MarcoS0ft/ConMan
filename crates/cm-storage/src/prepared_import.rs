@@ -944,7 +944,9 @@ fn connection_string_capacity(c: &Connection) -> usize {
                 + s.username.as_ref().map_or(0, String::capacity)
         }
         ConnectionSettings::Ssh(s) => {
-            total += s.host.capacity() + s.username.capacity();
+            total += s.host.capacity()
+                + s.username.capacity()
+                + s.startup_command.as_ref().map_or(0, String::capacity);
             if let SshAuthMethod::PublicKey { key_ref } = &s.auth_method {
                 total += key_ref.allocated_bytes();
             }
@@ -1149,6 +1151,10 @@ struct StrictSsh {
     port: u16,
     username: String,
     auth_method: StrictSshAuth,
+    #[serde(default)]
+    keepalive_secs: Option<u16>,
+    #[serde(default)]
+    startup_command: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1225,22 +1231,27 @@ impl TryFrom<StrictConnection> for Connection {
                 height: s.height,
                 color_depth: s.color_depth,
             }),
-            StrictSettings::Ssh(s) => ConnectionSettings::Ssh(SshSettings::new(
-                s.host,
-                s.port,
-                s.username,
-                match s.auth_method {
-                    StrictSshAuth::Password => SshAuthMethod::Password,
-                    StrictSshAuth::Agent => SshAuthMethod::Agent,
-                    StrictSshAuth::PublicKey { key_ref } => {
-                        let id = parse_credential_ref(key_ref.account.as_str(), &key_ref.service)
-                            .map_err(|_| "invalid credential reference")?;
-                        SshAuthMethod::PublicKey {
-                            key_ref: CredentialRef::new(id, CredentialPurpose::SshKey),
+            StrictSettings::Ssh(s) => ConnectionSettings::Ssh(
+                SshSettings::new(
+                    s.host,
+                    s.port,
+                    s.username,
+                    match s.auth_method {
+                        StrictSshAuth::Password => SshAuthMethod::Password,
+                        StrictSshAuth::Agent => SshAuthMethod::Agent,
+                        StrictSshAuth::PublicKey { key_ref } => {
+                            let id =
+                                parse_credential_ref(key_ref.account.as_str(), &key_ref.service)
+                                    .map_err(|_| "invalid credential reference")?;
+                            SshAuthMethod::PublicKey {
+                                key_ref: CredentialRef::new(id, CredentialPurpose::SshKey),
+                            }
                         }
-                    }
-                },
-            )),
+                    },
+                )
+                .with_keepalive_secs(s.keepalive_secs)
+                .with_startup_command(s.startup_command),
+            ),
             StrictSettings::Telnet(s) => ConnectionSettings::Telnet(TelnetSettings {
                 host: s.host,
                 port: s.port,
@@ -2501,5 +2512,195 @@ mod tests {
 
         invalid(parse(json.replace("\"red\"", "\"chartreuse\"")));
         invalid(parse(json.replace("\"blue\"", "\"neon\"")));
+    }
+
+    #[test]
+    fn prepared_import_validates_normalizes_and_round_trips_ssh_options() {
+        use crate::SqliteRepository;
+        use cm_core::ConnectionRepository as _;
+
+        let max_cmd = "m".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES);
+        let json = serde_json::json!({
+            "conman_export_version": 1,
+            "exported_at": 100,
+            "credential_folders": [],
+            "credentials": [],
+            "groups": [],
+            "connections": [
+                {
+                    "id": 1,
+                    "group_id": null,
+                    "name": "ssh-min",
+                    "kind": "ssh",
+                    "settings": {
+                        "ssh": {
+                            "host": "min.example",
+                            "port": 22,
+                            "username": "ops",
+                            "auth_method": { "method": "agent" },
+                            "keepalive_secs": 10,
+                            "startup_command": "tmux attach"
+                        }
+                    },
+                    "credential_source": null,
+                    "sort": 0,
+                    "created_at": 0,
+                    "updated_at": 0
+                },
+                {
+                    "id": 2,
+                    "group_id": null,
+                    "name": "ssh-max",
+                    "kind": "ssh",
+                    "settings": {
+                        "ssh": {
+                            "host": "max.example",
+                            "port": 22,
+                            "username": "ops",
+                            "auth_method": { "method": "password" },
+                            "keepalive_secs": 3600,
+                            "startup_command": max_cmd
+                        }
+                    },
+                    "credential_source": null,
+                    "sort": 1,
+                    "created_at": 0,
+                    "updated_at": 0
+                },
+                {
+                    "id": 3,
+                    "group_id": null,
+                    "name": "ssh-omitted",
+                    "kind": "ssh",
+                    "settings": {
+                        "ssh": {
+                            "host": "old.example",
+                            "port": 22,
+                            "username": "ops",
+                            "auth_method": { "method": "agent" }
+                        }
+                    },
+                    "credential_source": null,
+                    "sort": 2,
+                    "created_at": 0,
+                    "updated_at": 0
+                },
+                {
+                    "id": 4,
+                    "group_id": null,
+                    "name": "ssh-empty",
+                    "kind": "ssh",
+                    "settings": {
+                        "ssh": {
+                            "host": "empty.example",
+                            "port": 22,
+                            "username": "ops",
+                            "auth_method": { "method": "agent" },
+                            "keepalive_secs": null,
+                            "startup_command": ""
+                        }
+                    },
+                    "credential_source": null,
+                    "sort": 3,
+                    "created_at": 0,
+                    "updated_at": 0
+                }
+            ]
+        })
+        .to_string();
+
+        let prepared = parse(json).expect("valid ssh options import prepares");
+        let repo = SqliteRepository::open_in_memory().expect("open repo");
+        let stats = commit_prepared_import(prepared, &repo, None).expect("commit prepared import");
+        assert_eq!(stats.connections_imported, 4);
+
+        let conns = repo.list_connections().expect("list connections");
+        let get_ssh = |name: &str| {
+            let conn = conns.iter().find(|c| c.name == name).unwrap();
+            let ConnectionSettings::Ssh(s) = &conn.settings else {
+                panic!("expected ssh");
+            };
+            s.clone()
+        };
+
+        let s_min = get_ssh("ssh-min");
+        assert_eq!(s_min.keepalive_secs, Some(10));
+        assert_eq!(s_min.startup_command.as_deref(), Some("tmux attach"));
+
+        let s_max = get_ssh("ssh-max");
+        assert_eq!(s_max.keepalive_secs, Some(3600));
+        assert_eq!(s_max.startup_command.as_deref(), Some(max_cmd.as_str()));
+
+        let s_omitted = get_ssh("ssh-omitted");
+        assert_eq!(s_omitted.keepalive_secs, None);
+        assert_eq!(s_omitted.startup_command, None);
+
+        let s_empty = get_ssh("ssh-empty");
+        assert_eq!(s_empty.keepalive_secs, None);
+        assert_eq!(s_empty.startup_command, None);
+
+        // Strict rejections on StrictSsh.
+        let make_single = |ssh_obj: serde_json::Value| {
+            serde_json::json!({
+                "conman_export_version": 1,
+                "exported_at": 100,
+                "credential_folders": [],
+                "credentials": [],
+                "groups": [],
+                "connections": [{
+                    "id": 1,
+                    "group_id": null,
+                    "name": "bad-ssh",
+                    "kind": "ssh",
+                    "settings": { "ssh": ssh_obj },
+                    "credential_source": null,
+                    "sort": 0,
+                    "created_at": 0,
+                    "updated_at": 0
+                }]
+            })
+            .to_string()
+        };
+
+        // Unknown field on StrictSsh rejected (deny_unknown_fields preserved).
+        invalid(parse(make_single(serde_json::json!({
+            "host": "h",
+            "port": 22,
+            "username": "u",
+            "auth_method": { "method": "agent" },
+            "extra": true
+        }))));
+
+        // Out-of-range keepalive rejected.
+        for bad_ka in [0_u16, 9, 3601] {
+            invalid(parse(make_single(serde_json::json!({
+                "host": "h",
+                "port": 22,
+                "username": "u",
+                "auth_method": { "method": "agent" },
+                "keepalive_secs": bad_ka
+            }))));
+        }
+
+        // Over-limit and control/line-separator startup_command rejected.
+        let over_cmd = "a".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES + 1);
+        for bad_cmd in [
+            over_cmd.as_str(),
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            "a\tb",
+            "a\x1bb",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            invalid(parse(make_single(serde_json::json!({
+                "host": "h",
+                "port": 22,
+                "username": "u",
+                "auth_method": { "method": "agent" },
+                "startup_command": bad_cmd
+            }))));
+        }
     }
 }

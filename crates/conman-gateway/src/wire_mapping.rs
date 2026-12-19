@@ -742,19 +742,23 @@ fn map_connection(value: ConnectionDto) -> Result<Connection, MappingError> {
             height: value.height,
             color_depth: value.color_depth,
         }),
-        ConnectionSettingsDto::Ssh(value) => ConnectionSettings::Ssh(SshSettings::new(
-            value.host,
-            value.port,
-            value.username,
-            match value.auth_method {
-                SshAuthMethodDto::Password {} => SshAuthMethod::Password,
-                SshAuthMethodDto::Agent {} => SshAuthMethod::Agent,
-                SshAuthMethodDto::KeyboardInteractive {} => SshAuthMethod::KeyboardInteractive,
-                SshAuthMethodDto::PublicKey { key_ref } => SshAuthMethod::PublicKey {
-                    key_ref: map_credential_ref(key_ref)?,
+        ConnectionSettingsDto::Ssh(value) => ConnectionSettings::Ssh(
+            SshSettings::new(
+                value.host,
+                value.port,
+                value.username,
+                match value.auth_method {
+                    SshAuthMethodDto::Password {} => SshAuthMethod::Password,
+                    SshAuthMethodDto::Agent {} => SshAuthMethod::Agent,
+                    SshAuthMethodDto::KeyboardInteractive {} => SshAuthMethod::KeyboardInteractive,
+                    SshAuthMethodDto::PublicKey { key_ref } => SshAuthMethod::PublicKey {
+                        key_ref: map_credential_ref(key_ref)?,
+                    },
                 },
-            },
-        )),
+            )
+            .with_keepalive_secs(value.keepalive_secs.0)
+            .with_startup_command(value.startup_command.0),
+        ),
         ConnectionSettingsDto::Telnet(value) => ConnectionSettings::Telnet(TelnetSettings {
             host: value.host,
             port: value.port,
@@ -1575,19 +1579,29 @@ fn map_connection_to_wire(value: Connection) -> Result<ConnectionDto, MappingErr
                 color_depth: value.color_depth,
             })
         }
-        ConnectionSettings::Ssh(value) => ConnectionSettingsDto::Ssh(SshSettingsDto {
-            host: value.host,
-            port: value.port,
-            username: value.username,
-            auth_method: match value.auth_method {
-                SshAuthMethod::Password => SshAuthMethodDto::Password {},
-                SshAuthMethod::Agent => SshAuthMethodDto::Agent {},
-                SshAuthMethod::KeyboardInteractive => SshAuthMethodDto::KeyboardInteractive {},
-                SshAuthMethod::PublicKey { key_ref } => SshAuthMethodDto::PublicKey {
-                    key_ref: credential_ref_to_wire(&key_ref)?,
+        ConnectionSettings::Ssh(mut value) => {
+            value.normalize();
+            value.validate().map_err(|_| {
+                MappingError::Application(AppError::Validation {
+                    field: AppField::Settings,
+                })
+            })?;
+            ConnectionSettingsDto::Ssh(SshSettingsDto {
+                host: value.host,
+                port: value.port,
+                username: value.username,
+                auth_method: match value.auth_method {
+                    SshAuthMethod::Password => SshAuthMethodDto::Password {},
+                    SshAuthMethod::Agent => SshAuthMethodDto::Agent {},
+                    SshAuthMethod::KeyboardInteractive => SshAuthMethodDto::KeyboardInteractive {},
+                    SshAuthMethod::PublicKey { key_ref } => SshAuthMethodDto::PublicKey {
+                        key_ref: credential_ref_to_wire(&key_ref)?,
+                    },
                 },
-            },
-        }),
+                keepalive_secs: RequiredNullable(value.keepalive_secs),
+                startup_command: RequiredNullable(value.startup_command),
+            })
+        }
         ConnectionSettings::Telnet(value) => {
             ConnectionSettingsDto::Telnet(cm_web_protocol::TelnetSettingsDto {
                 host: value.host,
@@ -3066,6 +3080,8 @@ mod tests {
                         port: 22,
                         username: "operator".to_string(),
                         auth_method: SshAuthMethodDto::Agent {},
+                        keepalive_secs: RequiredNullable(None),
+                        startup_command: RequiredNullable(None),
                     }),
                     credential_source: RequiredNullable(None),
                     color: RequiredNullable(None),
@@ -3108,6 +3124,8 @@ mod tests {
                         port: 22,
                         username: "settings-user".to_owned(),
                         auth_method: SshAuthMethodDto::KeyboardInteractive {},
+                        keepalive_secs: RequiredNullable(None),
+                        startup_command: RequiredNullable(None),
                     }),
                     credential_source: RequiredNullable(Some(CredentialSourceDto::Prompt)),
                     color: RequiredNullable(None),
@@ -3837,5 +3855,172 @@ mod tests {
                 RequiredNullable(None)
             );
         }
+    }
+
+    #[test]
+    fn ssh_options_round_trip_normalize_and_validate_in_gateway_wire_mapping() {
+        assert_eq!(
+            SshSettingsDto::KEEPALIVE_MIN_SECS,
+            SshSettings::KEEPALIVE_MIN_SECS
+        );
+        assert_eq!(
+            SshSettingsDto::KEEPALIVE_MAX_SECS,
+            SshSettings::KEEPALIVE_MAX_SECS
+        );
+        assert_eq!(
+            SshSettingsDto::STARTUP_COMMAND_MAX_BYTES,
+            SshSettings::STARTUP_COMMAND_MAX_BYTES
+        );
+
+        let make_cmd = |keepalive_secs: Option<u16>, startup_command: Option<String>| {
+            envelope(CommandDto::Mutate {
+                operation: cm_web_protocol::WorkspaceMutationDto::UpsertConnection {
+                    value: ConnectionDto {
+                        id: DecimalI64(0),
+                        group_id: RequiredNullable(None),
+                        name: "ssh-opts".to_owned(),
+                        kind: ConnectionKindDto::Ssh,
+                        settings: ConnectionSettingsDto::Ssh(SshSettingsDto {
+                            host: "ssh.example".to_owned(),
+                            port: 22,
+                            username: "ops".to_owned(),
+                            auth_method: SshAuthMethodDto::Agent {},
+                            keepalive_secs: RequiredNullable(keepalive_secs),
+                            startup_command: RequiredNullable(startup_command),
+                        }),
+                        credential_source: RequiredNullable(None),
+                        color: RequiredNullable(None),
+                        sort: DecimalI64(0),
+                        created_at: DecimalI64(0),
+                        updated_at: DecimalI64(0),
+                    },
+                    secret_intent: InlineSecretIntentDto::Keep {},
+                },
+            })
+        };
+
+        // 1. Valid boundaries + empty -> None normalization on inbound command mapping.
+        let max_cmd = "k".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES);
+        for (ka, cmd, expected_cmd) in [
+            (None, None, None),
+            (Some(10), Some(String::new()), None),
+            (Some(3600), Some(max_cmd.clone()), Some(max_cmd.clone())),
+        ] {
+            let mapped = map_command(
+                make_cmd(ka, cmd),
+                context(ControlStateDto::ControlledByThisBrowser),
+            )
+            .expect("valid ssh options map cleanly");
+            let AppCommand::Mutate {
+                operation: WorkspaceMutation::UpsertConnection { value, .. },
+                ..
+            } = mapped.command
+            else {
+                panic!("expected UpsertConnection");
+            };
+            let ConnectionSettings::Ssh(ssh) = &value.settings else {
+                panic!("expected ssh settings");
+            };
+            assert_eq!(ssh.keepalive_secs, ka);
+            assert_eq!(ssh.startup_command, expected_cmd);
+
+            // Round-trip outbound via Workspace snapshot transfer.
+            let mapped_result = map_result(
+                AppResult::Workspace(WorkspaceDto {
+                    revision: WorkspaceRevision(5),
+                    connections: vec![value],
+                    groups: Vec::new(),
+                    credentials: Vec::new(),
+                    credential_folders: Vec::new(),
+                    recovery_required: Vec::new().into_boxed_slice(),
+                }),
+                ResultContext {
+                    transfer_id: Some(uuid(77)),
+                    ..result_context(None)
+                },
+            )
+            .expect("workspace transfer maps cleanly");
+            let MappedResult::WorkspaceTransfer { payload, .. } = mapped_result else {
+                panic!("expected WorkspaceTransfer");
+            };
+            let decoded: WorkspaceSnapshotPayload = serde_json::from_slice(&payload).unwrap();
+            let ConnectionSettingsDto::Ssh(wire_ssh) = &decoded.workspace.connections[0].settings
+            else {
+                panic!("expected wire ssh settings");
+            };
+            assert_eq!(wire_ssh.keepalive_secs, RequiredNullable(ka));
+            assert_eq!(wire_ssh.startup_command, RequiredNullable(expected_cmd));
+        }
+
+        // 2. Inbound invalid keepalive and startup_command rejected.
+        for bad_ka in [0_u16, 9, 3601] {
+            assert!(
+                map_command(
+                    make_cmd(Some(bad_ka), None),
+                    context(ControlStateDto::ControlledByThisBrowser),
+                )
+                .is_err(),
+                "expected error for keepalive {bad_ka}"
+            );
+        }
+        let over_cmd = "a".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES + 1);
+        for bad_cmd in [
+            over_cmd.as_str(),
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            "a\tb",
+            "a\x1bb",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            assert!(
+                map_command(
+                    make_cmd(Some(30), Some(bad_cmd.to_owned())),
+                    context(ControlStateDto::ControlledByThisBrowser),
+                )
+                .is_err(),
+                "expected error for startup_command {bad_cmd:?}"
+            );
+        }
+
+        // 3. Outbound invalid domain SSH settings also rejected (and empty normalized).
+        let mut bad_conn = Connection::new(
+            ConnectionId::new(1),
+            None,
+            "bad-outbound".to_owned(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings::new(
+                "ssh.example",
+                22,
+                "ops",
+                SshAuthMethod::Agent,
+            )),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        if let ConnectionSettings::Ssh(ssh) = &mut bad_conn.settings {
+            ssh.keepalive_secs = Some(9);
+        }
+        assert!(
+            map_result(
+                AppResult::Workspace(WorkspaceDto {
+                    revision: WorkspaceRevision(6),
+                    connections: vec![bad_conn],
+                    groups: Vec::new(),
+                    credentials: Vec::new(),
+                    credential_folders: Vec::new(),
+                    recovery_required: Vec::new().into_boxed_slice(),
+                }),
+                ResultContext {
+                    transfer_id: Some(uuid(78)),
+                    ..result_context(None)
+                },
+            )
+            .is_err()
+        );
     }
 }

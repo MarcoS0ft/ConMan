@@ -1074,3 +1074,170 @@ fn effective_color_precedence_nesting_and_cycle_safety() {
         Some(ColorLabel::Yellow)
     );
 }
+
+#[test]
+fn ssh_options_constants_o1_serde_and_normalization() {
+    assert_eq!(SshSettings::KEEPALIVE_MIN_SECS, 10);
+    assert_eq!(SshSettings::KEEPALIVE_MAX_SECS, 3600);
+    assert_eq!(SshSettings::STARTUP_COMMAND_MAX_BYTES, 1024);
+
+    let plain = SshSettings::new("ssh.example", 22, "ops", SshAuthMethod::Password);
+    assert_eq!(plain.keepalive_secs, None);
+    assert_eq!(plain.startup_command, None);
+
+    // O1: unset optional fields are omitted from JSON.
+    let plain_json = serde_json::to_string(&plain).unwrap();
+    assert!(!plain_json.contains("keepalive_secs"));
+    assert!(!plain_json.contains("startup_command"));
+    assert_eq!(
+        serde_json::from_str::<SshSettings>(&plain_json).unwrap(),
+        plain
+    );
+
+    // Explicit null and empty startup_command normalize to None.
+    let with_nulls = r#"{"host":"ssh.example","port":22,"username":"ops","auth_method":{"method":"password"},"keepalive_secs":null,"startup_command":null}"#;
+    assert_eq!(
+        serde_json::from_str::<SshSettings>(with_nulls).unwrap(),
+        plain
+    );
+    let with_empty = r#"{"host":"ssh.example","port":22,"username":"ops","auth_method":{"method":"password"},"startup_command":""}"#;
+    assert_eq!(
+        serde_json::from_str::<SshSettings>(with_empty).unwrap(),
+        plain
+    );
+
+    // Builder and Connection::new normalize Some("") -> None.
+    let via_builder = SshSettings::new("ssh.example", 22, "ops", SshAuthMethod::Password)
+        .with_startup_command(Some(String::new()));
+    assert_eq!(via_builder.startup_command, None);
+
+    let mut manual = SshSettings::new("ssh.example", 22, "ops", SshAuthMethod::Password);
+    manual.startup_command = Some(String::new());
+    let conn = Connection::new(
+        ConnectionId::new(1),
+        None,
+        "ssh-empty".to_string(),
+        ConnectionKind::Ssh,
+        ConnectionSettings::Ssh(manual),
+        None,
+        0,
+        0,
+        0,
+    )
+    .expect("empty startup_command normalizes to None");
+    let ConnectionSettings::Ssh(stored) = &conn.settings else {
+        panic!("expected ssh settings");
+    };
+    assert_eq!(stored.startup_command, None);
+
+    // Set values round-trip cleanly.
+    let configured = SshSettings::new("ssh.example", 22, "ops", SshAuthMethod::Agent)
+        .with_keepalive_secs(Some(30))
+        .with_startup_command(Some("tmux attach -t main || tmux new -s main".to_owned()));
+    let configured_json = serde_json::to_string(&configured).unwrap();
+    assert!(configured_json.contains("\"keepalive_secs\":30"));
+    assert!(
+        configured_json.contains("\"startup_command\":\"tmux attach -t main || tmux new -s main\"")
+    );
+    assert_eq!(
+        serde_json::from_str::<SshSettings>(&configured_json).unwrap(),
+        configured
+    );
+}
+
+#[test]
+fn ssh_options_validation_boundaries_and_rejections() {
+    let make_ssh = |keepalive_secs: Option<u16>, startup_command: Option<String>| {
+        let mut ssh = SshSettings::new("ssh.example", 22, "ops", SshAuthMethod::Password);
+        ssh.keepalive_secs = keepalive_secs;
+        ssh.startup_command = startup_command;
+        Connection::new(
+            ConnectionId::new(1),
+            None,
+            "ssh".to_string(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(ssh),
+            None,
+            0,
+            0,
+            0,
+        )
+    };
+
+    // Valid boundaries: None, min (10), max (3600), empty -> None, 1024 B command.
+    assert!(make_ssh(None, None).is_ok());
+    assert!(make_ssh(Some(SshSettings::KEEPALIVE_MIN_SECS), None).is_ok());
+    assert!(make_ssh(Some(SshSettings::KEEPALIVE_MAX_SECS), None).is_ok());
+    assert!(make_ssh(Some(60), Some(String::new())).is_ok());
+    let max_cmd = "a".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES);
+    let max_conn = make_ssh(Some(10), Some(max_cmd.clone())).expect("1024 B command valid");
+    assert_eq!(
+        match &max_conn.settings {
+            ConnectionSettings::Ssh(s) => s.startup_command.as_deref(),
+            _ => None,
+        },
+        Some(max_cmd.as_str())
+    );
+
+    // Out-of-range keepalive rejected.
+    for bad_ka in [0_u16, 1, 9, 3601, u16::MAX] {
+        let err = make_ssh(Some(bad_ka), None).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DomainError::SshKeepaliveOutOfRange {
+                    value,
+                    min: SshSettings::KEEPALIVE_MIN_SECS,
+                    max: SshSettings::KEEPALIVE_MAX_SECS,
+                } if value == bad_ka
+            ),
+            "expected SshKeepaliveOutOfRange for {bad_ka}, got {err:?}"
+        );
+    }
+
+    // Over-limit startup_command rejected (never truncated).
+    let over_cmd = "a".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES + 1);
+    let err = make_ssh(None, Some(over_cmd)).unwrap_err();
+    assert!(matches!(
+        err,
+        DomainError::SshStartupCommandTooLong {
+            len: 1025,
+            max: SshSettings::STARTUP_COMMAND_MAX_BYTES,
+        }
+    ));
+
+    // Control characters and line separators rejected.
+    for bad_cmd in [
+        "echo hi\necho bye",
+        "echo hi\recho bye",
+        "echo hi\0bye",
+        "echo\thi",
+        "echo \x1b[31mred",
+        "echo \x7f",
+        "echo \u{0085}next",
+        "echo \u{2028}line",
+        "echo \u{2029}para",
+    ] {
+        let err = make_ssh(None, Some(bad_cmd.to_owned())).unwrap_err();
+        assert!(
+            matches!(err, DomainError::SshStartupCommandInvalidChars),
+            "expected SshStartupCommandInvalidChars for {bad_cmd:?}, got {err:?}"
+        );
+    }
+
+    // sanitize_from_storage fails soft for out-of-range keepalive and empty command.
+    for bad_ka in [0_u16, 5, 9, 3601, 9999] {
+        let mut ssh = SshSettings::new("ssh.example", 22, "ops", SshAuthMethod::Password);
+        ssh.keepalive_secs = Some(bad_ka);
+        ssh.startup_command = Some(String::new());
+        ssh.sanitize_from_storage();
+        assert_eq!(ssh.keepalive_secs, None);
+        assert_eq!(ssh.startup_command, None);
+    }
+    let mut valid_ssh = SshSettings::new("ssh.example", 22, "ops", SshAuthMethod::Password)
+        .with_keepalive_secs(Some(45))
+        .with_startup_command(Some("ls -la".to_owned()));
+    valid_ssh.sanitize_from_storage();
+    assert_eq!(valid_ssh.keepalive_secs, Some(45));
+    assert_eq!(valid_ssh.startup_command.as_deref(), Some("ls -la"));
+}

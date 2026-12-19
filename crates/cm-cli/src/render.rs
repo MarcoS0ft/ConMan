@@ -87,7 +87,7 @@ fn render_table(payload: Payload) -> Result<String, CliError> {
     match payload {
         Payload::Connections(rows) => connections_table(&rows),
         Payload::Connection(connection) => {
-            let row = ConnectionRow::from(&connection);
+            let row = ConnectionRow::from(connection.as_ref());
             key_value_table(&[
                 ("ID", row.id.to_string()),
                 ("Name", row.name),
@@ -331,7 +331,7 @@ mod tests {
         .with_color(Some(ColorLabel::Teal));
 
         let table = render(
-            Execution::new(Payload::Connection(colored.clone())),
+            Execution::new(Payload::Connection(Box::new(colored.clone()))),
             OutputFormat::Table,
         )
         .unwrap();
@@ -342,7 +342,7 @@ mod tests {
         );
 
         let json = render(
-            Execution::new(Payload::Connection(colored)),
+            Execution::new(Payload::Connection(Box::new(colored))),
             OutputFormat::Json,
         )
         .unwrap();
@@ -362,7 +362,7 @@ mod tests {
         )
         .unwrap();
         let plain_table = render(
-            Execution::new(Payload::Connection(uncolored.clone())),
+            Execution::new(Payload::Connection(Box::new(uncolored.clone()))),
             OutputFormat::Table,
         )
         .unwrap();
@@ -372,11 +372,82 @@ mod tests {
             plain_table.stdout
         );
         let plain_json = render(
-            Execution::new(Payload::Connection(uncolored)),
+            Execution::new(Payload::Connection(Box::new(uncolored))),
             OutputFormat::Json,
         )
         .unwrap();
         let parsed_plain: serde_json::Value = serde_json::from_str(&plain_json.stdout).unwrap();
         assert!(parsed_plain.get("color").is_none());
+    }
+
+    #[test]
+    fn connections_show_json_includes_ssh_options_when_set_and_omits_when_none() {
+        use cm_core::{
+            Connection, ConnectionId, ConnectionKind, ConnectionSettings, SshAuthMethod,
+            SshSettings,
+        };
+
+        let configured = Connection::new(
+            ConnectionId::new(100),
+            None,
+            "ssh-configured".to_owned(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(
+                SshSettings::new("10.0.0.10", 22, "ops", SshAuthMethod::Agent)
+                    .with_keepalive_secs(Some(60))
+                    .with_startup_command(Some("tmux attach".to_owned())),
+            ),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let json = render(
+            Execution::new(Payload::Connection(Box::new(configured.clone()))),
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+        let ssh = &parsed["settings"]["ssh"];
+        assert_eq!(ssh["keepalive_secs"], serde_json::json!(60));
+        assert_eq!(ssh["startup_command"], serde_json::json!("tmux attach"));
+
+        // Table view stays unchanged (no keepalive/startup rows added).
+        let table = render(
+            Execution::new(Payload::Connection(Box::new(configured))),
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert!(!table.stdout.contains("tmux attach"));
+        assert!(!table.stdout.contains("keepalive"));
+
+        let plain = Connection::new(
+            ConnectionId::new(101),
+            None,
+            "ssh-plain".to_owned(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings::new(
+                "10.0.0.11",
+                22,
+                "ops",
+                SshAuthMethod::Agent,
+            )),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        let plain_json = render(
+            Execution::new(Payload::Connection(Box::new(plain))),
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let parsed_plain: serde_json::Value = serde_json::from_str(&plain_json.stdout).unwrap();
+        let plain_ssh = &parsed_plain["settings"]["ssh"];
+        assert!(plain_ssh.get("keepalive_secs").is_none());
+        assert!(plain_ssh.get("startup_command").is_none());
     }
 }

@@ -132,7 +132,7 @@ fn dispatch_connections(
                 .get_connection(ConnectionId::new(id))
                 .map_err(|error| CliError::Storage(error.to_string()))?
                 .ok_or(CliError::NotFound(id))?;
-            Ok(Execution::new(Payload::Connection(connection)))
+            Ok(Execution::new(Payload::Connection(Box::new(connection))))
         }
         ConnectionsCommand::Import {
             source,

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::credential::CredentialRef;
+use crate::error::DomainError;
 use crate::kind::ConnectionKind;
 
 /// Kind-specific connection settings. Exactly one variant per
@@ -94,11 +95,38 @@ pub struct SshSettings {
     pub port: u16,
     pub username: String,
     pub auth_method: SshAuthMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_startup_command",
+        skip_serializing_if = "is_none_or_empty"
+    )]
+    pub startup_command: Option<String>,
+}
+
+fn deserialize_optional_startup_command<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(SshSettings::normalize_startup_command(
+        Option::<String>::deserialize(deserializer)?,
+    ))
+}
+
+fn is_none_or_empty(value: &Option<String>) -> bool {
+    value.as_deref().is_none_or(str::is_empty)
 }
 
 impl SshSettings {
     /// Default SSH port.
     pub const DEFAULT_PORT: u16 = 22;
+    /// Minimum allowed SSH keepalive interval in seconds.
+    pub const KEEPALIVE_MIN_SECS: u16 = 10;
+    /// Maximum allowed SSH keepalive interval in seconds.
+    pub const KEEPALIVE_MAX_SECS: u16 = 3600;
+    /// Maximum allowed SSH startup command length in UTF-8 bytes.
+    pub const STARTUP_COMMAND_MAX_BYTES: usize = 1024;
 
     /// Construct SSH settings with default (unset) optional fields.
     #[must_use]
@@ -113,7 +141,88 @@ impl SshSettings {
             port,
             username: username.into(),
             auth_method,
+            keepalive_secs: None,
+            startup_command: None,
         }
+    }
+
+    /// Sets the optional keepalive interval in seconds.
+    #[must_use]
+    pub fn with_keepalive_secs(mut self, keepalive_secs: Option<u16>) -> Self {
+        self.keepalive_secs = keepalive_secs;
+        self
+    }
+
+    /// Sets the optional startup command, normalizing an empty string to `None`.
+    #[must_use]
+    pub fn with_startup_command(mut self, startup_command: Option<String>) -> Self {
+        self.startup_command = Self::normalize_startup_command(startup_command);
+        self
+    }
+
+    /// Normalizes an optional startup command: `Some("")` becomes `None`.
+    #[must_use]
+    pub fn normalize_startup_command(startup_command: Option<String>) -> Option<String> {
+        startup_command.filter(|cmd| !cmd.is_empty())
+    }
+
+    /// Validates an optional keepalive interval against
+    /// [`Self::KEEPALIVE_MIN_SECS`]..=[`Self::KEEPALIVE_MAX_SECS`].
+    pub fn validate_keepalive_secs(keepalive_secs: Option<u16>) -> Result<(), DomainError> {
+        if let Some(value) = keepalive_secs
+            && !(Self::KEEPALIVE_MIN_SECS..=Self::KEEPALIVE_MAX_SECS).contains(&value)
+        {
+            return Err(DomainError::SshKeepaliveOutOfRange {
+                value,
+                min: Self::KEEPALIVE_MIN_SECS,
+                max: Self::KEEPALIVE_MAX_SECS,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates an optional startup command: single line, no control
+    /// characters, and at most [`Self::STARTUP_COMMAND_MAX_BYTES`] bytes.
+    /// Empty string is accepted and normalizes to `None`.
+    pub fn validate_startup_command(startup_command: Option<&str>) -> Result<(), DomainError> {
+        if let Some(cmd) = startup_command {
+            if cmd.len() > Self::STARTUP_COMMAND_MAX_BYTES {
+                return Err(DomainError::SshStartupCommandTooLong {
+                    len: cmd.len(),
+                    max: Self::STARTUP_COMMAND_MAX_BYTES,
+                });
+            }
+            if cmd
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                return Err(DomainError::SshStartupCommandInvalidChars);
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates all SSH-specific fields.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        Self::validate_keepalive_secs(self.keepalive_secs)?;
+        Self::validate_startup_command(self.startup_command.as_deref())?;
+        Ok(())
+    }
+
+    /// Normalizes optional fields in place (currently `Some("")` -> `None` for
+    /// `startup_command`).
+    pub fn normalize(&mut self) {
+        self.startup_command = Self::normalize_startup_command(self.startup_command.take());
+    }
+
+    /// Fail-soft sanitization for values loaded from SQLite storage:
+    /// out-of-range `keepalive_secs` loads as `None`, and empty
+    /// `startup_command` normalizes to `None`.
+    pub fn sanitize_from_storage(&mut self) {
+        if Self::validate_keepalive_secs(self.keepalive_secs).is_err() {
+            self.keepalive_secs = None;
+        }
+        self.normalize();
     }
 }
 

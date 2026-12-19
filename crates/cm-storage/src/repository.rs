@@ -1408,13 +1408,16 @@ struct ConnectionRow {
 impl ConnectionRow {
     fn into_connection(self) -> Result<Connection, RepositoryError> {
         let kind = parse_connection_kind(&self.kind_str)?;
-        let settings: ConnectionSettings =
+        let mut settings: ConnectionSettings =
             serde_json::from_str(&self.settings_json).map_err(|e| {
                 RepositoryError::Backend(format!(
                     "corrupt settings_json for connection {}: {e}",
                     self.id
                 ))
             })?;
+        if let ConnectionSettings::Ssh(ssh) = &mut settings {
+            ssh.sanitize_from_storage();
+        }
         let credential_source = parse_credential_source(
             &self.cred_source_kind,
             self.credential_id,

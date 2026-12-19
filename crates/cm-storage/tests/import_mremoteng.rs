@@ -94,6 +94,13 @@ fn mremoteng_fixture_round_trips_into_a_real_repo_and_keychain() {
         .find(|c| c.name == "app01-ssh")
         .expect("ssh connection persisted");
     assert_eq!(ssh.kind, ConnectionKind::Ssh);
+    match &ssh.settings {
+        ConnectionSettings::Ssh(s) => {
+            assert_eq!(s.keepalive_secs, None);
+            assert_eq!(s.startup_command, None);
+        }
+        other => panic!("expected Ssh settings, got {other:?}"),
+    }
 
     // ---- mRemoteNG's per-node password imports as Inline,
     // never a synthesized credential object, and resolves end-to-end through

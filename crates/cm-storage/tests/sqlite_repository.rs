@@ -1219,6 +1219,104 @@ fn color_round_trips_and_unknown_stored_text_fails_soft_without_rewriting() {
     assert_eq!(raw_conn_color.as_deref(), Some("infrared"));
 }
 
+#[test]
+fn ssh_options_round_trip_and_fail_soft_on_out_of_range_or_legacy_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("ssh_options.db");
+    let db = SqliteRepository::open(&db_path).expect("open db");
+
+    // 1. Round-trip valid values (including boundaries).
+    let max_cmd = "x".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES);
+    let mut ssh_conn = mk_ssh_conn("ssh-opts", None, None);
+    ssh_conn.settings = ConnectionSettings::Ssh(
+        SshSettings::new("ssh.example", 22, "ops", SshAuthMethod::Agent)
+            .with_keepalive_secs(Some(SshSettings::KEEPALIVE_MIN_SECS))
+            .with_startup_command(Some(max_cmd.clone())),
+    );
+    let cid = db
+        .upsert_connection(&ssh_conn)
+        .expect("insert ssh connection");
+    let loaded = db.get_connection(cid).expect("get").expect("exists");
+    let ConnectionSettings::Ssh(loaded_ssh) = &loaded.settings else {
+        panic!("expected ssh settings");
+    };
+    assert_eq!(
+        loaded_ssh.keepalive_secs,
+        Some(SshSettings::KEEPALIVE_MIN_SECS)
+    );
+    assert_eq!(
+        loaded_ssh.startup_command.as_deref(),
+        Some(max_cmd.as_str())
+    );
+
+    // Update to max keepalive & clear startup_command.
+    let mut updated = loaded;
+    updated.settings = ConnectionSettings::Ssh(
+        SshSettings::new("ssh.example", 22, "ops", SshAuthMethod::Agent)
+            .with_keepalive_secs(Some(SshSettings::KEEPALIVE_MAX_SECS))
+            .with_startup_command(None),
+    );
+    db.upsert_connection(&updated).expect("update");
+    let loaded = db.get_connection(cid).expect("get").expect("exists");
+    let ConnectionSettings::Ssh(loaded_ssh) = &loaded.settings else {
+        panic!("expected ssh settings");
+    };
+    assert_eq!(
+        loaded_ssh.keepalive_secs,
+        Some(SshSettings::KEEPALIVE_MAX_SECS)
+    );
+    assert_eq!(loaded_ssh.startup_command, None);
+
+    // 2. Legacy settings_json without keepalive_secs / startup_command loads as None.
+    let raw = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+    let legacy_json = r#"{"ssh":{"host":"legacy.example","port":22,"username":"ops","auth_method":{"method":"password"}}}"#;
+    raw.execute(
+        "UPDATE connections SET settings_json = ?1 WHERE id = ?2",
+        rusqlite::params![legacy_json, cid.get()],
+    )
+    .expect("inject legacy settings_json");
+    let loaded_legacy = db.get_connection(cid).expect("get legacy").expect("exists");
+    let ConnectionSettings::Ssh(ssh_legacy) = &loaded_legacy.settings else {
+        panic!("expected ssh settings");
+    };
+    assert_eq!(ssh_legacy.keepalive_secs, None);
+    assert_eq!(ssh_legacy.startup_command, None);
+
+    // 3. Out-of-range stored keepalive_secs (0, 5, 9999) and empty startup_command load fail-soft
+    //    as None across get_connection and list_connections without rewriting the DB row.
+    for bad_ka in [0_u16, 5, 9999] {
+        let bad_json = format!(
+            r#"{{"ssh":{{"host":"bad.example","port":22,"username":"ops","auth_method":{{"method":"password"}},"keepalive_secs":{bad_ka},"startup_command":""}}}}"#
+        );
+        raw.execute(
+            "UPDATE connections SET settings_json = ?1 WHERE id = ?2",
+            rusqlite::params![bad_json, cid.get()],
+        )
+        .expect("inject out-of-range keepalive");
+
+        for loaded in [
+            db.get_connection(cid).expect("get").expect("exists"),
+            db.list_connections().expect("list").remove(0),
+        ] {
+            let ConnectionSettings::Ssh(s) = &loaded.settings else {
+                panic!("expected ssh settings");
+            };
+            assert_eq!(s.keepalive_secs, None, "bad_ka={bad_ka} must fail soft");
+            assert_eq!(s.startup_command, None, "empty startup_command normalizes");
+        }
+
+        // Reading must NOT rewrite the stored JSON.
+        let stored_raw: String = raw
+            .query_row(
+                "SELECT settings_json FROM connections WHERE id = ?1",
+                [cid.get()],
+                |r| r.get(0),
+            )
+            .expect("read raw settings_json");
+        assert_eq!(stored_raw, bad_json);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Trait-method result helpers (GroupId, ConnectionId, etc. don't have get() directly)
 // ---------------------------------------------------------------------------

@@ -1544,3 +1544,176 @@ fn color_labels_round_trip_and_follow_o1_v1_compatibility() {
         Err(ImportExportError::Json(_))
     ));
 }
+
+#[test]
+fn ssh_options_round_trip_o1_compatibility_and_strict_import_validation() {
+    // 1. O1: new export with both None omits both keys and keeps ENVELOPE_VERSION = 1.
+    let plain_src = repo();
+    plain_src
+        .upsert_connection(&mk_ssh_conn("plain-ssh", None, None))
+        .expect("insert plain ssh");
+    let plain_json =
+        export_to_json(&plain_src, &ExportOptions::default(), None).expect("export plain");
+    assert_eq!(ENVELOPE_VERSION, 1);
+    assert!(!plain_json.contains("\"keepalive_secs\""));
+    assert!(!plain_json.contains("\"startup_command\""));
+
+    // 2. Old-shape v1 export without keepalive_secs / startup_command imports unchanged.
+    let legacy_v1 = serde_json::json!({
+        "conman_export_version": 1,
+        "exported_at": 1_700_000_000,
+        "credential_folders": [],
+        "credentials": [],
+        "groups": [],
+        "connections": [{
+            "id": 1,
+            "group_id": null,
+            "name": "legacy-ssh",
+            "kind": "ssh",
+            "settings": {
+                "ssh": {
+                    "host": "legacy.example",
+                    "port": 22,
+                    "username": "ops",
+                    "auth_method": { "method": "password" }
+                }
+            },
+            "credential_source": null,
+            "sort": 0,
+            "created_at": 0,
+            "updated_at": 0
+        }]
+    })
+    .to_string();
+    let legacy_dst = repo();
+    let stats = import_from_json(&legacy_v1, &legacy_dst, None).expect("import legacy v1");
+    assert_eq!(stats.connections_imported, 1);
+    let ConnectionSettings::Ssh(legacy_ssh) = &legacy_dst.list_connections().unwrap()[0].settings
+    else {
+        panic!("expected ssh");
+    };
+    assert_eq!(legacy_ssh.keepalive_secs, None);
+    assert_eq!(legacy_ssh.startup_command, None);
+
+    // 3. Round-trip with valid boundary values (10, 3600, 1024 B command).
+    let max_cmd = "z".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES);
+    let src = repo();
+    let mut c_min = mk_ssh_conn("ssh-min", None, None);
+    c_min.settings = ConnectionSettings::Ssh(
+        SshSettings::new("a.example", 22, "ops", SshAuthMethod::Agent)
+            .with_keepalive_secs(Some(SshSettings::KEEPALIVE_MIN_SECS))
+            .with_startup_command(Some("tmux attach".to_owned())),
+    );
+    let mut c_max = mk_ssh_conn("ssh-max", None, None);
+    c_max.settings = ConnectionSettings::Ssh(
+        SshSettings::new("b.example", 22, "ops", SshAuthMethod::Password)
+            .with_keepalive_secs(Some(SshSettings::KEEPALIVE_MAX_SECS))
+            .with_startup_command(Some(max_cmd.clone())),
+    );
+    src.upsert_connection(&c_min).unwrap();
+    src.upsert_connection(&c_max).unwrap();
+
+    let exported = export_to_json(&src, &ExportOptions::default(), None).expect("export");
+    let dst = repo();
+    import_from_json(&exported, &dst, None).expect("import round trip");
+    let conns = dst.list_connections().unwrap();
+    let got_min = conns.iter().find(|c| c.name == "ssh-min").unwrap();
+    let ConnectionSettings::Ssh(s_min) = &got_min.settings else {
+        panic!("expected ssh");
+    };
+    assert_eq!(s_min.keepalive_secs, Some(10));
+    assert_eq!(s_min.startup_command.as_deref(), Some("tmux attach"));
+    let got_max = conns.iter().find(|c| c.name == "ssh-max").unwrap();
+    let ConnectionSettings::Ssh(s_max) = &got_max.settings else {
+        panic!("expected ssh");
+    };
+    assert_eq!(s_max.keepalive_secs, Some(3600));
+    assert_eq!(s_max.startup_command.as_deref(), Some(max_cmd.as_str()));
+
+    // 4. Empty startup_command normalizes to None on import.
+    let make_doc = |keepalive: serde_json::Value, startup: serde_json::Value| {
+        serde_json::json!({
+            "conman_export_version": 1,
+            "exported_at": 1_700_000_000,
+            "credential_folders": [],
+            "credentials": [],
+            "groups": [],
+            "connections": [{
+                "id": 1,
+                "group_id": null,
+                "name": "ssh-case",
+                "kind": "ssh",
+                "settings": {
+                    "ssh": {
+                        "host": "case.example",
+                        "port": 22,
+                        "username": "ops",
+                        "auth_method": { "method": "password" },
+                        "keepalive_secs": keepalive,
+                        "startup_command": startup
+                    }
+                },
+                "credential_source": null,
+                "sort": 0,
+                "created_at": 0,
+                "updated_at": 0
+            }]
+        })
+        .to_string()
+    };
+
+    let empty_dst = repo();
+    import_from_json(
+        &make_doc(serde_json::json!(null), serde_json::json!("")),
+        &empty_dst,
+        None,
+    )
+    .expect("empty startup_command normalizes");
+    let ConnectionSettings::Ssh(empty_ssh) = &empty_dst.list_connections().unwrap()[0].settings
+    else {
+        panic!("expected ssh");
+    };
+    assert_eq!(empty_ssh.startup_command, None);
+
+    // 5. Out-of-range keepalive rejected strictly on import (not silently dropped).
+    for bad_ka in [0_u16, 9, 3601] {
+        let bad_dst = repo();
+        let err = import_from_json(
+            &make_doc(serde_json::json!(bad_ka), serde_json::json!(null)),
+            &bad_dst,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ImportExportError::Malformed(_)),
+            "expected Malformed for keepalive {bad_ka}, got {err:?}"
+        );
+        assert!(bad_dst.list_connections().unwrap().is_empty());
+    }
+
+    // 6. Over-limit (1025 B) and control/line-separator startup_command rejected strictly.
+    let over_cmd = "a".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES + 1);
+    for bad_cmd in [
+        over_cmd.as_str(),
+        "echo a\necho b",
+        "echo a\recho b",
+        "echo a\0b",
+        "echo\ta",
+        "echo \x1b[31m",
+        "echo \u{2028}x",
+        "echo \u{2029}y",
+    ] {
+        let bad_dst = repo();
+        let err = import_from_json(
+            &make_doc(serde_json::json!(60), serde_json::json!(bad_cmd)),
+            &bad_dst,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ImportExportError::Malformed(_)),
+            "expected Malformed for startup_command {bad_cmd:?}, got {err:?}"
+        );
+        assert!(bad_dst.list_connections().unwrap().is_empty());
+    }
+}

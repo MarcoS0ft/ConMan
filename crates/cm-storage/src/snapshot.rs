@@ -227,10 +227,10 @@ fn read_connections(
             .map_err(|_| WorkspaceSnapshotError::ResourceLimit)?;
 
         let mut deserializer = serde_json::Deserializer::from_slice(settings_json.as_bytes());
-        let settings = <ConnectionSettings as serde::Deserialize>::deserialize(&mut deserializer)
-            .map_err(|_| {
-            row_persistence("connections", "settings_json", id_raw, "invalid settings")
-        })?;
+        let mut settings = <ConnectionSettings as serde::Deserialize>::deserialize(
+            &mut deserializer,
+        )
+        .map_err(|_| row_persistence("connections", "settings_json", id_raw, "invalid settings"))?;
         deserializer.end().map_err(|_| {
             row_persistence(
                 "connections",
@@ -239,6 +239,9 @@ fn read_connections(
                 "invalid trailing data",
             )
         })?;
+        if let ConnectionSettings::Ssh(ssh) = &mut settings {
+            ssh.sanitize_from_storage();
+        }
         if settings.kind() != kind {
             return Err(row_persistence(
                 "connections",
@@ -1245,5 +1248,111 @@ mod tests {
             ),
             Err(WorkspaceSnapshotError::ResourceLimit)
         ));
+    }
+
+    #[test]
+    fn snapshot_reads_ssh_options_legacy_rows_and_sanitizes_out_of_range_keepalive() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let max_cmd = "c".repeat(cm_core::SshSettings::STARTUP_COMMAND_MAX_BYTES);
+        let valid_json = serde_json::json!({
+            "ssh": {
+                "host": "valid.example",
+                "port": 22,
+                "username": "ops",
+                "auth_method": { "method": "agent" },
+                "keepalive_secs": 30,
+                "startup_command": max_cmd,
+            }
+        })
+        .to_string();
+        let legacy_json = r#"{"ssh":{"host":"legacy.example","port":22,"username":"ops","auth_method":{"method":"password"}}}"#;
+        let bad_rows = [
+            (
+                "bad-0",
+                r#"{"ssh":{"host":"b0.example","port":22,"username":"ops","auth_method":{"method":"password"},"keepalive_secs":0,"startup_command":""}}"#,
+            ),
+            (
+                "bad-5",
+                r#"{"ssh":{"host":"b5.example","port":22,"username":"ops","auth_method":{"method":"password"},"keepalive_secs":5}}"#,
+            ),
+            (
+                "bad-9999",
+                r#"{"ssh":{"host":"b9.example","port":22,"username":"ops","auth_method":{"method":"password"},"keepalive_secs":9999,"startup_command":"ls"}}"#,
+            ),
+        ];
+
+        {
+            let conn = repo.lock().unwrap();
+            conn.execute(
+                "INSERT INTO connections(kind, name, settings_json) VALUES ('ssh', 'valid', ?1)",
+                [&valid_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO connections(kind, name, settings_json) VALUES ('ssh', 'legacy', ?1)",
+                [legacy_json],
+            )
+            .unwrap();
+            for (name, json) in bad_rows {
+                conn.execute(
+                    "INSERT INTO connections(kind, name, settings_json) VALUES ('ssh', ?1, ?2)",
+                    params![name, json],
+                )
+                .unwrap();
+            }
+        }
+
+        let snapshot = repo
+            .load_workspace_snapshot(
+                WorkspaceRevision(1),
+                WorkspaceResultOverhead::Workspace {
+                    recovery_required: &[],
+                },
+            )
+            .expect("snapshot loads legacy and out-of-range keepalive rows fail-soft");
+
+        let find_ssh = |name: &str| {
+            let conn = snapshot
+                .connections
+                .iter()
+                .find(|c| c.name == name)
+                .expect("connection present");
+            let ConnectionSettings::Ssh(ssh) = &conn.settings else {
+                panic!("expected ssh settings");
+            };
+            ssh.clone()
+        };
+
+        let valid = find_ssh("valid");
+        assert_eq!(valid.keepalive_secs, Some(30));
+        assert_eq!(valid.startup_command.as_deref(), Some(max_cmd.as_str()));
+
+        let legacy = find_ssh("legacy");
+        assert_eq!(legacy.keepalive_secs, None);
+        assert_eq!(legacy.startup_command, None);
+
+        let bad_0 = find_ssh("bad-0");
+        assert_eq!(bad_0.keepalive_secs, None);
+        assert_eq!(bad_0.startup_command, None);
+
+        let bad_5 = find_ssh("bad-5");
+        assert_eq!(bad_5.keepalive_secs, None);
+        assert_eq!(bad_5.startup_command, None);
+
+        let bad_9999 = find_ssh("bad-9999");
+        assert_eq!(bad_9999.keepalive_secs, None);
+        assert_eq!(bad_9999.startup_command.as_deref(), Some("ls"));
+
+        // Verify SQLite row was NOT rewritten by snapshot read.
+        let stored_bad_9999: String = repo
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT settings_json FROM connections WHERE name = 'bad-9999'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(stored_bad_9999.contains("\"keepalive_secs\":9999"));
     }
 }

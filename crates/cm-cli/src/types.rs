@@ -111,7 +111,7 @@ pub enum DiagnosticLevel {
 #[derive(Debug, Clone)]
 pub enum Payload {
     Connections(Vec<ConnectionRow>),
-    Connection(Connection),
+    Connection(Box<Connection>),
     ImportSummary(ImportSummary),
     ExportSummary(ExportSummary),
     ConfigPath(PathBuf),

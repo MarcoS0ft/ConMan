@@ -81,6 +81,8 @@ fn csv_fixture_round_trips_into_a_real_repo_and_keychain() {
         ConnectionSettings::Ssh(s) => {
             assert_eq!(s.host, "web01.example.test");
             assert_eq!(s.port, 22, "blank port should default to 22");
+            assert_eq!(s.keepalive_secs, None);
+            assert_eq!(s.startup_command, None);
         }
         other => panic!("expected Ssh settings, got {other:?}"),
     }

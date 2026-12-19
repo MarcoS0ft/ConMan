@@ -715,3 +715,133 @@ fn connection_and_group_color_is_required_nullable_with_closed_labels() {
     )
     .is_err());
 }
+
+#[test]
+fn ssh_settings_dto_round_trips_required_nullables_and_validates_options() {
+    use cm_web_protocol::{
+        CanonicalUuid, CommandDto, CommandEnvelope, ConnectionDto, ConnectionKindDto,
+        ConnectionSettingsDto, DecimalI64, DecimalU64, InlineSecretIntentDto, ProtocolError,
+        RequiredNullable, SshAuthMethodDto, SshSettingsDto, WorkspaceMutationDto,
+    };
+
+    assert_eq!(SshSettingsDto::KEEPALIVE_MIN_SECS, 10);
+    assert_eq!(SshSettingsDto::KEEPALIVE_MAX_SECS, 3600);
+    assert_eq!(SshSettingsDto::STARTUP_COMMAND_MAX_BYTES, 1024);
+
+    // Explicit values and explicit nulls round-trip.
+    let set_json = r#"{"host":"ssh.example","port":22,"username":"ops","auth_method":{"method":"agent"},"keepalive_secs":30,"startup_command":"tmux attach"}"#;
+    let parsed_set: SshSettingsDto = serde_json::from_str(set_json).unwrap();
+    assert_eq!(parsed_set.keepalive_secs, RequiredNullable(Some(30)));
+    assert_eq!(
+        parsed_set.startup_command,
+        RequiredNullable(Some("tmux attach".to_owned()))
+    );
+    assert_eq!(serde_json::to_string(&parsed_set).unwrap(), set_json);
+
+    let null_json = r#"{"host":"ssh.example","port":22,"username":"ops","auth_method":{"method":"agent"},"keepalive_secs":null,"startup_command":null}"#;
+    let parsed_null: SshSettingsDto = serde_json::from_str(null_json).unwrap();
+    assert_eq!(parsed_null.keepalive_secs, RequiredNullable(None));
+    assert_eq!(parsed_null.startup_command, RequiredNullable(None));
+    assert_eq!(serde_json::to_string(&parsed_null).unwrap(), null_json);
+
+    // Missing required-nullable fields and unknown fields are rejected.
+    assert!(
+        serde_json::from_str::<SshSettingsDto>(
+            r#"{"host":"ssh.example","port":22,"username":"ops","auth_method":{"method":"agent"},"startup_command":null}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<SshSettingsDto>(
+            r#"{"host":"ssh.example","port":22,"username":"ops","auth_method":{"method":"agent"},"keepalive_secs":null}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<SshSettingsDto>(
+            r#"{"host":"ssh.example","port":22,"username":"ops","auth_method":{"method":"agent"},"keepalive_secs":null,"startup_command":null,"extra":1}"#
+        )
+        .is_err()
+    );
+
+    let make_env = |keepalive_secs: Option<u16>, startup_command: Option<String>| CommandEnvelope {
+        request_id: CanonicalUuid::from_bytes([1; 16]),
+        gateway_epoch: CanonicalUuid::from_bytes([2; 16]),
+        lease_generation: DecimalU64(1),
+        session_id: RequiredNullable(None),
+        session_generation: RequiredNullable(None),
+        expected_revision: RequiredNullable(Some(DecimalU64(1))),
+        idempotency_id: RequiredNullable(Some(CanonicalUuid::from_bytes([3; 16]))),
+        command: CommandDto::Mutate {
+            operation: WorkspaceMutationDto::UpsertConnection {
+                value: ConnectionDto {
+                    id: DecimalI64(0),
+                    group_id: RequiredNullable(None),
+                    name: "SSH".to_owned(),
+                    kind: ConnectionKindDto::Ssh,
+                    settings: ConnectionSettingsDto::Ssh(SshSettingsDto {
+                        host: "ssh.example".to_owned(),
+                        port: 22,
+                        username: "ops".to_owned(),
+                        auth_method: SshAuthMethodDto::Agent {},
+                        keepalive_secs: RequiredNullable(keepalive_secs),
+                        startup_command: RequiredNullable(startup_command),
+                    }),
+                    credential_source: RequiredNullable(None),
+                    color: RequiredNullable(None),
+                    sort: DecimalI64(0),
+                    created_at: DecimalI64(0),
+                    updated_at: DecimalI64(0),
+                },
+                secret_intent: InlineSecretIntentDto::Keep {},
+            },
+        },
+    };
+
+    // Valid boundaries + empty string (normalized by domain mapper).
+    assert!(make_env(None, None).validate().is_ok());
+    assert!(make_env(Some(10), Some(String::new())).validate().is_ok());
+    assert!(
+        make_env(
+            Some(3600),
+            Some("a".repeat(SshSettingsDto::STARTUP_COMMAND_MAX_BYTES))
+        )
+        .validate()
+        .is_ok()
+    );
+
+    // Out-of-range keepalive rejected.
+    for bad_ka in [0_u16, 9, 3601] {
+        assert_eq!(
+            make_env(Some(bad_ka), None).validate(),
+            Err(ProtocolError::InvalidRequest)
+        );
+    }
+
+    // Over-limit startup_command rejected.
+    assert_eq!(
+        make_env(
+            Some(30),
+            Some("a".repeat(SshSettingsDto::STARTUP_COMMAND_MAX_BYTES + 1))
+        )
+        .validate(),
+        Err(ProtocolError::ResourceLimit)
+    );
+
+    // Control characters and Unicode line separators rejected.
+    for bad_cmd in [
+        "a\nb",
+        "a\rb",
+        "a\0b",
+        "a\tb",
+        "a\x1bb",
+        "a\u{2028}b",
+        "a\u{2029}b",
+    ] {
+        assert_eq!(
+            make_env(Some(30), Some(bad_cmd.to_owned())).validate(),
+            Err(ProtocolError::InvalidRequest),
+            "expected InvalidRequest for {bad_cmd:?}"
+        );
+    }
+}

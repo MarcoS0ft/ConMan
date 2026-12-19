@@ -508,6 +508,19 @@ pub struct SshSettingsDto {
     pub port: u16,
     pub username: String,
     pub auth_method: SshAuthMethodDto,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub keepalive_secs: RequiredNullable<u16>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub startup_command: RequiredNullable<String>,
+}
+
+impl SshSettingsDto {
+    /// Minimum allowed SSH keepalive interval in seconds.
+    pub const KEEPALIVE_MIN_SECS: u16 = 10;
+    /// Maximum allowed SSH keepalive interval in seconds.
+    pub const KEEPALIVE_MAX_SECS: u16 = 3600;
+    /// Maximum allowed SSH startup command length in UTF-8 bytes.
+    pub const STARTUP_COMMAND_MAX_BYTES: usize = 1024;
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
@@ -994,6 +1007,21 @@ pub(crate) fn validate_connection(value: &ConnectionDto) -> Result<(), crate::Pr
             {
                 return Err(crate::ProtocolError::InvalidRequest);
             }
+            if let Some(keepalive_secs) = settings.keepalive_secs.0
+                && !(SshSettingsDto::KEEPALIVE_MIN_SECS..=SshSettingsDto::KEEPALIVE_MAX_SECS)
+                    .contains(&keepalive_secs)
+            {
+                return Err(crate::ProtocolError::InvalidRequest);
+            }
+            if let Some(startup_command) = &settings.startup_command.0 {
+                check_string(startup_command, SshSettingsDto::STARTUP_COMMAND_MAX_BYTES)?;
+                if startup_command
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                {
+                    return Err(crate::ProtocolError::InvalidRequest);
+                }
+            }
         }
         ConnectionSettingsDto::Telnet(settings) => check_string(&settings.host, 253)?,
         ConnectionSettingsDto::Local(_) => {}
@@ -1035,6 +1063,8 @@ mod tests {
                 port: 22,
                 username: "operator".to_owned(),
                 auth_method: SshAuthMethodDto::Agent {},
+                keepalive_secs: RequiredNullable(None),
+                startup_command: RequiredNullable(None),
             }),
             credential_source: RequiredNullable(source),
             color: RequiredNullable(None),
