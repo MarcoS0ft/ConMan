@@ -110,6 +110,14 @@ pub(crate) struct SshServerConfig {
     /// When true, the shell request handler aborts the connection instead of
     /// granting a shell — simulates a server-side abrupt close after auth.
     pub abrupt_close: bool,
+    /// When true, the shell request handler closes the channel immediately
+    /// without granting a shell (simulates a channel close on `request_shell`).
+    pub close_channel_on_shell: bool,
+    /// Optional server inactivity timeout (`russh::server::Config::inactivity_timeout`).
+    /// Defaults to `Some(Duration::from_secs(30))`.
+    pub inactivity_timeout: Option<Duration>,
+    /// Optional record of raw byte chunks received by `Handler::data` in order.
+    pub observed_channel_data: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
     /// `Some(cfg)` drives the keyboard-interactive challenge/response script
     /// `None` rejects all keyboard-interactive attempts.
     pub kbd_interactive: Option<KbdInteractiveTestConfig>,
@@ -124,6 +132,9 @@ impl SshServerConfig {
             accept_pubkey_fingerprint: None,
             observed_publickey_usernames: None,
             abrupt_close: false,
+            close_channel_on_shell: false,
+            inactivity_timeout: Some(Duration::from_secs(30)),
+            observed_channel_data: None,
             kbd_interactive: None,
         }
     }
@@ -160,7 +171,7 @@ impl LoopbackSshServer {
                         keys: vec![cfg.host_key.clone()],
                         auth_rejection_time: Duration::from_millis(10),
                         auth_rejection_time_initial: Some(Duration::from_millis(0)),
-                        inactivity_timeout: Some(Duration::from_secs(30)),
+                        inactivity_timeout: cfg.inactivity_timeout,
                         ..Default::default()
                     });
                     let mut server = TestServer { cfg };
@@ -337,6 +348,10 @@ impl Handler for TestHandler {
             // start: never reply, just tear the connection down.
             return Err(russh::Error::Disconnect);
         }
+        if self.cfg.close_channel_on_shell {
+            session.close(channel)?;
+            return Ok(());
+        }
         session.channel_success(channel)?;
         Ok(())
     }
@@ -347,6 +362,12 @@ impl Handler for TestHandler {
         data: &[u8],
         session: &mut ServerSession,
     ) -> Result<(), Self::Error> {
+        if let Some(observed) = &self.cfg.observed_channel_data {
+            observed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(data.to_vec());
+        }
         // Echo probe: bounce received bytes straight back. Proves bytes made
         // a real round trip through the transport and back into the client's
         // VT engine (asserted via the rendered grid in the test).

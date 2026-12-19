@@ -1445,6 +1445,341 @@ fn ssh_truncated_connection_fails_soft_no_panic() {
 }
 
 // ---------------------------------------------------------------------------
+// P14.11 Slice (b): Keepalive & startup command
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ssh_startup_command_runs_once_before_user_input_and_reruns_on_reconnect() {
+    let dir = scratch_dir("startup-cmd-order");
+    let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
+
+    let observed_data = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let mut server_cfg = SshServerConfig::new(host_key);
+    server_cfg.accept_password = Some("s3cret".to_owned());
+    server_cfg.observed_channel_data = Some(Arc::clone(&observed_data));
+    let server = LoopbackSshServer::spawn(server_cfg);
+
+    let settings = ssh_settings(server.port, "tester")
+        .with_startup_command(Some("echo STARTUP_MARK_7a1c".to_owned()));
+
+    // First connect: startup command output must arrive before any user input
+    // and be written exactly once with a trailing '\r'.
+    let session1 = SshTerminalSession::connect(
+        &settings,
+        SshAuthInput::Password(Secret::from_string("s3cret".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn first ssh session");
+
+    wait_for_connected(&session1, Duration::from_secs(5));
+    assert!(
+        wait_for_text(&session1, "STARTUP_MARK_7a1c", Duration::from_secs(5)),
+        "expected startup command output to appear before any user input"
+    );
+
+    session1.paste(b"USER_INPUT_FIRST\r".to_vec());
+    assert!(
+        wait_for_text(&session1, "USER_INPUT_FIRST", Duration::from_secs(5)),
+        "expected user input to echo after startup command"
+    );
+
+    {
+        let joined: Vec<u8> = observed_data
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|c| c.iter().copied())
+            .collect();
+        let text = String::from_utf8_lossy(&joined);
+        let expected_startup = "echo STARTUP_MARK_7a1c\r";
+        assert_eq!(
+            text.matches(expected_startup).count(),
+            1,
+            "startup command must be sent exactly once per connect; got {text:?}"
+        );
+        let startup_pos = text.find(expected_startup).unwrap();
+        let user_pos = text.find("USER_INPUT_FIRST\r").unwrap();
+        assert!(
+            startup_pos < user_pos,
+            "startup command must precede user input; got {text:?}"
+        );
+    }
+
+    session1.shutdown();
+
+    // Fresh reconnect with the same settings (same path `SessionProvider::connect_ssh`
+    // uses on Reconnect): startup command runs once again before user input.
+    let session2 = SshTerminalSession::connect(
+        &settings,
+        SshAuthInput::Password(Secret::from_string("s3cret".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn reconnected ssh session");
+
+    wait_for_connected(&session2, Duration::from_secs(5));
+    assert!(
+        wait_for_text(&session2, "STARTUP_MARK_7a1c", Duration::from_secs(5)),
+        "expected startup command to run again on reconnect"
+    );
+    session2.paste(b"USER_INPUT_SECOND\r".to_vec());
+    assert!(
+        wait_for_text(&session2, "USER_INPUT_SECOND", Duration::from_secs(5)),
+        "expected second session to remain interactive"
+    );
+
+    {
+        let joined: Vec<u8> = observed_data
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|c| c.iter().copied())
+            .collect();
+        let text = String::from_utf8_lossy(&joined);
+        let expected_startup = "echo STARTUP_MARK_7a1c\r";
+        assert_eq!(
+            text.matches(expected_startup).count(),
+            2,
+            "startup command must run once per connect (2 total across reconnect); got {text:?}"
+        );
+        let first_user = text.find("USER_INPUT_FIRST\r").unwrap();
+        let second_startup = text.rfind(expected_startup).unwrap();
+        let second_user = text.find("USER_INPUT_SECOND\r").unwrap();
+        assert!(
+            first_user < second_startup && second_startup < second_user,
+            "reconnected startup command must run between first and second user inputs; got {text:?}"
+        );
+    }
+
+    session2.shutdown();
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ssh_startup_command_write_failure_and_invalid_options_fail_cleanly() {
+    let dir = scratch_dir("startup-cmd-fail");
+    let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
+
+    // 1. Server closes the channel immediately on `request_shell` -> must
+    //    transition cleanly to Failed (never Connected, no panic, no leaked payload).
+    let mut close_cfg = SshServerConfig::new(host_key.clone());
+    close_cfg.accept_password = Some("pw".to_owned());
+    close_cfg.close_channel_on_shell = true;
+    let close_server = LoopbackSshServer::spawn(close_cfg);
+
+    let settings = ssh_settings(close_server.port, "tester")
+        .with_startup_command(Some("SENSITIVE_CMD_DO_NOT_LEAK".to_owned()));
+    let session = SshTerminalSession::connect(
+        &settings,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn ssh session");
+
+    match wait_for_terminal_status(&session, Duration::from_secs(5)) {
+        SessionStatus::Failed(reason) => {
+            assert!(
+                reason.to_lowercase().contains("startup command"),
+                "expected clear startup-command failure reason, got: {reason}"
+            );
+            assert!(
+                !reason.contains("SENSITIVE_CMD_DO_NOT_LEAK"),
+                "failure reason must not echo raw startup command: {reason}"
+            );
+        }
+        other => panic!("expected Failed when channel closes on shell_request, got {other:?}"),
+    }
+    session.shutdown();
+    drop(close_server);
+
+    // 2. Server disconnects abruptly on `request_shell` with startup_command set.
+    let mut abrupt_cfg = SshServerConfig::new(host_key.clone());
+    abrupt_cfg.accept_password = Some("pw".to_owned());
+    abrupt_cfg.abrupt_close = true;
+    let abrupt_server = LoopbackSshServer::spawn(abrupt_cfg);
+
+    let abrupt_settings = ssh_settings(abrupt_server.port, "tester")
+        .with_startup_command(Some("SENSITIVE_ABRUPT_CMD".to_owned()));
+    let abrupt_session = SshTerminalSession::connect(
+        &abrupt_settings,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn ssh session");
+
+    match wait_for_terminal_status(&abrupt_session, Duration::from_secs(5)) {
+        SessionStatus::Failed(reason) => {
+            assert!(
+                !reason.contains("SENSITIVE_ABRUPT_CMD"),
+                "failure reason must not echo raw startup command: {reason}"
+            );
+        }
+        other => panic!("expected Failed on abrupt close before startup command, got {other:?}"),
+    }
+    abrupt_session.shutdown();
+    drop(abrupt_server);
+
+    // 3. Defensive validation: out-of-range keepalive and invalid startup
+    //    command fail cleanly without panicking or echoing raw command text.
+    let port = unused_port();
+    let mut bad_keepalive = ssh_settings(port, "tester");
+    bad_keepalive.keepalive_secs = Some(SshSettings::KEEPALIVE_MIN_SECS - 1);
+    let s_bad_ka = SshTerminalSession::connect(
+        &bad_keepalive,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn ssh session");
+    assert!(matches!(
+        wait_for_terminal_status(&s_bad_ka, Duration::from_secs(5)),
+        SessionStatus::Failed(reason) if reason.contains("keepalive")
+    ));
+    s_bad_ka.shutdown();
+
+    let mut bad_cmd = ssh_settings(port, "tester");
+    bad_cmd.startup_command = Some("SECRET_LINE1\nLINE2".to_owned());
+    let s_bad_cmd = SshTerminalSession::connect(
+        &bad_cmd,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn ssh session");
+    match wait_for_terminal_status(&s_bad_cmd, Duration::from_secs(5)) {
+        SessionStatus::Failed(reason) => {
+            assert!(
+                !reason.contains("SECRET_LINE1"),
+                "validation error must not echo raw command: {reason}"
+            );
+        }
+        other => panic!("expected Failed for invalid startup command, got {other:?}"),
+    }
+    s_bad_cmd.shutdown();
+
+    // 4. Empty string startup_command normalizes to None and sends zero bytes.
+    let observed_empty = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let mut ok_cfg = SshServerConfig::new(host_key);
+    ok_cfg.accept_password = Some("pw".to_owned());
+    ok_cfg.observed_channel_data = Some(Arc::clone(&observed_empty));
+    let ok_server = LoopbackSshServer::spawn(ok_cfg);
+
+    let mut empty_cmd = ssh_settings(ok_server.port, "tester");
+    empty_cmd.startup_command = Some(String::new());
+    let s_empty = SshTerminalSession::connect(
+        &empty_cmd,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn ssh session");
+    wait_for_connected(&s_empty, Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        observed_empty.lock().unwrap().is_empty(),
+        "empty startup_command must normalize to None and send zero bytes"
+    );
+    s_empty.shutdown();
+    drop(ok_server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ssh_keepalive_survives_server_inactivity_timeout_while_disabled_drops() {
+    let dir = scratch_dir("keepalive-timeout");
+    let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
+
+    // Short server inactivity timeout so the test finishes in ~1.3s with ample
+    // margin over the 100ms test-only keepalive interval override.
+    let mut cfg = SshServerConfig::new(host_key);
+    cfg.accept_password = Some("pw".to_owned());
+    cfg.inactivity_timeout = Some(Duration::from_millis(400));
+    let server = LoopbackSshServer::spawn(cfg);
+
+    // 1. WITH keepalive (valid production `keepalive_secs` + fast test-only timer
+    //    override): survives an idle period > 2x server `inactivity_timeout` and
+    //    stays interactive afterwards.
+    let ka_settings = ssh_settings(server.port, "tester")
+        .with_keepalive_secs(Some(SshSettings::KEEPALIVE_MIN_SECS));
+    let session_with_ka = RealSshTerminalSession::connect_with_keepalive_override_for_test(
+        &ka_settings,
+        SessionNetworkTarget::NativeResolution,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        TerminalOptions::default(),
+        test_staging(),
+        Duration::from_millis(100),
+    )
+    .expect("spawn ssh session with keepalive");
+
+    wait_for_connected(&session_with_ka, Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(
+        session_with_ka.status(),
+        SessionStatus::Connected,
+        "keepalive session must remain connected past server inactivity_timeout"
+    );
+    session_with_ka.paste(b"ALIVE_AFTER_IDLE_9c2e\r".to_vec());
+    assert!(
+        wait_for_text(
+            &session_with_ka,
+            "ALIVE_AFTER_IDLE_9c2e",
+            Duration::from_secs(3)
+        ),
+        "keepalive session must remain interactive after idle window"
+    );
+    session_with_ka.shutdown();
+
+    // 2. WITHOUT keepalive (`keepalive_secs: None`): dropped by the same server
+    //    after `inactivity_timeout`.
+    let no_ka_settings = ssh_settings(server.port, "tester");
+    assert_eq!(no_ka_settings.keepalive_secs, None);
+    let session_without_ka = SshTerminalSession::connect(
+        &no_ka_settings,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn ssh session without keepalive");
+
+    wait_for_connected(&session_without_ka, Duration::from_secs(5));
+    let status = wait_for_terminal_status(&session_without_ka, Duration::from_secs(3));
+    assert!(
+        matches!(
+            status,
+            SessionStatus::Disconnected | SessionStatus::Failed(_)
+        ),
+        "idle session without keepalive must be dropped by server inactivity_timeout, got {status:?}"
+    );
+    session_without_ka.shutdown();
+
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // Real-host integration test — needs a local `sshd`.
 // ---------------------------------------------------------------------------
 

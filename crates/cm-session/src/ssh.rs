@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cm_core::Secret;
 use cm_core::latest::latest_channel;
@@ -86,6 +86,10 @@ pub enum SshError {
 /// forever; every parser loop must be bounded.
 const MAX_KBD_INTERACTIVE_ROUNDS: u32 = 16;
 const MAX_SSH_SOURCE_EVENT_BYTES: usize = 32 * 1024;
+/// Hard cap on non-terminal channel messages observed while awaiting shell
+/// confirmation before sending a startup command; keeps the pre-pump wait loop
+/// strictly bounded.
+const MAX_SHELL_READY_MESSAGES: usize = 64;
 
 /// Password mode can answer one ordinary, hidden password challenge. Other
 /// challenges (OTP, password changes, multiple or echoed prompts) require the
@@ -584,6 +588,61 @@ impl SshTerminalSession {
         options: TerminalOptions,
         terminal_staging: StreamStagingBudget,
     ) -> Result<Self, SshError> {
+        Self::connect_inner(
+            cfg,
+            target,
+            auth,
+            verifier,
+            known_hosts,
+            size,
+            options,
+            terminal_staging,
+            None,
+        )
+    }
+
+    /// Test-only helper that substitutes the russh keepalive timer duration
+    /// when `cfg.keepalive_secs` is `Some` (after running full production
+    /// validation on `cfg.keepalive_secs`). Keeps loopback tests fast without
+    /// relaxing [`SshSettings::KEEPALIVE_MIN_SECS`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_keepalive_override_for_test(
+        cfg: &SshSettings,
+        target: SessionNetworkTarget,
+        auth: SshAuthInput,
+        verifier: Arc<dyn HostKeyVerifier>,
+        known_hosts: KnownHosts,
+        size: TerminalSize,
+        options: TerminalOptions,
+        terminal_staging: StreamStagingBudget,
+        keepalive_override: Duration,
+    ) -> Result<Self, SshError> {
+        Self::connect_inner(
+            cfg,
+            target,
+            auth,
+            verifier,
+            known_hosts,
+            size,
+            options,
+            terminal_staging,
+            Some(keepalive_override),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_inner(
+        cfg: &SshSettings,
+        target: SessionNetworkTarget,
+        auth: SshAuthInput,
+        verifier: Arc<dyn HostKeyVerifier>,
+        known_hosts: KnownHosts,
+        size: TerminalSize,
+        options: TerminalOptions,
+        terminal_staging: StreamStagingBudget,
+        keepalive_override: Option<Duration>,
+    ) -> Result<Self, SshError> {
         target.validate_for_port(cfg.port)?;
         let (control_tx, control_rx) = mpsc::channel::<Msg>();
         let (admission, admission_rx) = admission::channel();
@@ -684,6 +743,7 @@ impl SshTerminalSession {
                     start,
                     driver_shutdown,
                     driver_remote.clone(),
+                    keepalive_override,
                 ));
                 driver_admission.close();
                 driver_remote.finish();
@@ -817,6 +877,47 @@ fn set_status(status: &Arc<Mutex<SessionStatus>>, new: SessionStatus) {
     }
 }
 
+/// Build the russh client config from [`SshSettings`], leaving keepalive
+/// fields at `russh::client::Config::default()` when `keepalive_secs` is `None`.
+fn build_client_config(
+    cfg: &SshSettings,
+    keepalive_override: Option<Duration>,
+) -> Result<russh::client::Config, SshError> {
+    let mut config = russh::client::Config::default();
+    if let Some(secs) = cfg.keepalive_secs {
+        SshSettings::validate_keepalive_secs(Some(secs))
+            .map_err(|e| SshError::Connect(e.to_string()))?;
+        // Verified against locked russh 0.61.2:
+        // - `Config::default()` sets `keepalive_interval: None` and
+        //   `keepalive_max: 3`.
+        // - When `keepalive_interval` is `Some(d)`, russh sends
+        //   `keepalive@openssh.com` (`want_reply = true`) once authenticated
+        //   if nothing has arrived from the server for `d`.
+        // - Any non-DISCONNECT packet received from the server (including
+        //   standard OpenSSH/russh `SSH_MSG_REQUEST_FAILURE` or
+        //   `SSH_MSG_REQUEST_SUCCESS`) resets `alive_timeouts = 0`, so keeping
+        //   `keepalive_max: 3` keeps healthy sessions alive and matches
+        //   OpenSSH's `ServerAliveCountMax 3`.
+        config.keepalive_interval =
+            Some(keepalive_override.unwrap_or_else(|| Duration::from_secs(u64::from(secs))));
+    }
+    Ok(config)
+}
+
+/// Defensively validates and normalizes `cfg.startup_command`, returning the
+/// interactive shell payload (`<cmd>\r`) or `None` when unset/empty.
+fn prepare_startup_command(cfg: &SshSettings) -> Result<Option<Vec<u8>>, SshError> {
+    SshSettings::validate_startup_command(cfg.startup_command.as_deref())
+        .map_err(|e| SshError::Connect(e.to_string()))?;
+    let Some(cmd) = SshSettings::normalize_startup_command(cfg.startup_command.clone()) else {
+        return Ok(None);
+    };
+    let mut payload = Vec::with_capacity(cmd.len() + 1);
+    payload.extend_from_slice(cmd.as_bytes());
+    payload.push(b'\r');
+    Ok(Some(payload))
+}
+
 /// The async SSH driver: connect → verify → auth → PTY + shell → byte pump.
 #[allow(clippy::too_many_arguments)]
 async fn drive(
@@ -831,6 +932,7 @@ async fn drive(
     start: Instant,
     mut shutdown_rx: watch::Receiver<bool>,
     remote: RemoteSender,
+    keepalive_override: Option<Duration>,
 ) {
     match drive_inner(
         &cfg,
@@ -844,6 +946,7 @@ async fn drive(
         start,
         &mut shutdown_rx,
         &remote,
+        keepalive_override,
     )
     .await
     {
@@ -871,7 +974,11 @@ async fn drive_inner(
     start: Instant,
     shutdown_rx: &mut watch::Receiver<bool>,
     remote: &RemoteSender,
+    keepalive_override: Option<Duration>,
 ) -> Result<(), SshError> {
+    let config = Arc::new(build_client_config(cfg, keepalive_override)?);
+    let startup_payload = prepare_startup_command(cfg)?;
+
     tracing::info!(
         host = %cfg.host,
         port = cfg.port,
@@ -879,7 +986,6 @@ async fn drive_inner(
         "ssh: connecting"
     );
 
-    let config = Arc::new(russh::client::Config::default());
     let rejected = Arc::new(Mutex::new(None::<String>));
     let handler = ClientHandler {
         host: cfg.host.clone(),
@@ -941,7 +1047,7 @@ async fn drive_inner(
         return Err(SshError::Auth("all methods rejected".to_owned()));
     }
 
-    let channel = handle.channel_open_session().await.map_err(|e| {
+    let mut channel = handle.channel_open_session().await.map_err(|e| {
         tracing::warn!(host = %cfg.host, error = %e, "ssh: channel/PTY/shell request failed");
         SshError::Channel(e.to_string())
     })?;
@@ -960,10 +1066,31 @@ async fn drive_inner(
             tracing::warn!(host = %cfg.host, error = %e, "ssh: channel/PTY/shell request failed");
             SshError::Channel(e.to_string())
         })?;
-    channel.request_shell(false).await.map_err(|e| {
-        tracing::warn!(host = %cfg.host, error = %e, "ssh: channel/PTY/shell request failed");
-        SshError::Channel(e.to_string())
-    })?;
+    if let Some(startup_payload) = startup_payload {
+        channel.request_shell(true).await.map_err(|e| {
+            tracing::warn!(host = %cfg.host, error = %e, "ssh: channel/PTY/shell request failed");
+            SshError::Channel(e.to_string())
+        })?;
+        match await_shell_ready_and_send_startup_command(
+            &mut channel,
+            &handle,
+            startup_payload,
+            &cfg.host,
+            status,
+            shutdown_rx,
+            remote,
+        )
+        .await?
+        {
+            StartupSendOutcome::Sent => {}
+            StartupSendOutcome::Cancelled => return Ok(()),
+        }
+    } else {
+        channel.request_shell(false).await.map_err(|e| {
+            tracing::warn!(host = %cfg.host, error = %e, "ssh: channel/PTY/shell request failed");
+            SshError::Channel(e.to_string())
+        })?;
+    }
 
     set_status(status, SessionStatus::Connected);
     tracing::info!(
@@ -975,6 +1102,175 @@ async fn drive_inner(
 
     pump(channel, out_rx, status, &cfg.host, shutdown_rx, remote).await;
     Ok(())
+}
+
+enum StartupSendOutcome {
+    Sent,
+    Cancelled,
+}
+
+/// Forward one inbound SSH data payload to the engine owner with the same
+/// 32 KiB per-event cap enforced by [`pump`].
+async fn forward_remote_data(
+    data: &[u8],
+    status: &Arc<Mutex<SessionStatus>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    remote: &RemoteSender,
+) -> bool {
+    if data.len() > MAX_SSH_SOURCE_EVENT_BYTES {
+        set_status(
+            status,
+            SessionStatus::Failed("SSH source event exceeded 32 KiB".to_owned()),
+        );
+        return false;
+    }
+    for part in data.chunks(REMOTE_CHUNK_BYTES) {
+        if !remote.send_async(part.to_vec(), shutdown_rx).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Write `startup_payload` once to `channel`. Never logs or includes the
+/// payload in error strings in case a user placed sensitive text in the
+/// startup command field.
+async fn write_startup_command(
+    channel: &russh::Channel<russh::client::Msg>,
+    host: &str,
+    startup_payload: Vec<u8>,
+) -> Result<(), SshError> {
+    channel.data_bytes(startup_payload).await.map_err(|e| {
+        tracing::warn!(host, error = %e, "ssh: startup command write failed");
+        SshError::Channel(format!("failed to send startup command: {e}"))
+    })
+}
+
+/// Drains already-queued channel notifications without blocking. Returns
+/// `Ok(true)` if the channel remains open, `Ok(false)` on shutdown or
+/// source-event limit, or `Err(SshError::Channel)` if the channel already
+/// closed/EOF'd.
+async fn drain_queued_startup_channel_msgs(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    host: &str,
+    status: &Arc<Mutex<SessionStatus>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    remote: &RemoteSender,
+) -> Result<bool, SshError> {
+    for _ in 0..MAX_SHELL_READY_MESSAGES {
+        let maybe_msg = tokio::select! {
+            biased;
+            msg = channel.wait() => Some(msg),
+            () = std::future::ready(()) => None,
+        };
+        let Some(incoming) = maybe_msg else {
+            return Ok(true);
+        };
+        match incoming {
+            Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => {
+                tracing::warn!(host, "ssh: channel closed while sending startup command");
+                return Err(SshError::Channel(
+                    "failed to send startup command: channel closed".to_owned(),
+                ));
+            }
+            Some(russh::ChannelMsg::Data { data })
+            | Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                if !forward_remote_data(&data, status, shutdown_rx, remote).await {
+                    return Ok(false);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(true)
+}
+
+/// Waits for shell acceptance after `request_shell(true)`, verifies the
+/// channel/session is still open, and writes the startup command payload once
+/// before `Connected` is emitted and before [`pump`] begins reading user input.
+async fn await_shell_ready_and_send_startup_command(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    handle: &russh::client::Handle<ClientHandler>,
+    startup_payload: Vec<u8>,
+    host: &str,
+    status: &Arc<Mutex<SessionStatus>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    remote: &RemoteSender,
+) -> Result<StartupSendOutcome, SshError> {
+    let mut shell_ready = false;
+    for _ in 0..MAX_SHELL_READY_MESSAGES {
+        if *shutdown_rx.borrow() {
+            return Ok(StartupSendOutcome::Cancelled);
+        }
+        let incoming = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                let _ = changed;
+                return Ok(StartupSendOutcome::Cancelled);
+            }
+            msg = channel.wait() => msg,
+        };
+        match incoming {
+            Some(russh::ChannelMsg::Success) => {
+                shell_ready = true;
+                break;
+            }
+            Some(russh::ChannelMsg::Failure) => {
+                tracing::warn!(host, "ssh: shell request rejected before startup command");
+                return Err(SshError::Channel("shell request rejected".to_owned()));
+            }
+            Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => {
+                tracing::warn!(
+                    host,
+                    "ssh: channel closed before startup command could be sent"
+                );
+                return Err(SshError::Channel(
+                    "failed to send startup command: channel closed".to_owned(),
+                ));
+            }
+            Some(russh::ChannelMsg::Data { data })
+            | Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                if !forward_remote_data(&data, status, shutdown_rx, remote).await {
+                    return Ok(StartupSendOutcome::Cancelled);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    if !shell_ready {
+        tracing::warn!(host, "ssh: shell readiness exceeded message limit");
+        return Err(SshError::Channel(
+            "failed to send startup command: shell did not confirm ready".to_owned(),
+        ));
+    }
+
+    if !drain_queued_startup_channel_msgs(channel, host, status, shutdown_rx, remote).await? {
+        return Ok(StartupSendOutcome::Cancelled);
+    }
+    if handle.is_closed() {
+        tracing::warn!(host, "ssh: session closed before startup command write");
+        return Err(SshError::Channel(
+            "failed to send startup command: session closed".to_owned(),
+        ));
+    }
+
+    write_startup_command(channel, host, startup_payload).await?;
+
+    // Yield once so the current-thread runtime flushes the queued Data message
+    // through russh's session loop, then verify the session/channel did not
+    // immediately close on the write.
+    tokio::task::yield_now().await;
+    if handle.is_closed() {
+        tracing::warn!(host, "ssh: session closed while sending startup command");
+        return Err(SshError::Channel(
+            "failed to send startup command: session closed".to_owned(),
+        ));
+    }
+    if !drain_queued_startup_channel_msgs(channel, host, status, shutdown_rx, remote).await? {
+        return Ok(StartupSendOutcome::Cancelled);
+    }
+
+    Ok(StartupSendOutcome::Sent)
 }
 
 async fn connect_approved_addresses(
@@ -1293,35 +1589,9 @@ async fn pump(
                 break;
             }
             incoming = channel.wait() => match incoming {
-                Some(russh::ChannelMsg::Data { data }) => {
-                    if data.len() > MAX_SSH_SOURCE_EVENT_BYTES {
-                        set_status(status, SessionStatus::Failed("SSH source event exceeded 32 KiB".to_owned()));
-                        break;
-                    }
-                    let mut admitted = true;
-                    for part in data.chunks(REMOTE_CHUNK_BYTES) {
-                        if !remote.send_async(part.to_vec(), shutdown_rx).await {
-                            admitted = false;
-                            break;
-                        }
-                    }
-                    if !admitted {
-                        break;
-                    }
-                }
-                Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
-                    if data.len() > MAX_SSH_SOURCE_EVENT_BYTES {
-                        set_status(status, SessionStatus::Failed("SSH source event exceeded 32 KiB".to_owned()));
-                        break;
-                    }
-                    let mut admitted = true;
-                    for part in data.chunks(REMOTE_CHUNK_BYTES) {
-                        if !remote.send_async(part.to_vec(), shutdown_rx).await {
-                            admitted = false;
-                            break;
-                        }
-                    }
-                    if !admitted {
+                Some(russh::ChannelMsg::Data { data })
+                | Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                    if !forward_remote_data(&data, status, shutdown_rx, remote).await {
                         break;
                     }
                 }
@@ -1726,5 +1996,215 @@ mod tests {
             passphrase: None,
         };
         assert!(!format!("{key_material:?}").contains("BEGIN OPENSSH"));
+    }
+
+    #[test]
+    fn build_client_config_defaults_unchanged_when_keepalive_none() {
+        let default = russh::client::Config::default();
+        let settings = SshSettings::new(
+            "example.test",
+            22,
+            "alice",
+            cm_core::SshAuthMethod::Password,
+        );
+        let built = build_client_config(&settings, None).expect("default settings valid");
+        assert_eq!(built.keepalive_interval, default.keepalive_interval);
+        assert_eq!(built.keepalive_interval, None);
+        assert_eq!(built.keepalive_max, default.keepalive_max);
+        assert_eq!(built.keepalive_max, 3);
+
+        // Even with a test override supplied, `keepalive_secs: None` keeps
+        // keepalive disabled so defaults stay untouched.
+        let built_with_override = build_client_config(&settings, Some(Duration::from_millis(50)))
+            .expect("default settings valid");
+        assert_eq!(built_with_override.keepalive_interval, None);
+        assert_eq!(built_with_override.keepalive_max, default.keepalive_max);
+    }
+
+    #[test]
+    fn build_client_config_sets_interval_and_rejects_out_of_range() {
+        let default = russh::client::Config::default();
+        let min_settings = SshSettings::new(
+            "example.test",
+            22,
+            "alice",
+            cm_core::SshAuthMethod::Password,
+        )
+        .with_keepalive_secs(Some(SshSettings::KEEPALIVE_MIN_SECS));
+        let built_min = build_client_config(&min_settings, None).expect("min keepalive valid");
+        assert_eq!(
+            built_min.keepalive_interval,
+            Some(Duration::from_secs(u64::from(
+                SshSettings::KEEPALIVE_MIN_SECS
+            )))
+        );
+        assert_eq!(built_min.keepalive_max, default.keepalive_max);
+
+        let max_settings = SshSettings::new(
+            "example.test",
+            22,
+            "alice",
+            cm_core::SshAuthMethod::Password,
+        )
+        .with_keepalive_secs(Some(SshSettings::KEEPALIVE_MAX_SECS));
+        let built_max = build_client_config(&max_settings, None).expect("max keepalive valid");
+        assert_eq!(
+            built_max.keepalive_interval,
+            Some(Duration::from_secs(u64::from(
+                SshSettings::KEEPALIVE_MAX_SECS
+            )))
+        );
+
+        let built_override = build_client_config(&min_settings, Some(Duration::from_millis(100)))
+            .expect("override valid when keepalive_secs is valid");
+        assert_eq!(
+            built_override.keepalive_interval,
+            Some(Duration::from_millis(100))
+        );
+
+        for invalid in [
+            0,
+            SshSettings::KEEPALIVE_MIN_SECS - 1,
+            SshSettings::KEEPALIVE_MAX_SECS + 1,
+        ] {
+            let mut bad = SshSettings::new(
+                "example.test",
+                22,
+                "alice",
+                cm_core::SshAuthMethod::Password,
+            );
+            bad.keepalive_secs = Some(invalid);
+            assert!(
+                matches!(
+                    build_client_config(&bad, Some(Duration::from_millis(100))),
+                    Err(SshError::Connect(_))
+                ),
+                "expected invalid keepalive {invalid} to be rejected even with override"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_startup_command_normalizes_appends_cr_and_rejects_invalid() {
+        let mut settings = SshSettings::new(
+            "example.test",
+            22,
+            "alice",
+            cm_core::SshAuthMethod::Password,
+        );
+        assert_eq!(prepare_startup_command(&settings).unwrap(), None);
+
+        settings.startup_command = Some(String::new());
+        assert_eq!(prepare_startup_command(&settings).unwrap(), None);
+
+        settings.startup_command = Some("echo ready".to_owned());
+        assert_eq!(
+            prepare_startup_command(&settings).unwrap(),
+            Some(b"echo ready\r".to_vec())
+        );
+
+        let max_cmd = "a".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES);
+        settings.startup_command = Some(max_cmd.clone());
+        let mut expected_max = max_cmd.into_bytes();
+        expected_max.push(b'\r');
+        assert_eq!(
+            prepare_startup_command(&settings).unwrap(),
+            Some(expected_max)
+        );
+
+        let secret_newline = "DO_NOT_ECHO_TOKEN\nsecond-line";
+        settings.startup_command = Some(secret_newline.to_owned());
+        let err = prepare_startup_command(&settings).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("DO_NOT_ECHO_TOKEN"),
+            "error leaked command: {msg}"
+        );
+
+        let over_limit = format!(
+            "DO_NOT_ECHO_OVER_{}",
+            "x".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES)
+        );
+        settings.startup_command = Some(over_limit);
+        let err = prepare_startup_command(&settings).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("DO_NOT_ECHO_OVER"),
+            "error leaked command: {msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_startup_command_returns_channel_error_when_session_closed() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host_key_path = dir.path().join("hostkey");
+        let status = Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-q", "-f"])
+            .arg(&host_key_path)
+            .status()
+            .expect("run ssh-keygen");
+        assert!(status.success());
+        let host_key = load_secret_key(&host_key_path, None).expect("load host key");
+
+        let mut server_cfg = crate::test_support::SshServerConfig::new(host_key);
+        server_cfg.accept_password = Some("pw".to_owned());
+        let server = crate::test_support::LoopbackSshServer::spawn(server_cfg);
+
+        struct AcceptAllHandler;
+        impl russh::client::Handler for AcceptAllHandler {
+            type Error = russh::Error;
+            async fn check_server_key(&mut self, _: &PublicKey) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut handle = russh::client::connect(
+                Arc::new(russh::client::Config::default()),
+                ("127.0.0.1", server.port),
+                AcceptAllHandler,
+            )
+            .await
+            .expect("connect loopback");
+            assert!(
+                handle
+                    .authenticate_password("tester", "pw")
+                    .await
+                    .expect("auth")
+                    .success()
+            );
+            let mut channel = handle.channel_open_session().await.expect("open session");
+            handle
+                .disconnect(russh::Disconnect::ByApplication, "close for test", "en")
+                .await
+                .expect("disconnect");
+            // Wait until the background session task exits so `channel.data_bytes`
+            // hits a genuine `SendError` write failure.
+            while channel.wait().await.is_some() {}
+
+            let err = write_startup_command(
+                &channel,
+                "127.0.0.1",
+                b"SECRET_PAYLOAD_NEVER_LOG\r".to_vec(),
+            )
+            .await
+            .expect_err("closed channel write must fail");
+            let msg = err.to_string();
+            assert!(
+                matches!(err, SshError::Channel(_)),
+                "expected SshError::Channel, got {err:?}"
+            );
+            assert!(
+                !msg.contains("SECRET_PAYLOAD_NEVER_LOG"),
+                "error leaked startup command: {msg}"
+            );
+        });
     }
 }
