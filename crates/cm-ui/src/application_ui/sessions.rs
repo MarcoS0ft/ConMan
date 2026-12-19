@@ -21,6 +21,7 @@ use cm_core::{
         AppCommand, AppError, AppNotification, AppResult, ChallengeId, ChallengeKind,
         ChallengeResponse, RequestId, SessionId, SessionTarget, SubmitError,
     },
+    pane::{MAX_PANES, PaneGroup, PaneLayout, Side},
     terminal::{GridSnapshot, TerminalSize},
 };
 use slint::{
@@ -112,19 +113,78 @@ struct SessionKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TabGroupId(u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SplitAxis {
-    Horizontal,
-    Vertical,
-}
-
 #[derive(Debug)]
 struct SessionPaneGroup {
     row_id: i32,
     panes: Vec<SessionKey>,
-    focused: usize,
-    split_axis: Option<SplitAxis>,
-    split_ratio: f32,
+    pane_group: PaneGroup,
+    zoomed_pane: Option<usize>,
+}
+
+impl SessionPaneGroup {
+    fn single(row_id: i32, key: SessionKey) -> Self {
+        Self {
+            row_id,
+            panes: vec![key],
+            pane_group: PaneGroup::single(),
+            zoomed_pane: None,
+        }
+    }
+
+    fn focused(&self) -> usize {
+        self.pane_group.focused()
+    }
+
+    fn focused_key(&self) -> Option<SessionKey> {
+        self.panes.get(self.pane_group.focused()).copied()
+    }
+
+    fn set_focused(&mut self, pane: usize) {
+        self.pane_group.set_focused(pane);
+    }
+
+    fn split_at(
+        &mut self,
+        target_pane: usize,
+        layout: PaneLayout,
+        side: Side,
+        key: SessionKey,
+    ) -> Option<usize> {
+        let new_id = self.pane_group.split_at(target_pane, layout, side)?;
+        self.panes.push(key);
+        debug_assert_eq!(self.panes.len(), self.pane_group.count());
+        debug_assert_eq!(new_id, self.panes.len() - 1);
+        self.zoomed_pane = None;
+        Some(new_id)
+    }
+
+    fn remove_pane(&mut self, pane_index: usize) -> Option<SessionKey> {
+        if pane_index >= self.panes.len() {
+            return None;
+        }
+        if self.panes.len() <= 1 {
+            self.zoomed_pane = None;
+            return Some(self.panes.remove(0));
+        }
+        self.pane_group.close(pane_index)?;
+        let key = self.panes.remove(pane_index);
+        debug_assert_eq!(self.panes.len(), self.pane_group.count());
+        self.zoomed_pane = match self.zoomed_pane {
+            Some(z) if z == pane_index || self.panes.len() <= 1 => None,
+            Some(z) if z > pane_index => Some(z - 1),
+            other => other,
+        };
+        Some(key)
+    }
+
+    fn retain_sessions(&mut self, desired: &HashSet<SessionKey>) -> bool {
+        for idx in (0..self.panes.len()).rev() {
+            if !desired.contains(&self.panes[idx]) {
+                let _ = self.remove_pane(idx);
+            }
+        }
+        !self.panes.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +194,9 @@ enum OpenPlacement {
         group: TabGroupId,
         tab_row_id: i32,
         anchor: SessionKey,
-        axis: SplitAxis,
+        target_pane: usize,
+        layout: PaneLayout,
+        side: Side,
     },
 }
 
@@ -601,19 +663,10 @@ pub(super) fn reconcile_bootstrap_roster(
         }
 
         let retired = views.into_values().collect::<Vec<_>>();
-        state.sessions.pane_groups.retain(|_, group| {
-            group.panes.retain(|key| desired.contains(key));
-            if group.panes.is_empty() {
-                false
-            } else {
-                group.focused = group.focused.min(group.panes.len() - 1);
-                if group.panes.len() == 1 {
-                    group.split_axis = None;
-                    group.split_ratio = 0.5;
-                }
-                true
-            }
-        });
+        state
+            .sessions
+            .pane_groups
+            .retain(|_, group| group.retain_sessions(&desired));
         let live_groups = state
             .sessions
             .pane_groups
@@ -669,7 +722,7 @@ pub(super) fn reconcile_bootstrap_roster(
             .iter()
             .filter_map(|id| {
                 let group = state.sessions.pane_groups.get(id)?;
-                let key = *group.panes.get(group.focused)?;
+                let key = group.focused_key()?;
                 let view = state.sessions.view(key)?;
                 Some(TabItem {
                     title: view.title.clone().into(),
@@ -747,7 +800,7 @@ pub(super) fn refresh_session_colors(ui: &AppWindow, shared: &SharedUiState) {
             .iter()
             .filter_map(|id| {
                 let group = state.sessions.pane_groups.get(id)?;
-                let key = *group.panes.get(group.focused)?;
+                let key = group.focused_key()?;
                 let view = state.sessions.view(key)?;
                 Some((group.row_id, session_color_label(&state, view)))
             })
@@ -831,7 +884,7 @@ impl SessionUiState {
 
     fn key_at(&self, index: usize) -> Option<SessionKey> {
         let group = self.pane_groups.get(self.tab_order.get(index)?)?;
-        group.panes.get(group.focused).copied()
+        group.focused_key()
     }
 
     fn group_for_key(&self, key: SessionKey) -> Option<TabGroupId> {
@@ -847,7 +900,7 @@ impl SessionUiState {
         let Some(group) = self.pane_groups.get(&group_id) else {
             return true;
         };
-        group.panes.len() <= 1 || group.panes.get(group.focused) == Some(&key)
+        group.panes.len() <= 1 || group.focused_key() == Some(key)
     }
 
     fn tab_index_for_key(&self, key: SessionKey) -> Option<usize> {
@@ -860,16 +913,8 @@ impl SessionUiState {
     fn insert_single_tab(&mut self, key: SessionKey, row_id: i32) -> Option<(TabGroupId, usize)> {
         let id = self.allocate_group_id()?;
         self.tab_order.push(id);
-        self.pane_groups.insert(
-            id,
-            SessionPaneGroup {
-                row_id,
-                panes: vec![key],
-                focused: 0,
-                split_axis: None,
-                split_ratio: 0.5,
-            },
-        );
+        self.pane_groups
+            .insert(id, SessionPaneGroup::single(row_id, key));
         Some((id, self.tab_order.len() - 1))
     }
 
@@ -1052,26 +1097,28 @@ fn sync_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState, force_rebuild
                 Vec::new(),
                 Vec::new(),
                 0,
-                group.focused,
+                group.focused(),
             )
         } else {
-            let horizontal = group.split_axis != Some(SplitAxis::Vertical);
-            let ratio = group.split_ratio.clamp(0.15, 0.85);
-            let mut cells = Vec::with_capacity(group.panes.len());
-            for (index, key) in group.panes.iter().copied().enumerate() {
-                let Some(view) = state.sessions.view(key) else {
+            let rects =
+                if let Some(zoomed) = group.zoomed_pane.filter(|&pane| pane < group.panes.len()) {
+                    vec![cm_core::pane::PaneRect {
+                        pane: zoomed,
+                        x: 0.0,
+                        y: 0.0,
+                        w: 1.0,
+                        h: 1.0,
+                    }]
+                } else {
+                    group.pane_group.rects()
+                };
+            let mut cells = Vec::with_capacity(rects.len());
+            for rect in rects {
+                let Some(&key) = group.panes.get(rect.pane) else {
                     continue;
                 };
-                let (x, y, w, h) = if horizontal {
-                    if index == 0 {
-                        (0.0, 0.0, ratio, 1.0)
-                    } else {
-                        (ratio, 0.0, 1.0 - ratio, 1.0)
-                    }
-                } else if index == 0 {
-                    (0.0, 0.0, 1.0, ratio)
-                } else {
-                    (0.0, ratio, 1.0, 1.0 - ratio)
+                let Some(view) = state.sessions.view(key) else {
+                    continue;
                 };
                 let frame = if view.kind == ConnectionKind::Rdp {
                     view.rdp_frame
@@ -1091,15 +1138,15 @@ fn sync_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState, force_rebuild
                         )
                     });
                 cells.push(crate::PaneCell {
-                    pane: index as i32,
+                    pane: rect.pane as i32,
                     session_id: view.key.id.0.to_string().into(),
                     session_generation: view.key.generation.to_string().into(),
                     title: view.title.clone().into(),
                     kind: connection_kind_tag(view.kind).into(),
-                    x,
-                    y,
-                    w,
-                    h,
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
                     frame,
                     is_rdp: view.kind == ConnectionKind::Rdp,
                     status: view.status.clone().into(),
@@ -1112,22 +1159,36 @@ fn sync_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState, force_rebuild
                     color_label: session_color_label(&state, view),
                 });
             }
-            let divider = crate::PaneDivider {
-                split: 0,
-                is_vertical: horizontal,
-                x: if horizontal { ratio } else { 0.0 },
-                y: if horizontal { 0.0 } else { ratio },
-                extent: 1.0,
-                axis_extent: 1.0,
-                ratio,
+            let dividers = if group.zoomed_pane.is_some() {
+                Vec::new()
+            } else {
+                group
+                    .pane_group
+                    .dividers()
+                    .into_iter()
+                    .map(|divider| crate::PaneDivider {
+                        split: divider.split as i32,
+                        is_vertical: divider.is_vertical,
+                        x: divider.x,
+                        y: divider.y,
+                        extent: divider.extent,
+                        axis_extent: divider.axis_extent,
+                        ratio: divider.ratio,
+                    })
+                    .collect()
+            };
+            let layout = match group.pane_group.layout() {
+                PaneLayout::Single => 0,
+                PaneLayout::HSplit => 1,
+                PaneLayout::VSplit => 2,
             };
             (
                 cells_model,
                 dividers_model,
                 cells,
-                vec![divider],
-                if horizontal { 1 } else { 2 },
-                group.focused,
+                dividers,
+                layout,
+                group.focused(),
             )
         }
     };
@@ -1357,14 +1418,11 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
             if let Some(group) = state.sessions.pane_groups.get_mut(&group_id)
                 && let Some(pane_index) = group.panes.iter().position(|pane| *pane == key)
             {
-                group.panes.remove(pane_index);
+                let _ = group.remove_pane(pane_index);
                 if group.panes.is_empty() {
                     group_removed = true;
                 } else {
-                    if group.focused >= group.panes.len() {
-                        group.focused = group.panes.len() - 1;
-                    }
-                    remaining = Some((group.panes.len(), group.focused, group.row_id));
+                    remaining = Some((group.panes.len(), group.focused(), group.row_id));
                 }
             }
             if group_removed {
@@ -1436,8 +1494,8 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
                     .pane_groups
                     .values()
                     .find(|g| g.row_id == row_id)
-                    .and_then(|g| g.panes.get(g.focused))
-                    .and_then(|key| state.sessions.view(*key))
+                    .and_then(|g| g.focused_key())
+                    .and_then(|key| state.sessions.view(key))
                     .map(|view| session_color_label(&state, view))
                 {
                     row.color_label = color;
@@ -1787,9 +1845,13 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                     drop(state);
                     return;
                 };
-                if group.panes.len() >= 2 {
+                if group.panes.len() >= MAX_PANES {
                     drop(state);
-                    super::push_toast(&ui, &shared, "This tab already has the maximum of two panes.");
+                    super::push_toast(
+                        &ui,
+                        &shared,
+                        &format!("This tab already has the maximum of {MAX_PANES} panes."),
+                    );
                     return;
                 }
                 if state.sessions.pending.values().any(|action| matches!(action,
@@ -1803,7 +1865,9 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                     group: group_id,
                     tab_row_id: group.row_id,
                     anchor,
-                    axis: SplitAxis::Horizontal,
+                    target_pane: group.focused(),
+                    layout: PaneLayout::HSplit,
+                    side: Side::After,
                 }
             };
             open_saved_connection(&ui, &shared, id, placement);
@@ -1862,8 +1926,8 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 if pane >= group.panes.len() {
                     return;
                 }
-                let previous_key = group.panes.get(group.focused).copied();
-                group.focused = pane;
+                let previous_key = group.focused_key();
+                group.set_focused(pane);
                 (previous_key, group.panes[pane])
             };
             if let Some(tab_index) = index {
@@ -1882,7 +1946,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                         .iter()
                         .position(|candidate| *candidate == current)
                 {
-                    group.focused = pane;
+                    group.set_focused(pane);
                 }
             }
             refresh_session_colors(&ui, &shared);
@@ -1902,7 +1966,10 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         let shared = shared.clone();
         let weak = ui.as_weak();
         move |split, ratio| {
-            if split != 0 || !ratio.is_finite() {
+            let Ok(split) = usize::try_from(split) else {
+                return;
+            };
+            if !ratio.is_finite() {
                 return;
             }
             let Some(ui) = weak.upgrade() else { return };
@@ -1917,12 +1984,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 let Some(group) = state.sessions.pane_groups.get_mut(&group_id) else {
                     return;
                 };
-                if group.panes.len() != 2 {
-                    false
-                } else {
-                    group.split_ratio = ratio.clamp(0.15, 0.85);
-                    true
-                }
+                group.pane_group.resize_split(split, ratio)
             };
             if changed {
                 rebuild_browser_pane_cells(&ui, &shared);
@@ -2835,7 +2897,7 @@ fn open_terminal_search(ui: &AppWindow, shared: &SharedUiState) {
                 .sessions
                 .group_for_key(view.key)
                 .and_then(|group_id| state.sessions.pane_groups.get(&group_id))
-                .map_or(0, |group| group.focused),
+                .map_or(0, |group| group.focused()),
         }
     };
     if shared.borrow().sessions.terminal_search.open {
@@ -5288,7 +5350,9 @@ pub(super) fn handle_completion(
                         group,
                         tab_row_id,
                         anchor,
-                        axis,
+                        target_pane,
+                        layout,
+                        side,
                     } => {
                         let index = state
                             .sessions
@@ -5302,8 +5366,8 @@ pub(super) fn handle_completion(
                                 .get(&group)
                                 .is_some_and(|pane_group| {
                                     pane_group.row_id == tab_row_id
-                                        && pane_group.panes.len() == 1
-                                        && pane_group.panes[0] == anchor
+                                        && pane_group.panes.len() < MAX_PANES
+                                        && pane_group.panes.get(target_pane) == Some(&anchor)
                                 });
                         let row_valid = index
                             .and_then(|index| ui.get_tabs().row_data(index))
@@ -5314,22 +5378,31 @@ pub(super) fn handle_completion(
                                 .current
                                 .as_ref()
                                 .is_some_and(|current| current.key == anchor);
-                            let group_state = state.sessions.pane_groups.get_mut(&group).unwrap();
-                            group_state.panes.push(key);
-                            group_state.split_axis = Some(axis);
-                            group_state.split_ratio = 0.5;
-                            let count = group_state.panes.len() as i32;
-                            let unfocused_anchor = if focus_new {
-                                group_state.focused = 1;
-                                if let Some(current) = state.sessions.current.replace(view) {
-                                    state.sessions.background.insert(current.key, current);
-                                }
-                                Some(anchor)
+                            let split_result = state.sessions.pane_groups.get_mut(&group).and_then(
+                                |group_state| {
+                                    let prev_focused = group_state.focused();
+                                    let new_id =
+                                        group_state.split_at(target_pane, layout, side, key)?;
+                                    if !focus_new {
+                                        group_state.set_focused(prev_focused);
+                                    }
+                                    Some((group_state.panes.len() as i32, new_id))
+                                },
+                            );
+                            if let Some((count, _new_id)) = split_result {
+                                let unfocused_anchor = if focus_new {
+                                    if let Some(current) = state.sessions.current.replace(view) {
+                                        state.sessions.background.insert(current.key, current);
+                                    }
+                                    Some(anchor)
+                                } else {
+                                    state.sessions.background.insert(key, view);
+                                    None
+                                };
+                                Some((index, tab_row_id, focus_new, count, unfocused_anchor))
                             } else {
-                                state.sessions.background.insert(key, view);
                                 None
-                            };
-                            Some((index, tab_row_id, focus_new, count, unfocused_anchor))
+                            }
                         } else {
                             None
                         }
@@ -5408,6 +5481,8 @@ pub(super) fn handle_completion(
                 repaint_terminal_frame(ui, shared, key);
                 rebuild_browser_pane_cells(ui, shared);
                 ui.invoke_focus_active_session();
+            } else if ui.get_active_tab() == tab_index as i32 {
+                rebuild_browser_pane_cells(ui, shared);
             }
             refresh_session_actions(ui, shared);
             if session.kind != ConnectionKind::Rdp {
@@ -11333,5 +11408,147 @@ mod tests {
             "pane-cells ModelRc must still never be replaced after divider move"
         );
         assert!((ui.get_pane_cells().row_data(0).unwrap().w - 0.35).abs() < 1e-4);
+    }
+
+    #[test]
+    fn browser_session_pane_group_supports_multipane_tree_dividers_and_resize() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+
+        // Capability flags remain false in Commit 4.
+        assert!(!ui.get_pane_split_available());
+        assert!(!ui.get_pane_move_available());
+        assert!(!ui.get_pane_detach_available());
+        assert!(!ui.get_pane_broadcast_available());
+        assert!(!ui.get_qc_save_available());
+        assert!(!ui.get_layouts_available());
+
+        let first = open_test_ssh_session(&ui, &app, &shared, SessionId(921), 1);
+
+        // Open pane 1 (HSplit After pane 0) -> 2 equal panes.
+        ui.invoke_connect_in_split_row("421".into());
+        let (req2, _) = app.0.borrow_mut().take_command().expect("split 2 request");
+        let second = SessionKey {
+            id: SessionId(922),
+            generation: 2,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req2,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: second.id,
+                generation: second.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+
+        // Open pane 2 (HSplit After pane 1) -> 3 autobalanced 1/3 panes, 2 dividers.
+        ui.invoke_connect_in_split_row("421".into());
+        let (req3, _) = app.0.borrow_mut().take_command().expect("split 3 request");
+        let third = SessionKey {
+            id: SessionId(923),
+            generation: 3,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req3,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: third.id,
+                generation: third.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().pane_count, 3);
+        assert_eq!(ui.get_pane_cells().row_count(), 3);
+        assert_eq!(ui.get_pane_dividers().row_count(), 2);
+        for row in 0..3 {
+            let w = ui.get_pane_cells().row_data(row).unwrap().w;
+            assert!((w - (1.0 / 3.0)).abs() < 1e-3, "pane {row} width = {w}");
+        }
+
+        // Open pane 3 via VSplit Side::Before targeting pane 1 -> 4 panes, 3 dividers.
+        let group_id = shared.borrow().sessions.group_for_key(first).unwrap();
+        let tab_row_id = shared.borrow().sessions.pane_groups[&group_id].row_id;
+        open_saved_connection(
+            &ui,
+            &shared,
+            ConnectionId::new(421),
+            OpenPlacement::Split {
+                group: group_id,
+                tab_row_id,
+                anchor: second,
+                target_pane: 1,
+                layout: PaneLayout::VSplit,
+                side: Side::Before,
+            },
+        );
+        let (req4, _) = app.0.borrow_mut().take_command().expect("split 4 request");
+        let fourth = SessionKey {
+            id: SessionId(924),
+            generation: 4,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req4,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: fourth.id,
+                generation: fourth.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+
+        assert_eq!(ui.get_pane_cells().row_count(), 4);
+        assert_eq!(ui.get_pane_dividers().row_count(), 3);
+        let cell1 = ui.get_pane_cells().row_data(1).unwrap();
+        let cell3 = ui.get_pane_cells().row_data(3).unwrap();
+        assert!(
+            cell3.y < cell1.y,
+            "Side::Before VSplit must place new pane 3 above target pane 1"
+        );
+
+        // Resize divider 1 (not divider 0) via on_pane_divider_moved.
+        let before_ratio = ui.get_pane_dividers().row_data(1).unwrap().ratio;
+        let new_ratio = if (before_ratio - 0.7).abs() > 0.05 {
+            0.7
+        } else {
+            0.3
+        };
+        ui.invoke_pane_divider_moved(1, new_ratio);
+        let after_ratio = ui.get_pane_dividers().row_data(1).unwrap().ratio;
+        assert!((after_ratio - new_ratio).abs() < 1e-4);
+
+        // Closing pane 1 renumbers leaves densely and keeps panes.len() == pane_group.count().
+        ui.invoke_pane_disconnect(1);
+        let (close_req, _) = app.0.borrow_mut().take_command().expect("close pane 1");
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            close_req,
+            &Ok(AppResult::SessionClosed)
+        ));
+        assert_eq!(ui.get_pane_cells().row_count(), 3);
+        assert_eq!(ui.get_pane_dividers().row_count(), 2);
+        let state = shared.borrow();
+        let group = &state.sessions.pane_groups[&group_id];
+        assert_eq!(group.panes.len(), 3);
+        assert_eq!(group.pane_group.count(), 3);
+        assert_eq!(group.panes, vec![first, third, fourth]);
     }
 }
