@@ -55,6 +55,40 @@ pub const MIN_SPLIT_RATIO: f32 = 0.15;
 /// Maximum first-child fraction for any split divider.
 pub const MAX_SPLIT_RATIO: f32 = 0.85;
 
+/// Bounded step budget for iterative tree-to-shape and shape-to-tree traversals.
+/// Any valid full binary tree with `n <= MAX_PANES` leaves has `2n - 1` nodes
+/// and requires `3n - 2` post-order work frames (`16` for `MAX_PANES = 6`).
+const MAX_SHAPE_STEPS: usize = MAX_PANES * 4;
+
+/// Tolerance used when inferring whether a restored split matches its natural
+/// auto-balanced share (`w_first / (w_first + w_second)`) or was manually
+/// resized.
+const AUTOBALANCE_RATIO_EPS: f32 = 1e-4;
+
+/// Structural mirror of one node in a [`PaneGroup`] split tree.
+///
+/// Carries split directions, ratios, and dense leaf ids without exposing tree
+/// internals or taking a `serde` dependency. Higher layers (`cm-ui`) translate
+/// between this shape and `cm-core`'s persisted layout snapshots.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PaneShapeNode {
+    Leaf(usize),
+    Split {
+        dir: PaneLayout,
+        ratio: f32,
+        first: Box<PaneShapeNode>,
+        second: Box<PaneShapeNode>,
+    },
+}
+
+/// Complete structural shape of a [`PaneGroup`]: split tree plus focused pane
+/// id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaneGroupShape {
+    pub root: PaneShapeNode,
+    pub focused: usize,
+}
+
 /// A fractional (0.0..=1.0) rectangle for one pane, relative to the session
 /// area's top-left corner — the shape the UI layer positions a `PaneSlot` at
 /// (`x * area.width`, `y * area.height`,...). Indexed by pane id: see
@@ -361,6 +395,52 @@ impl Node {
             }
         }
     }
+
+    /// Bounded iterative conversion into the public [`PaneShapeNode`] mirror.
+    fn to_shape(&self) -> PaneShapeNode {
+        enum Frame<'a> {
+            Visit(&'a Node),
+            BuildSplit { dir: PaneLayout, ratio: f32 },
+        }
+
+        let mut work = Vec::with_capacity(MAX_PANES * 2);
+        let mut built = Vec::with_capacity(MAX_PANES);
+        work.push(Frame::Visit(self));
+
+        for _ in 0..MAX_SHAPE_STEPS {
+            let Some(frame) = work.pop() else {
+                break;
+            };
+            match frame {
+                Frame::Visit(Node::Leaf(id)) => {
+                    built.push(PaneShapeNode::Leaf(*id));
+                }
+                Frame::Visit(Node::Split {
+                    dir, ratio, a, b, ..
+                }) => {
+                    work.push(Frame::BuildSplit {
+                        dir: *dir,
+                        ratio: *ratio,
+                    });
+                    work.push(Frame::Visit(b.as_ref()));
+                    work.push(Frame::Visit(a.as_ref()));
+                }
+                Frame::BuildSplit { dir, ratio } => {
+                    if let (Some(second), Some(first)) = (built.pop(), built.pop()) {
+                        built.push(PaneShapeNode::Split {
+                            dir,
+                            ratio,
+                            first: Box::new(first),
+                            second: Box::new(second),
+                        });
+                    }
+                }
+            }
+        }
+
+        debug_assert!(work.is_empty() && built.len() == 1);
+        built.pop().unwrap_or(PaneShapeNode::Leaf(0))
+    }
 }
 
 /// Logical grouping of panes for one tab: a recursive binary split tree
@@ -637,6 +717,141 @@ impl PaneGroup {
             &mut index,
             ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO),
         )
+    }
+
+    /// Export the exact tree structure, split directions, ratios, dense leaf
+    /// ids, and focused pane id as a [`PaneGroupShape`].
+    #[must_use]
+    pub fn to_shape(&self) -> PaneGroupShape {
+        PaneGroupShape {
+            root: self.root.to_shape(),
+            focused: self.focused,
+        }
+    }
+
+    /// Defensively reconstruct a [`PaneGroup`] from a [`PaneGroupShape`].
+    ///
+    /// Returns `None` for any shape a valid [`PaneGroup`] could not have
+    /// produced:
+    /// - [`PaneLayout::Single`] used as a split direction,
+    /// - non-finite ratios or ratios outside `MIN_SPLIT_RATIO..=MAX_SPLIT_RATIO`,
+    /// - leaf count `== 0` or `> MAX_PANES`, or node depth `> MAX_PANES`,
+    /// - leaf ids not forming a dense permutation of `0..leaf_count`,
+    /// - `focused >= leaf_count`.
+    ///
+    /// Splits whose ratio differs from their natural auto-balanced share
+    /// (`left_shares / (left_shares + right_shares)`) beyond epsilon are marked
+    /// manually pinned so subsequent splits/closes preserve user-resized
+    /// dividers until [`Self::equalize`].
+    #[must_use]
+    pub fn from_shape(shape: &PaneGroupShape) -> Option<Self> {
+        enum Frame<'a> {
+            Visit(&'a PaneShapeNode, usize),
+            BuildSplit { dir: PaneLayout, ratio: f32 },
+        }
+
+        let mut work: Vec<Frame<'_>> = Vec::with_capacity(MAX_PANES * 2);
+        let mut built: Vec<(Node, Option<(PaneLayout, usize)>)> = Vec::with_capacity(MAX_PANES);
+        let mut seen = [false; MAX_PANES];
+        let mut leaf_count: usize = 0;
+
+        work.push(Frame::Visit(&shape.root, 1));
+
+        for _ in 0..MAX_SHAPE_STEPS {
+            let Some(frame) = work.pop() else {
+                break;
+            };
+            match frame {
+                Frame::Visit(node, depth) => {
+                    if depth > MAX_PANES {
+                        return None;
+                    }
+                    match node {
+                        PaneShapeNode::Leaf(id) => {
+                            let id = *id;
+                            if id >= MAX_PANES || seen[id] {
+                                return None;
+                            }
+                            seen[id] = true;
+                            leaf_count += 1;
+                            if leaf_count > MAX_PANES {
+                                return None;
+                            }
+                            built.push((Node::Leaf(id), None));
+                        }
+                        PaneShapeNode::Split {
+                            dir,
+                            ratio,
+                            first,
+                            second,
+                        } => {
+                            if !matches!(dir, PaneLayout::HSplit | PaneLayout::VSplit) {
+                                return None;
+                            }
+                            if !ratio.is_finite()
+                                || !(MIN_SPLIT_RATIO..=MAX_SPLIT_RATIO).contains(ratio)
+                            {
+                                return None;
+                            }
+                            let next_depth = depth + 1;
+                            if next_depth > MAX_PANES {
+                                return None;
+                            }
+                            work.push(Frame::BuildSplit {
+                                dir: *dir,
+                                ratio: *ratio,
+                            });
+                            work.push(Frame::Visit(second.as_ref(), next_depth));
+                            work.push(Frame::Visit(first.as_ref(), next_depth));
+                        }
+                    }
+                }
+                Frame::BuildSplit { dir, ratio } => {
+                    let (b, right_run) = built.pop()?;
+                    let (a, left_run) = built.pop()?;
+                    let left_shares = match left_run {
+                        Some((d, shares)) if d == dir => shares,
+                        _ => 1,
+                    };
+                    let right_shares = match right_run {
+                        Some((d, shares)) if d == dir => shares,
+                        _ => 1,
+                    };
+                    let total = left_shares + right_shares;
+                    let expected =
+                        (left_shares as f32 / total as f32).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+                    let manual = (ratio - expected).abs() > AUTOBALANCE_RATIO_EPS;
+                    let run_info = if manual { None } else { Some((dir, total)) };
+                    built.push((
+                        Node::Split {
+                            dir,
+                            ratio,
+                            manual,
+                            a: Box::new(a),
+                            b: Box::new(b),
+                        },
+                        run_info,
+                    ));
+                }
+            }
+        }
+
+        if !work.is_empty() || built.len() != 1 || leaf_count == 0 || leaf_count > MAX_PANES {
+            return None;
+        }
+        if !seen[..leaf_count].iter().all(|&present| present) {
+            return None;
+        }
+        if shape.focused >= leaf_count {
+            return None;
+        }
+
+        let (root, _) = built.pop()?;
+        Some(Self {
+            root,
+            count: leaf_count,
+            focused: shape.focused,
+        })
     }
 }
 
@@ -1562,5 +1777,582 @@ mod tests {
         assert!(saw_swap, "sweep must execute valid swaps");
         assert!(saw_resize, "sweep must execute valid resizes");
         assert!(saw_equalize, "sweep must execute equalizes");
+    }
+
+    fn split_node(
+        dir: PaneLayout,
+        ratio: f32,
+        first: PaneShapeNode,
+        second: PaneShapeNode,
+    ) -> PaneShapeNode {
+        PaneShapeNode::Split {
+            dir,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn assert_shape_roundtrip_matches(g: &PaneGroup) {
+        let shape = g.to_shape();
+        let g2 = PaneGroup::from_shape(&shape).expect("valid PaneGroup shape must round-trip");
+        assert_eq!(g2.count(), g.count(), "count mismatch after round-trip");
+        assert_eq!(
+            g2.focused(),
+            g.focused(),
+            "focused mismatch after round-trip"
+        );
+        assert_eq!(g2.layout(), g.layout(), "layout mismatch after round-trip");
+        assert_eq!(g2.rects(), g.rects(), "rects mismatch after round-trip");
+        assert_eq!(
+            g2.dividers(),
+            g.dividers(),
+            "dividers mismatch after round-trip"
+        );
+        assert_eq!(g2.to_shape(), shape, "re-exported shape mismatch");
+
+        let mut ids_orig = Vec::new();
+        let mut ids_rt = Vec::new();
+        collect_leaf_ids(&g.root, &mut ids_orig);
+        collect_leaf_ids(&g2.root, &mut ids_rt);
+        assert_eq!(ids_rt, ids_orig, "leaf id preorder mismatch");
+
+        assert_group_invariants(&g2);
+    }
+
+    #[test]
+    fn shape_roundtrip_single_and_maximal_depth_chain() {
+        let single = PaneGroup::single();
+        assert_eq!(
+            single.to_shape(),
+            PaneGroupShape {
+                root: PaneShapeNode::Leaf(0),
+                focused: 0,
+            }
+        );
+        assert_shape_roundtrip_matches(&single);
+
+        // Maximal 6-pane linear chain has node depth == MAX_PANES (6).
+        let mut chain = PaneGroup::single();
+        for _ in 1..MAX_PANES {
+            chain.split(PaneLayout::HSplit).unwrap();
+        }
+        assert_eq!(chain.count(), MAX_PANES);
+        chain.set_focused(3);
+        assert_shape_roundtrip_matches(&chain);
+    }
+
+    #[test]
+    fn shape_roundtrip_over_p14_5_invariant_sweep() {
+        let mut seed: u64 = 0xC04A_0014_0005_D1CE;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut pg = PaneGroup::single();
+        assert_shape_roundtrip_matches(&pg);
+
+        for _ in 0..1_000 {
+            let op = next_u64() % 11;
+            let layout = match next_u64() % 5 {
+                0 | 1 => PaneLayout::HSplit,
+                2 | 3 => PaneLayout::VSplit,
+                _ => PaneLayout::Single,
+            };
+            let side = if next_u64() % 2 == 0 {
+                Side::Before
+            } else {
+                Side::After
+            };
+
+            match op {
+                0 | 1 => {
+                    let target = (next_u64() as usize) % (pg.count() + 2);
+                    let _ = pg.split_at(target, layout, side);
+                }
+                2 => {
+                    let _ = pg.split(layout);
+                }
+                3 | 4 => {
+                    let id = (next_u64() as usize) % (pg.count() + 2);
+                    let _ = pg.close(id);
+                }
+                5 => {
+                    let _ = pg.close_focused();
+                }
+                6 => {
+                    let a = (next_u64() as usize) % (pg.count() + 1);
+                    let b = (next_u64() as usize) % (pg.count() + 1);
+                    let _ = pg.swap(a, b);
+                }
+                7 => {
+                    let split_id = (next_u64() as usize) % (pg.count() + 1);
+                    let ratio = match next_u64() % 8 {
+                        0 => f32::NAN,
+                        1 => f32::INFINITY,
+                        2 => -0.5,
+                        3 => 1.5,
+                        _ => (next_u64() % 100) as f32 / 100.0,
+                    };
+                    let _ = pg.resize_split(split_id, ratio);
+                }
+                8 => {
+                    pg.equalize();
+                }
+                9 => {
+                    let dir = match next_u64() % 4 {
+                        0 => FocusDir::Left,
+                        1 => FocusDir::Right,
+                        2 => FocusDir::Up,
+                        _ => FocusDir::Down,
+                    };
+                    let _ = pg.focus_dir(dir);
+                }
+                _ => {
+                    let idx = (next_u64() as usize) % (pg.count() + 2);
+                    pg.set_focused(idx);
+                }
+            }
+
+            assert_shape_roundtrip_matches(&pg);
+        }
+    }
+
+    #[test]
+    fn shape_roundtrip_preserves_swap_permutations() {
+        for layout in [PaneLayout::HSplit, PaneLayout::VSplit] {
+            let mut pg = PaneGroup::single();
+            pg.split_at(0, layout, Side::After).unwrap();
+            assert!(pg.swap(0, 1));
+            pg.set_focused(0);
+            assert_shape_roundtrip_matches(&pg);
+
+            let restored = PaneGroup::from_shape(&pg.to_shape()).unwrap();
+            let rects = restored.rects();
+            if layout == PaneLayout::HSplit {
+                assert_rect_approx(rects[1], 1, 0.0, 0.0, 0.5, 1.0);
+                assert_rect_approx(rects[0], 0, 0.5, 0.0, 0.5, 1.0);
+            } else {
+                assert_rect_approx(rects[1], 1, 0.0, 0.0, 1.0, 0.5);
+                assert_rect_approx(rects[0], 0, 0.0, 0.5, 1.0, 0.5);
+            }
+        }
+
+        // Multi-swap 4-pane grid with custom ratios preserves exact leaf placement.
+        let mut grid = PaneGroup::single();
+        grid.split_at(0, PaneLayout::HSplit, Side::After).unwrap();
+        grid.split_at(1, PaneLayout::VSplit, Side::After).unwrap();
+        grid.split_at(0, PaneLayout::VSplit, Side::After).unwrap();
+        assert!(grid.resize_split(0, 0.35));
+        assert!(grid.swap(0, 3));
+        assert!(grid.swap(1, 2));
+        grid.set_focused(2);
+        assert_shape_roundtrip_matches(&grid);
+
+        // Manually constructed valid permutation [2, 0, 1].
+        let shape = PaneGroupShape {
+            root: split_node(
+                PaneLayout::HSplit,
+                1.0 / 3.0,
+                PaneShapeNode::Leaf(2),
+                split_node(
+                    PaneLayout::HSplit,
+                    0.5,
+                    PaneShapeNode::Leaf(0),
+                    PaneShapeNode::Leaf(1),
+                ),
+            ),
+            focused: 0,
+        };
+        let pg = PaneGroup::from_shape(&shape).expect("dense permutation must be accepted");
+        assert_group_invariants(&pg);
+        assert_rect_approx(pg.rects()[2], 2, 0.0, 0.0, 1.0 / 3.0, 1.0);
+        assert_rect_approx(pg.rects()[0], 0, 1.0 / 3.0, 0.0, 1.0 / 3.0, 1.0);
+        assert_rect_approx(pg.rects()[1], 1, 2.0 / 3.0, 0.0, 1.0 / 3.0, 1.0);
+    }
+
+    #[test]
+    fn from_shape_reconstructs_c2_manual_flags_for_equalized_and_resized_splits() {
+        // 1. Untouched 3-column HSplit stays manual=false so a 4th HSplit autobalances to 0.25.
+        let mut equalized = PaneGroup::single();
+        equalized.split(PaneLayout::HSplit).unwrap();
+        equalized.split(PaneLayout::HSplit).unwrap();
+        let mut restored = PaneGroup::from_shape(&equalized.to_shape()).unwrap();
+        restored
+            .split_at(2, PaneLayout::HSplit, Side::After)
+            .unwrap();
+        for r in restored.rects() {
+            assert!(
+                approx(r.w, 0.25),
+                "equalized split should stay unpinned after restore, got {}",
+                r.w
+            );
+        }
+
+        // 2. Resized root (0.30) is restored as manual=true while untouched right run stays
+        //    manual=false: splitting right keeps root at 0.30 and balances right into thirds.
+        let mut resized = PaneGroup::single();
+        resized.split(PaneLayout::HSplit).unwrap();
+        assert!(resized.resize_split(0, 0.30));
+        resized
+            .split_at(1, PaneLayout::HSplit, Side::After)
+            .unwrap();
+        let mut restored = PaneGroup::from_shape(&resized.to_shape()).unwrap();
+        restored
+            .split_at(2, PaneLayout::HSplit, Side::After)
+            .unwrap();
+        assert!(approx(restored.dividers()[0].ratio, 0.30));
+        let rects = restored.rects();
+        assert!(approx(rects[0].w, 0.30));
+        assert!(approx(rects[1].w, 0.70 / 3.0));
+        assert!(approx(rects[2].w, 0.70 / 3.0));
+        assert!(approx(rects[3].w, 0.70 / 3.0));
+
+        // equalize() clears the restored pin and produces four equal quarters.
+        restored.equalize();
+        for r in restored.rects() {
+            assert!(approx(r.w, 0.25));
+        }
+
+        // 3. Orthogonal nested split counts as 1 share: 0 | (1 / 2) restored unpinned so
+        //    splitting pane 0 horizontally yields 3 equal 1/3 columns.
+        let mut mixed = PaneGroup::single();
+        mixed.split_at(0, PaneLayout::HSplit, Side::After).unwrap();
+        mixed.split_at(1, PaneLayout::VSplit, Side::After).unwrap();
+        let mut restored = PaneGroup::from_shape(&mixed.to_shape()).unwrap();
+        restored
+            .split_at(0, PaneLayout::HSplit, Side::After)
+            .unwrap();
+        let rects = restored.rects();
+        assert!(approx(rects[0].w, 1.0 / 3.0));
+        assert!(approx(rects[3].w, 1.0 / 3.0));
+        assert!(approx(rects[1].w, 1.0 / 3.0));
+        assert!(approx(rects[2].w, 1.0 / 3.0));
+
+        // 4. Exact boundary clamp ratios (MIN_SPLIT_RATIO / MAX_SPLIT_RATIO) round-trip
+        //    cleanly and stay pinned on subsequent splits.
+        for boundary in [MIN_SPLIT_RATIO, MAX_SPLIT_RATIO] {
+            let mut pg = PaneGroup::single();
+            pg.split(PaneLayout::HSplit).unwrap();
+            assert!(pg.resize_split(0, boundary));
+            let mut restored = PaneGroup::from_shape(&pg.to_shape()).unwrap();
+            assert!(approx(restored.dividers()[0].ratio, boundary));
+            restored
+                .split_at(1, PaneLayout::HSplit, Side::After)
+                .unwrap();
+            assert!(approx(restored.dividers()[0].ratio, boundary));
+            assert_group_invariants(&restored);
+        }
+    }
+
+    #[test]
+    fn from_shape_rejects_single_split_direction() {
+        let root_single = PaneGroupShape {
+            root: split_node(
+                PaneLayout::Single,
+                0.5,
+                PaneShapeNode::Leaf(0),
+                PaneShapeNode::Leaf(1),
+            ),
+            focused: 0,
+        };
+        assert!(PaneGroup::from_shape(&root_single).is_none());
+
+        let nested_single = PaneGroupShape {
+            root: split_node(
+                PaneLayout::HSplit,
+                0.5,
+                PaneShapeNode::Leaf(0),
+                split_node(
+                    PaneLayout::Single,
+                    0.5,
+                    PaneShapeNode::Leaf(1),
+                    PaneShapeNode::Leaf(2),
+                ),
+            ),
+            focused: 0,
+        };
+        assert!(PaneGroup::from_shape(&nested_single).is_none());
+    }
+
+    #[test]
+    fn from_shape_rejects_over_max_panes_and_excessive_depth() {
+        // 7 leaves in a balanced depth-4 tree (with id 6).
+        let seven_leaves_unique = PaneGroupShape {
+            root: split_node(
+                PaneLayout::HSplit,
+                0.5,
+                split_node(
+                    PaneLayout::VSplit,
+                    0.5,
+                    split_node(
+                        PaneLayout::HSplit,
+                        0.5,
+                        PaneShapeNode::Leaf(0),
+                        PaneShapeNode::Leaf(1),
+                    ),
+                    split_node(
+                        PaneLayout::HSplit,
+                        0.5,
+                        PaneShapeNode::Leaf(2),
+                        PaneShapeNode::Leaf(3),
+                    ),
+                ),
+                split_node(
+                    PaneLayout::VSplit,
+                    0.5,
+                    split_node(
+                        PaneLayout::HSplit,
+                        0.5,
+                        PaneShapeNode::Leaf(4),
+                        PaneShapeNode::Leaf(5),
+                    ),
+                    PaneShapeNode::Leaf(6),
+                ),
+            ),
+            focused: 0,
+        };
+        assert!(PaneGroup::from_shape(&seven_leaves_unique).is_none());
+
+        // 7 leaves where the 7th reuses id 0.
+        let seven_leaves_dup = PaneGroupShape {
+            root: split_node(
+                PaneLayout::HSplit,
+                0.5,
+                split_node(
+                    PaneLayout::VSplit,
+                    0.5,
+                    split_node(
+                        PaneLayout::HSplit,
+                        0.5,
+                        PaneShapeNode::Leaf(0),
+                        PaneShapeNode::Leaf(1),
+                    ),
+                    split_node(
+                        PaneLayout::HSplit,
+                        0.5,
+                        PaneShapeNode::Leaf(2),
+                        PaneShapeNode::Leaf(3),
+                    ),
+                ),
+                split_node(
+                    PaneLayout::VSplit,
+                    0.5,
+                    split_node(
+                        PaneLayout::HSplit,
+                        0.5,
+                        PaneShapeNode::Leaf(4),
+                        PaneShapeNode::Leaf(5),
+                    ),
+                    PaneShapeNode::Leaf(0),
+                ),
+            ),
+            focused: 0,
+        };
+        assert!(PaneGroup::from_shape(&seven_leaves_dup).is_none());
+
+        // Degenerate deep chains exceeding MAX_PANES depth (depth 7 and depth 20),
+        // both right-leaning and left-leaning.
+        for depth in [MAX_PANES + 1, 20] {
+            let mut right_chain = PaneShapeNode::Leaf(0);
+            let mut left_chain = PaneShapeNode::Leaf(0);
+            for i in 1..depth {
+                let id = i % MAX_PANES;
+                right_chain = split_node(
+                    PaneLayout::HSplit,
+                    0.5,
+                    PaneShapeNode::Leaf(id),
+                    right_chain,
+                );
+                left_chain =
+                    split_node(PaneLayout::VSplit, 0.5, left_chain, PaneShapeNode::Leaf(id));
+            }
+            assert!(
+                PaneGroup::from_shape(&PaneGroupShape {
+                    root: right_chain,
+                    focused: 0,
+                })
+                .is_none()
+            );
+            assert!(
+                PaneGroup::from_shape(&PaneGroupShape {
+                    root: left_chain,
+                    focused: 0,
+                })
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn from_shape_rejects_non_dense_leaf_ids() {
+        // Duplicate [0, 0].
+        let dup_two = PaneGroupShape {
+            root: split_node(
+                PaneLayout::HSplit,
+                0.5,
+                PaneShapeNode::Leaf(0),
+                PaneShapeNode::Leaf(0),
+            ),
+            focused: 0,
+        };
+        assert!(PaneGroup::from_shape(&dup_two).is_none());
+
+        // Duplicate in 3-leaf tree [0, 1, 1].
+        let dup_three = PaneGroupShape {
+            root: split_node(
+                PaneLayout::HSplit,
+                0.5,
+                PaneShapeNode::Leaf(0),
+                split_node(
+                    PaneLayout::VSplit,
+                    0.5,
+                    PaneShapeNode::Leaf(1),
+                    PaneShapeNode::Leaf(1),
+                ),
+            ),
+            focused: 0,
+        };
+        assert!(PaneGroup::from_shape(&dup_three).is_none());
+
+        // Gap [0, 2].
+        let gap = PaneGroupShape {
+            root: split_node(
+                PaneLayout::HSplit,
+                0.5,
+                PaneShapeNode::Leaf(0),
+                PaneShapeNode::Leaf(2),
+            ),
+            focused: 0,
+        };
+        assert!(PaneGroup::from_shape(&gap).is_none());
+
+        // Shifted [1, 2] (missing 0).
+        let shifted = PaneGroupShape {
+            root: split_node(
+                PaneLayout::VSplit,
+                0.5,
+                PaneShapeNode::Leaf(1),
+                PaneShapeNode::Leaf(2),
+            ),
+            focused: 0,
+        };
+        assert!(PaneGroup::from_shape(&shifted).is_none());
+
+        // Single leaf with non-zero or out-of-range id.
+        for bad_id in [1, MAX_PANES, usize::MAX] {
+            let single_bad = PaneGroupShape {
+                root: PaneShapeNode::Leaf(bad_id),
+                focused: 0,
+            };
+            assert!(PaneGroup::from_shape(&single_bad).is_none());
+        }
+
+        // Leaf id == MAX_PANES inside a split.
+        let id_at_max = PaneGroupShape {
+            root: split_node(
+                PaneLayout::HSplit,
+                0.5,
+                PaneShapeNode::Leaf(0),
+                PaneShapeNode::Leaf(MAX_PANES),
+            ),
+            focused: 0,
+        };
+        assert!(PaneGroup::from_shape(&id_at_max).is_none());
+    }
+
+    #[test]
+    fn from_shape_rejects_non_finite_and_out_of_range_ratios() {
+        let bad_ratios = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.5,
+            0.0,
+            0.14,
+            0.1499,
+            0.8501,
+            0.86,
+            1.0,
+            2.0,
+        ];
+
+        for ratio in bad_ratios {
+            let root_bad = PaneGroupShape {
+                root: split_node(
+                    PaneLayout::HSplit,
+                    ratio,
+                    PaneShapeNode::Leaf(0),
+                    PaneShapeNode::Leaf(1),
+                ),
+                focused: 0,
+            };
+            assert!(
+                PaneGroup::from_shape(&root_bad).is_none(),
+                "ratio {ratio:?} at root must be rejected"
+            );
+
+            let nested_bad = PaneGroupShape {
+                root: split_node(
+                    PaneLayout::HSplit,
+                    0.5,
+                    PaneShapeNode::Leaf(0),
+                    split_node(
+                        PaneLayout::VSplit,
+                        ratio,
+                        PaneShapeNode::Leaf(1),
+                        PaneShapeNode::Leaf(2),
+                    ),
+                ),
+                focused: 0,
+            };
+            assert!(
+                PaneGroup::from_shape(&nested_bad).is_none(),
+                "ratio {ratio:?} nested must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn from_shape_rejects_out_of_range_focused() {
+        for bad_focused in [1, 2, usize::MAX] {
+            let single = PaneGroupShape {
+                root: PaneShapeNode::Leaf(0),
+                focused: bad_focused,
+            };
+            assert!(PaneGroup::from_shape(&single).is_none());
+        }
+
+        let three_tree = split_node(
+            PaneLayout::HSplit,
+            1.0 / 3.0,
+            PaneShapeNode::Leaf(0),
+            split_node(
+                PaneLayout::HSplit,
+                0.5,
+                PaneShapeNode::Leaf(1),
+                PaneShapeNode::Leaf(2),
+            ),
+        );
+        for bad_focused in [3, 4, MAX_PANES, usize::MAX] {
+            let shape = PaneGroupShape {
+                root: three_tree.clone(),
+                focused: bad_focused,
+            };
+            assert!(PaneGroup::from_shape(&shape).is_none());
+        }
+        // In-range focused values 0, 1, 2 all succeed.
+        for good_focused in 0..3 {
+            let shape = PaneGroupShape {
+                root: three_tree.clone(),
+                focused: good_focused,
+            };
+            let pg = PaneGroup::from_shape(&shape).expect("in-range focused must succeed");
+            assert_eq!(pg.focused(), good_focused);
+            assert_group_invariants(&pg);
+        }
     }
 }

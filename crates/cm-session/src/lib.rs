@@ -42,8 +42,8 @@ mod test_support;
 
 mod pane;
 pub use pane::{
-    FocusDir, MAX_PANES, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneDivider, PaneGroup, PaneLayout,
-    PaneRect, Side,
+    FocusDir, MAX_PANES, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneDivider, PaneGroup, PaneGroupShape,
+    PaneLayout, PaneRect, PaneShapeNode, Side,
 };
 
 mod session;
