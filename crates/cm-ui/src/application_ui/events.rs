@@ -158,6 +158,7 @@ fn handle_action(
                 error,
             })),
         ) => {
+            revoke_control_for_error(ui, shared, &error);
             shared.borrow_mut().revision = Some(current_revision);
             require_refresh(ui, shared);
             super::workspace::stop_order_plan(ui, shared);
@@ -247,6 +248,7 @@ fn handle_action(
                 error,
             })),
         ) => {
+            revoke_control_for_error(ui, shared, &error);
             if matches!(
                 error,
                 AppError::RevisionConflict { .. } | AppError::PartialRequiresReconcile { .. }
@@ -326,6 +328,7 @@ fn handle_action(
                 error,
             })),
         ) => {
+            revoke_control_for_error(ui, shared, &error);
             shared.borrow_mut().revision = Some(current_revision);
             if matches!(
                 error,
@@ -914,6 +917,7 @@ pub(super) fn revoke_control_for_error(
             drop(state);
             super::sessions::invalidate_rdp_geometry(shared);
             update_control_request_availability(ui, shared);
+            super::sessions::refresh_session_actions(ui, shared);
         }
         AppError::StaleEpoch => {
             let mut state = shared.borrow_mut();
@@ -926,6 +930,7 @@ pub(super) fn revoke_control_for_error(
             drop(state);
             super::sessions::invalidate_rdp_geometry(shared);
             update_control_request_availability(ui, shared);
+            super::sessions::refresh_session_actions(ui, shared);
         }
         _ => {}
     }
@@ -3141,5 +3146,73 @@ mod tests {
                 .iter()
                 .all(|command| matches!(command, AppCommand::ListWorkspace))
         );
+    }
+
+    #[test]
+    fn revoke_control_for_error_clears_tab_can_duplicate_immediately() {
+        let (ui, app, shared) = setup();
+        let conn = cm_core::Connection::new(
+            cm_core::ConnectionId::new(501),
+            None,
+            "Prod SSH".into(),
+            cm_core::ConnectionKind::Ssh,
+            cm_core::ConnectionSettings::Ssh(cm_core::SshSettings::new(
+                "prod.example",
+                22,
+                "ops",
+                cm_core::SshAuthMethod::Password,
+            )),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        let mut dto = bootstrap_with(
+            prefs(),
+            ApplicationControl::ControlledByThisApplication,
+            vec![Capability::ControlTransfer],
+        );
+        dto.workspace.connections.push(conn);
+        let session = cm_core::application::SessionDto {
+            id: cm_core::application::SessionId(501),
+            generation: 1,
+            kind: cm_core::ConnectionKind::Ssh,
+            status: cm_core::application::ApplicationSessionStatus::Connected,
+            saved_connection_id: Some(cm_core::ConnectionId::new(501)),
+            rdp_resize_ready: false,
+        };
+        dto.sessions.push(session.clone());
+        install_bootstrap(&ui, &shared, dto, None);
+        super::super::sessions::reconcile_bootstrap_roster(&ui, &shared, &[session]);
+        assert_eq!(ui.get_tabs().row_count(), 1);
+        assert!(ui.get_tabs().row_data(0).unwrap().can_duplicate);
+
+        // 1. Direct NotController revocation immediately clears TabItem.can_duplicate.
+        revoke_control_for_error(&ui, &shared, &AppError::NotController);
+        assert!(!ui.get_workspace_writable());
+        assert!(!ui.get_tabs().row_data(0).unwrap().can_duplicate);
+
+        // Restore live control and verify can_duplicate returns to true.
+        shared.borrow_mut().control = Some(ApplicationControl::ControlledByThisApplication);
+        ui.set_workspace_writable(true);
+        super::super::sessions::refresh_session_actions(&ui, &shared);
+        assert!(ui.get_tabs().row_data(0).unwrap().can_duplicate);
+
+        // 2. MutationOutcome::Failed with StaleEpoch revokes control and clears can_duplicate.
+        let request = submit_action(&app, &shared, PendingUiAction::Mutation { editor: None });
+        deliver(
+            &app,
+            &ui,
+            &shared,
+            request,
+            Ok(AppResult::MutationOutcome(MutationOutcome::Failed {
+                current_revision: WorkspaceRevision(2),
+                error: AppError::StaleEpoch,
+            })),
+        );
+        assert!(shared.borrow().authority_latched_closed);
+        assert!(!ui.get_workspace_writable());
+        assert!(!ui.get_tabs().row_data(0).unwrap().can_duplicate);
     }
 }

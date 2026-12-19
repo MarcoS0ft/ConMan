@@ -679,6 +679,7 @@ pub(super) fn reconcile_bootstrap_roster(
     let scale = ui.window().scale_factor();
     let (retired, active_index) = {
         let mut state = shared.borrow_mut();
+        state.sessions.last_failed_open_target = None;
         let saved_titles = state
             .workspace
             .as_ref()
@@ -1187,6 +1188,25 @@ fn close_pending(shared: &SharedUiState, key: SessionKey) -> bool {
         .pending
         .values()
         .any(|action| matches!(action, SessionAction::Close(pending) if *pending == key))
+}
+
+fn is_reconnect_replace_pending_for(sessions: &SessionUiState, key: SessionKey) -> bool {
+    sessions.pending.values().any(|action| {
+        matches!(
+            action,
+            SessionAction::CloseForReconnect(pending) if *pending == key
+        ) || matches!(
+            action,
+            SessionAction::Open {
+                placement: OpenPlacement::Replace { replacing, .. },
+                ..
+            } if *replacing == key
+        )
+    })
+}
+
+fn reconnect_replace_pending(shared: &SharedUiState, key: SessionKey) -> bool {
+    is_reconnect_replace_pending_for(&shared.borrow().sessions, key)
 }
 
 fn request_close_session(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
@@ -2566,6 +2586,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                     is_visible
                         && view.kind == ConnectionKind::Rdp
                         && view.status != "error"
+                        && !is_reconnect_replace_pending_for(&state.sessions, key)
                         && !state.authority_latched_closed
                         && state.control
                             == Some(cm_core::application::ApplicationControl::ControlledByThisApplication),
@@ -3819,6 +3840,7 @@ fn reconnect_browser_tab(ui: &AppWindow, shared: &SharedUiState, tab_idx: Option
                     .as_ref()
                     .is_some_and(|view| view.key == old_key)
             };
+            let _ = retire_surface(ui, shared, old_key);
             if let Some(mut row) = ui.get_tabs().row_data(tab_index) {
                 row.status = "connecting".into();
                 ui.get_tabs().set_row_data(tab_index, row);
@@ -3907,15 +3929,13 @@ fn wire_session_lifecycle_actions(ui: &AppWindow, shared: &SharedUiState) {
             }
             let check = {
                 let state = shared.borrow();
-                let saved_id = state
-                    .sessions
-                    .current
-                    .as_ref()
-                    .and_then(|view| view.saved_connection_id)
-                    .or_else(|| match state.sessions.last_failed_open_target {
+                let saved_id = match state.sessions.current.as_ref() {
+                    Some(view) => view.saved_connection_id,
+                    None => match state.sessions.last_failed_open_target {
                         Some(BrowserReconnectTarget::Saved(id)) => Some(id),
                         _ => None,
-                    });
+                    },
+                };
                 match saved_id {
                     None => EditCheck::NoSavedConnection,
                     Some(conn_id) => {
@@ -4877,7 +4897,8 @@ fn move_browser_pane_to_tab(
                 MoveCheck::AtLimit
             } else if state.sessions.pending.values().any(
                 |action| matches!(action, SessionAction::Close(pending) if *pending == src_key),
-            ) {
+            ) || is_reconnect_replace_pending_for(&state.sessions, src_key)
+            {
                 MoveCheck::Invalid
             } else {
                 let old_current = state
@@ -5066,7 +5087,8 @@ fn move_browser_pane_to_new_tab(
             } else if let Some(&src_key) = src_group.panes.get(src_pane) {
                 if state.sessions.pending.values().any(
                     |action| matches!(action, SessionAction::Close(pending) if *pending == src_key),
-                ) {
+                ) || is_reconnect_replace_pending_for(&state.sessions, src_key)
+                {
                     SeparateCheck::Invalid
                 } else {
                     let old_current = state
@@ -5435,6 +5457,13 @@ fn evaluate_browser_tab_dock_hit(
             None,
         ),
         crate::pane_drag::TabDockEligibility::Eligible => {
+            if src_group
+                .panes
+                .first()
+                .is_some_and(|&key| is_reconnect_replace_pending_for(&state.sessions, key))
+            {
+                return (BrowserDropOverlayCache::default(), None);
+            }
             let Some(dst) = dst_group else {
                 return (BrowserDropOverlayCache::default(), None);
             };
@@ -5505,7 +5534,14 @@ fn evaluate_browser_pane_drag_hit(
     let Some(group) = state.sessions.pane_groups.get(&gid) else {
         return (BrowserDropOverlayCache::default(), None);
     };
-    if group.panes.len() <= 1 || group.zoomed_pane.is_some() || source_pane >= group.panes.len() {
+    if group.panes.len() <= 1
+        || group.zoomed_pane.is_some()
+        || source_pane >= group.panes.len()
+        || group
+            .panes
+            .get(source_pane)
+            .is_some_and(|&key| is_reconnect_replace_pending_for(&state.sessions, key))
+    {
         return (BrowserDropOverlayCache::default(), None);
     }
     let rects = crate::pane_drag::scaled_pane_rects(
@@ -5662,6 +5698,15 @@ fn swap_browser_panes_in_active_tab(
         let Some(gid) = active_session_group_id(ui, &state) else {
             return false;
         };
+        let source_reconnecting = state
+            .sessions
+            .pane_groups
+            .get(&gid)
+            .and_then(|group| group.panes.get(source_pane).copied())
+            .is_some_and(|key| is_reconnect_replace_pending_for(&state.sessions, key));
+        if source_reconnecting {
+            return false;
+        }
         let Some(group) = state.sessions.pane_groups.get_mut(&gid) else {
             return false;
         };
@@ -5696,6 +5741,15 @@ fn resplit_browser_pane_within_active_tab(
         let Some(gid) = active_session_group_id(ui, &state) else {
             return false;
         };
+        let source_reconnecting = state
+            .sessions
+            .pane_groups
+            .get(&gid)
+            .and_then(|group| group.panes.get(source_pane).copied())
+            .is_some_and(|key| is_reconnect_replace_pending_for(&state.sessions, key));
+        if source_reconnecting {
+            return false;
+        }
         let Some(group) = state.sessions.pane_groups.get_mut(&gid) else {
             return false;
         };
@@ -8106,6 +8160,7 @@ fn open_quick_connect_session(
         shared.borrow_mut().sessions.quick_connect_pending = Some(request);
         refresh_session_actions(ui, shared);
     } else if current_key(shared).is_none() {
+        shared.borrow_mut().sessions.last_failed_open_target = None;
         ui.set_overlay_connecting(false);
         ui.set_overlay_error(true);
         ui.set_session_status("error".into());
@@ -9187,6 +9242,9 @@ fn resize_view_from_surface(
     width: f32,
     height: f32,
 ) {
+    if close_pending(shared, key) || reconnect_replace_pending(shared, key) {
+        return;
+    }
     let scale = ui.window().scale_factor();
     let mut state = shared.borrow_mut();
     let budget = state.stream_staging_budget.clone();
@@ -9384,7 +9442,7 @@ fn submit_viewport(
     offset: u32,
     force: bool,
 ) {
-    if close_pending(shared, key) {
+    if close_pending(shared, key) || reconnect_replace_pending(shared, key) {
         return;
     }
     let should_submit = {
@@ -9469,15 +9527,6 @@ pub(super) fn handle_completion(
                 id: session.id,
                 generation: session.generation,
             };
-            if shared
-                .borrow()
-                .sessions
-                .terminal_search
-                .target
-                .is_some_and(|target| target.key != key)
-            {
-                close_terminal_search(ui, shared);
-            }
             let initial_status = shared
                 .borrow_mut()
                 .sessions
@@ -9715,7 +9764,7 @@ pub(super) fn handle_completion(
                 );
                 retire_view(ui, shared, old_view, false);
             }
-            let (color_label, effective_title, can_duplicate) = {
+            let (color_label, effective_title, can_duplicate, is_group_focused) = {
                 let state = shared.borrow();
                 let color = state.workspace.as_ref().map_or(0, |ws| {
                     crate::tree::effective_connection_color_idx(
@@ -9724,18 +9773,20 @@ pub(super) fn handle_completion(
                         &ws.groups,
                     )
                 });
-                let title = state
+                let group = state
                     .sessions
                     .tab_order
                     .get(tab_index)
-                    .and_then(|gid| state.sessions.pane_groups.get(gid))
+                    .and_then(|gid| state.sessions.pane_groups.get(gid));
+                let title = group
                     .map(|group| group.effective_title(&state.sessions))
                     .unwrap_or_else(|| title_text.clone());
+                let group_focused = group.is_some_and(|group| group.focused_key() == Some(key));
                 let can_dup = state
                     .sessions
                     .view(key)
                     .is_some_and(|view| can_duplicate_view(ui, &state, view));
-                (color, title, can_dup)
+                (color, title, can_dup, group_focused)
             };
             let mut rows: Vec<_> = ui.get_tabs().iter().collect();
             if !is_replace && pane_count == 1 {
@@ -9752,7 +9803,7 @@ pub(super) fn handle_completion(
                 });
             } else if let Some(row) = rows.iter_mut().find(|row| row.id == tab_id) {
                 row.pane_count = pane_count;
-                if is_replace && (focused || pane_count == 1) {
+                if is_replace && (focused || is_group_focused) {
                     row.title = effective_title.into();
                     row.status = status_text(initial_status).into();
                     row.image = Image::default();
@@ -9772,6 +9823,15 @@ pub(super) fn handle_completion(
                 }
             }
             if focused {
+                if shared
+                    .borrow()
+                    .sessions
+                    .terminal_search
+                    .target
+                    .is_some_and(|target| target.key != key)
+                {
+                    close_terminal_search(ui, shared);
+                }
                 invalidate_rdp_geometry(shared);
                 ui.set_active_tab(tab_index as i32);
                 ui.set_active_pane(attached_pane);
@@ -9811,7 +9871,15 @@ pub(super) fn handle_completion(
             if let Some(challenge) = pending_challenge
                 && LocalInstant::now() < challenge.deadline
             {
-                present_challenge_state(ui, shared, challenge);
+                if focused {
+                    present_challenge_state(ui, shared, challenge);
+                } else {
+                    shared
+                        .borrow_mut()
+                        .sessions
+                        .pending_challenges
+                        .insert(key, challenge);
+                }
             }
             if let cm_core::application::ApplicationSessionStatus::Failed(reason) = initial_status {
                 fail_session(ui, shared, key, &session_failure_detail(reason));
@@ -9995,12 +10063,16 @@ pub(super) fn handle_completion(
         | (SessionAction::Viewport(key, _), Err(AppError::StaleSession))
             if shared.borrow().sessions.view(key).is_some() =>
         {
-            close_session_view(ui, shared, key);
-            super::push_toast(
-                ui,
-                shared,
-                "The session ended; its terminal surface was cleared.",
-            );
+            if reconnect_replace_pending(shared, key) {
+                let _ = retire_surface(ui, shared, key);
+            } else {
+                close_session_view(ui, shared, key);
+                super::push_toast(
+                    ui,
+                    shared,
+                    "The session ended; its terminal surface was cleared.",
+                );
+            }
         }
         (SessionAction::Resize(key, size), Ok(AppResult::SessionResized { cols, rows }))
             if shared.borrow().sessions.view(key).is_some()
@@ -18819,5 +18891,483 @@ mod tests {
                 .unwrap()
                 .contains("no longer in the workspace")
         );
+    }
+
+    #[test]
+    fn browser_reconnect_survives_stale_session_and_blocks_pane_moves() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap.workspace.connections = vec![
+            test_ssh_conn(3401, "Pane Zero"),
+            test_ssh_conn(3402, "Pane One"),
+            test_ssh_conn(3403, "Other Tab"),
+        ];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        ui.set_workspace_writable(true);
+
+        // Open Tab 0 with k0, then split with k1, then open Tab 1 with k2.
+        open_saved_connection(&ui, &shared, ConnectionId::new(3401), OpenPlacement::NewTab);
+        let (req0, _) = app.0.borrow_mut().take_command().expect("open k0");
+        let k0 = SessionKey {
+            id: SessionId(3401),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req0,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k0.id,
+                generation: k0.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3401)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        open_saved_connection_in_split(
+            &ui,
+            &shared,
+            ConnectionId::new(3402),
+            PaneLayout::HSplit,
+            Side::After,
+        );
+        let (req1, _) = app.0.borrow_mut().take_command().expect("open k1");
+        let k1 = SessionKey {
+            id: SessionId(3402),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req1,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k1.id,
+                generation: k1.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3402)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        open_saved_connection(&ui, &shared, ConnectionId::new(3403), OpenPlacement::NewTab);
+        let (req2, _) = app.0.borrow_mut().take_command().expect("open k2");
+        let k2 = SessionKey {
+            id: SessionId(3403),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req2,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k2.id,
+                generation: k2.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3403)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        // Switch to Tab 0 and focus pane 0 (k0).
+        select_session_tab(&ui, &shared, 0);
+        assert!(focus_browser_pane(&ui, &shared, 0));
+        present_terminal_surface(&ui, &shared, k0, &terminal_search_surface(50, 0));
+        assert!(shared.borrow().sessions.view(k0).unwrap().surface_valid);
+
+        // Queue in-flight ResizeSession and SetViewport on k0 BEFORE reconnect starts.
+        resize_view_from_surface(&ui, &shared, k0, 900.0, 500.0);
+        let (stale_resize_req, resize_cmd) =
+            app.0.borrow_mut().take_command().expect("in-flight resize");
+        assert!(matches!(resize_cmd, AppCommand::ResizeSession { .. }));
+
+        set_viewport(&ui, &shared, k0, 10);
+        let (stale_vp_req, vp_cmd) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("in-flight viewport");
+        assert!(matches!(vp_cmd, AppCommand::SetViewport { offset: 10, .. }));
+
+        // Start reconnect on Tab 0 (focused pane 0 = k0).
+        ui.invoke_tab_reconnect(0);
+        let (close_req, close_cmd) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("CloseForReconnect");
+        assert!(matches!(
+            close_cmd,
+            AppCommand::CloseSession { session_id, .. } if session_id == k0.id
+        ));
+        let (open_req, open_cmd) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("OpenPlacement::Replace");
+        assert!(matches!(
+            open_cmd,
+            AppCommand::OpenSession { target: SessionTarget::Saved(id), .. }
+                if id == ConnectionId::new(3401)
+        ));
+
+        // 1. Surface was immediately retired when transitioning k0 to connecting.
+        assert!(!shared.borrow().sessions.view(k0).unwrap().surface_valid);
+        assert!(shared.borrow().sessions.view(k0).unwrap().latest.is_none());
+
+        // 2. Outbound resize and viewport on k0 are suppressed while reconnect is pending.
+        resize_view_from_surface(&ui, &shared, k0, 1100.0, 600.0);
+        set_viewport(&ui, &shared, k0, 20);
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        // 3. Moving, separating, swapping, or re-splitting reconnecting pane k0 is blocked.
+        assert!(!move_browser_pane_to_tab(
+            &ui,
+            &shared,
+            BrowserPaneMoveSpec {
+                src_tab: 0,
+                src_pane: 0,
+                dst_tab: 1,
+                dst_pane: 0,
+                layout: PaneLayout::HSplit,
+                side: Side::After,
+            },
+        ));
+        assert!(!move_browser_pane_to_new_tab(&ui, &shared, 0, 0));
+        assert!(!resplit_browser_pane_within_active_tab(
+            &ui,
+            &shared,
+            0,
+            1,
+            PaneLayout::VSplit,
+            Side::After,
+        ));
+        assert!(!swap_browser_panes_in_active_tab(&ui, &shared, 0, 1));
+        assert_eq!(ui.get_tabs().row_count(), 2);
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().pane_count, 2);
+
+        // 4. StaleSession errors on in-flight resize/viewport do NOT destroy placeholder k0.
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            stale_resize_req,
+            &Err(AppError::StaleSession)
+        ));
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            stale_vp_req,
+            &Err(AppError::StaleSession)
+        ));
+        assert!(shared.borrow().sessions.view(k0).is_some());
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().pane_count, 2);
+
+        // 5. Completing CloseForReconnect + OpenPlacement::Replace attaches k0_v2 cleanly.
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            close_req,
+            &Ok(AppResult::SessionClosed)
+        ));
+        let k0_v2 = SessionKey {
+            id: SessionId(3401),
+            generation: 2,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            open_req,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k0_v2.id,
+                generation: k0_v2.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3401)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        // Only the initial SetViewport(0) is emitted — never a CloseSession for k0_v2.
+        let mut saw_close_replacement = false;
+        while let Some((_, cmd)) = app.0.borrow_mut().take_command() {
+            if matches!(cmd, AppCommand::CloseSession { session_id, .. } if session_id == k0_v2.id)
+            {
+                saw_close_replacement = true;
+            }
+        }
+        assert!(
+            !saw_close_replacement,
+            "replacement session must not be closed after StaleSession on old key"
+        );
+        assert_eq!(current_key(&shared), Some(k0_v2));
+        let gid0 = shared.borrow().sessions.tab_order[0];
+        assert_eq!(
+            shared.borrow().sessions.pane_groups[&gid0].panes,
+            vec![k0_v2, k1]
+        );
+    }
+
+    #[test]
+    fn browser_background_split_tab_reconnect_updates_tab_and_preserves_foreground_search_and_challenge()
+     {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap
+            .capabilities
+            .push(cm_core::application::Capability::Search);
+        let mut bg_alpha = test_ssh_conn(3501, "Bg Alpha");
+        bg_alpha.color = Some(cm_core::ColorLabel::Red);
+        bootstrap.workspace.connections = vec![
+            bg_alpha,
+            test_ssh_conn(3502, "Bg Beta"),
+            test_ssh_conn(3503, "Fg Gamma"),
+        ];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        ui.set_workspace_writable(true);
+
+        // Open Tab 0 as a 2-pane split (k0 + k1), focused on pane 0 (k0).
+        open_saved_connection(&ui, &shared, ConnectionId::new(3501), OpenPlacement::NewTab);
+        let (req0, _) = app.0.borrow_mut().take_command().expect("open k0");
+        let k0 = SessionKey {
+            id: SessionId(3501),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req0,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k0.id,
+                generation: k0.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3501)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        open_saved_connection_in_split(
+            &ui,
+            &shared,
+            ConnectionId::new(3502),
+            PaneLayout::HSplit,
+            Side::After,
+        );
+        let (req1, _) = app.0.borrow_mut().take_command().expect("open k1");
+        let k1 = SessionKey {
+            id: SessionId(3502),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req1,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k1.id,
+                generation: k1.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3502)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        assert!(focus_browser_pane(&ui, &shared, 0));
+
+        // Open foreground Tab 1 (k2) and open terminal Find on k2.
+        open_saved_connection(&ui, &shared, ConnectionId::new(3503), OpenPlacement::NewTab);
+        let (req2, _) = app.0.borrow_mut().take_command().expect("open k2");
+        let k2 = SessionKey {
+            id: SessionId(3503),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req2,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k2.id,
+                generation: k2.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3503)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        present_terminal_surface(&ui, &shared, k2, &terminal_search_surface(20, 0));
+        open_terminal_search(&ui, &shared);
+        assert!(ui.get_terminal_search_open());
+        assert_eq!(current_key(&shared), Some(k2));
+
+        // Reconnect background split Tab 0 (focused pane 0 = k0).
+        ui.invoke_tab_reconnect(0);
+        let (close_req, _) = app.0.borrow_mut().take_command().expect("close bg k0");
+        let (open_req, _) = app.0.borrow_mut().take_command().expect("open bg k0_v2");
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().status, "connecting");
+        assert!(ui.get_terminal_search_open());
+
+        // Deliver an early host-key challenge for the incoming background replacement session k0_v2.
+        let k0_v2 = SessionKey {
+            id: SessionId(3501),
+            generation: 2,
+        };
+        let challenge_id = ChallengeId(77);
+        assert!(handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::ChallengeIssued {
+                challenge: cm_core::application::ChallengeDto {
+                    challenge_id,
+                    session_id: k0_v2.id,
+                    session_generation: k0_v2.generation,
+                    remaining_ms: 10_000,
+                    kind: ChallengeKind::SshHost {
+                        host: "bg-alpha.example:22".into(),
+                        fingerprint: "SHA256:bg-test".into(),
+                        changed: false,
+                    },
+                },
+            },
+        ));
+        assert!(!ui.get_host_key_open());
+
+        // Complete CloseForReconnect + OpenPlacement::Replace for background split Tab 0.
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            close_req,
+            &Ok(AppResult::SessionClosed)
+        ));
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            open_req,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k0_v2.id,
+                generation: k0_v2.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3501)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        // Background split Tab 0 row updated cleanly (not stuck at "connecting").
+        let bg_row = ui.get_tabs().row_data(0).unwrap();
+        assert_eq!(bg_row.status, "connected");
+        assert_eq!(bg_row.title, "Bg Alpha");
+        assert_eq!(bg_row.color_label, 1);
+        assert!(bg_row.can_duplicate);
+
+        // Foreground Tab 1 Find bar stays open & host-key modal did NOT steal foreground.
+        assert_eq!(current_key(&shared), Some(k2));
+        assert!(ui.get_terminal_search_open());
+        assert_eq!(
+            shared
+                .borrow()
+                .sessions
+                .terminal_search
+                .target
+                .map(|t| t.key),
+            Some(k2)
+        );
+        assert!(
+            !ui.get_host_key_open(),
+            "background reconnect challenge must not pop over foreground tab"
+        );
+        assert!(
+            shared
+                .borrow()
+                .sessions
+                .pending_challenges
+                .contains_key(&k0_v2)
+        );
+
+        // Switching to Tab 0 activates the retained challenge for k0_v2.
+        select_session_tab(&ui, &shared, 0);
+        assert!(ui.get_host_key_open());
+    }
+
+    #[test]
+    fn browser_edit_failed_profile_never_falls_back_to_stale_target_on_active_unsaved_session() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+
+        let mut bootstrap = test_bootstrap_limits(4, 2);
+        bootstrap.workspace.connections = vec![test_ssh_conn(3601, "Saved Host")];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        ui.set_workspace_writable(true);
+
+        // Open an unsaved Quick Connect session.
+        open_quick_connect_session(
+            &ui,
+            &shared,
+            SessionTarget::QuickConnect {
+                target: cm_core::application::QuickConnectSettings::Ssh {
+                    host: "unsaved.example".into(),
+                    port: 22,
+                    username: "alice".into(),
+                },
+                auth: cm_core::application::QuickConnectAuth::SshPassword(Secret::from_string(
+                    "pw".into(),
+                )),
+            },
+            "unsaved.example".into(),
+            ConnectionKind::Ssh,
+        );
+        let (qc_req, _) = app.0.borrow_mut().take_command().expect("open qc");
+        let k_qc = SessionKey {
+            id: SessionId(3610),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            qc_req,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k_qc.id,
+                generation: k_qc.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        // Plant a stale last_failed_open_target while an active unsaved session is current.
+        shared.borrow_mut().sessions.last_failed_open_target =
+            Some(BrowserReconnectTarget::Saved(ConnectionId::new(3601)));
+
+        ui.invoke_edit_failed_profile();
+        assert!(
+            !ui.get_profile_editor_open(),
+            "active unsaved session must never fall back to a stale failed saved profile"
+        );
+
+        // reconcile_bootstrap_roster clears any stale last_failed_open_target.
+        reconcile_bootstrap_roster(&ui, &shared, &[]);
+        assert!(shared.borrow().sessions.last_failed_open_target.is_none());
     }
 }
