@@ -186,6 +186,8 @@ fn wire_editor_tracking(ui: &crate::AppWindow, shared: &SharedUiState) {
             }
             let Some(ui) = weak.upgrade() else { return };
             ui.set_profile_save_error(SharedString::default());
+            ui.set_profile_ssh_keepalive_error(SharedString::default());
+            ui.set_profile_ssh_startup_command_error(SharedString::default());
             let mut form = ui.get_profile_form();
             let new_inherited = {
                 let st = state.borrow();
@@ -277,6 +279,9 @@ fn begin_editor(shared: &SharedUiState, ui: &crate::AppWindow, kind: super::stat
     shared.borrow_mut().open_editor(kind);
     super::set_editor_pending(ui, kind, false);
     super::set_editor_error(ui, kind, "");
+    if kind == super::state::EditorKind::Profile {
+        ui.set_profile_ssh_advanced_expanded(false);
+    }
 }
 
 fn editor_ticket(
@@ -449,6 +454,8 @@ fn wire_new_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             inline_has_secret: false,
             color: 0,
             inherited_color: crate::tree::effective_group_color_idx(parent_id, &workspace.groups),
+            ssh_keepalive_secs: "".into(),
+            ssh_startup_command: "".into(),
         };
         ui.set_profile_form(form);
         begin_editor(&state, &ui, super::state::EditorKind::Profile);
@@ -470,7 +477,7 @@ fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
         let Some(conn) = workspace.connections.iter().find(|conn| conn.id == id) else {
             return;
         };
-        let (kind, host, port, username, auth_method, domain, resolution) = profile_values(conn);
+        let values = profile_values(conn);
         let (mut cred_mode, direct_cred, inline_user, inline_domain, has_secret) =
             match &conn.credential_source {
                 Some(CredentialSource::Inline {
@@ -482,9 +489,9 @@ fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
                 Some(CredentialSource::Object(id)) => (0, Some(*id), None, None, false),
                 None => (0, None, None, None, false),
             };
-        let username = inline_user.unwrap_or(username);
-        let domain = inline_domain.unwrap_or(domain);
-        let is_keyboard_interactive = kind == 0 && auth_method == 3;
+        let username = inline_user.unwrap_or(values.username);
+        let domain = inline_domain.unwrap_or(values.rdp_domain);
+        let is_keyboard_interactive = values.kind == 0 && values.auth_method == 3;
         if is_keyboard_interactive {
             cred_mode = 2;
         }
@@ -503,11 +510,11 @@ fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
                 .group_id
                 .map(crate::domain_ui_id::group_id_text)
                 .unwrap_or_default(),
-            kind,
-            host: host.into(),
-            port: port.into(),
+            kind: values.kind,
+            host: values.host.into(),
+            port: values.port.into(),
             username: username.into(),
-            auth_method,
+            auth_method: values.auth_method,
             selected_cred_idx: if is_keyboard_interactive {
                 0
             } else {
@@ -530,7 +537,7 @@ fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             effective_inherited: direct_cred.is_none() && eff.is_some(),
             selected_group_idx: group_index(conn.group_id, &workspace.groups),
             rdp_domain: domain.into(),
-            rdp_resolution: resolution.into(),
+            rdp_resolution: values.rdp_resolution.into(),
             cred_mode,
             inline_password: "".into(),
             inline_has_secret: has_secret,
@@ -539,6 +546,8 @@ fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
                 conn.group_id,
                 &workspace.groups,
             ),
+            ssh_keepalive_secs: values.ssh_keepalive_secs.into(),
+            ssh_startup_command: values.ssh_startup_command.into(),
         };
         state.borrow_mut().profile_duplicate_settings = None;
         ui.set_profile_form(form);
@@ -582,8 +591,7 @@ fn wire_duplicate_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             return;
         }
 
-        let (kind, host, port, settings_username, auth_method, settings_domain, resolution) =
-            profile_values(conn);
+        let values = profile_values(conn);
         let (mut cred_mode, direct_cred, inline_user, inline_domain, has_secret) =
             match &conn.credential_source {
                 Some(CredentialSource::Inline { .. }) => unreachable!("inline source rejected"),
@@ -591,9 +599,9 @@ fn wire_duplicate_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
                 Some(CredentialSource::Object(id)) => (0, Some(*id), None, None, false),
                 None => (0, None, None, None, false),
             };
-        let username = inline_user.unwrap_or(settings_username);
-        let domain = inline_domain.unwrap_or(settings_domain);
-        let is_keyboard_interactive = kind == 0 && auth_method == 3;
+        let username = inline_user.unwrap_or(values.username);
+        let domain = inline_domain.unwrap_or(values.rdp_domain);
+        let is_keyboard_interactive = values.kind == 0 && values.auth_method == 3;
         if is_keyboard_interactive {
             cred_mode = 2;
         }
@@ -612,11 +620,11 @@ fn wire_duplicate_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
                 .group_id
                 .map(crate::domain_ui_id::group_id_text)
                 .unwrap_or_default(),
-            kind,
-            host: host.into(),
-            port: port.into(),
+            kind: values.kind,
+            host: values.host.into(),
+            port: values.port.into(),
             username: username.into(),
-            auth_method,
+            auth_method: values.auth_method,
             selected_cred_idx: if is_keyboard_interactive { 0 } else { credential_index(
                 direct_cred,
                 &workspace.credentials,
@@ -635,7 +643,7 @@ fn wire_duplicate_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
             effective_inherited: direct_cred.is_none() && effective_credential.is_some(),
             selected_group_idx: group_index(conn.group_id, &workspace.groups),
             rdp_domain: domain.into(),
-            rdp_resolution: resolution.into(),
+            rdp_resolution: values.rdp_resolution.into(),
             cred_mode,
             inline_password: SharedString::default(),
             inline_has_secret: has_secret,
@@ -644,6 +652,8 @@ fn wire_duplicate_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
                 conn.group_id,
                 &workspace.groups,
             ),
+            ssh_keepalive_secs: values.ssh_keepalive_secs.into(),
+            ssh_startup_command: values.ssh_startup_command.into(),
         };
         ui.set_profile_form(form);
         begin_editor(&state, &ui, super::state::EditorKind::Profile);
@@ -652,61 +662,75 @@ fn wire_duplicate_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
     });
 }
 
-fn profile_values(conn: &Connection) -> (i32, String, String, String, i32, String, String) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProfileFormValues {
+    kind: i32,
+    host: String,
+    port: String,
+    username: String,
+    auth_method: i32,
+    rdp_domain: String,
+    rdp_resolution: String,
+    ssh_keepalive_secs: String,
+    ssh_startup_command: String,
+}
+
+fn profile_values(conn: &Connection) -> ProfileFormValues {
+    let default_resolution = format!(
+        "{}x{}",
+        RdpSettings::DEFAULT_WIDTH,
+        RdpSettings::DEFAULT_HEIGHT
+    );
     match &conn.settings {
-        ConnectionSettings::Ssh(v) => (
-            0,
-            v.host.clone(),
-            v.port.to_string(),
-            v.username.clone(),
-            match v.auth_method {
+        ConnectionSettings::Ssh(v) => ProfileFormValues {
+            kind: 0,
+            host: v.host.clone(),
+            port: v.port.to_string(),
+            username: v.username.clone(),
+            auth_method: match v.auth_method {
                 SshAuthMethod::Password => 1,
                 SshAuthMethod::Agent => 2,
                 SshAuthMethod::KeyboardInteractive => 3,
                 SshAuthMethod::PublicKey { .. } => 0,
             },
-            String::new(),
-            format!(
-                "{}x{}",
-                RdpSettings::DEFAULT_WIDTH,
-                RdpSettings::DEFAULT_HEIGHT
-            ),
-        ),
-        ConnectionSettings::Rdp(v) => (
-            1,
-            v.host.clone(),
-            v.port.to_string(),
-            v.username.clone().unwrap_or_default(),
-            1,
-            v.domain.clone().unwrap_or_default(),
-            format!("{}x{}", v.width, v.height),
-        ),
-        ConnectionSettings::Telnet(v) => (
-            2,
-            v.host.clone(),
-            v.port.to_string(),
-            String::new(),
-            1,
-            String::new(),
-            format!(
-                "{}x{}",
-                RdpSettings::DEFAULT_WIDTH,
-                RdpSettings::DEFAULT_HEIGHT
-            ),
-        ),
-        ConnectionSettings::Local(_) => (
-            3,
-            String::new(),
-            String::new(),
-            String::new(),
-            1,
-            String::new(),
-            format!(
-                "{}x{}",
-                RdpSettings::DEFAULT_WIDTH,
-                RdpSettings::DEFAULT_HEIGHT
-            ),
-        ),
+            rdp_domain: String::new(),
+            rdp_resolution: default_resolution,
+            ssh_keepalive_secs: v.keepalive_secs.map(|s| s.to_string()).unwrap_or_default(),
+            ssh_startup_command: v.startup_command.clone().unwrap_or_default(),
+        },
+        ConnectionSettings::Rdp(v) => ProfileFormValues {
+            kind: 1,
+            host: v.host.clone(),
+            port: v.port.to_string(),
+            username: v.username.clone().unwrap_or_default(),
+            auth_method: 1,
+            rdp_domain: v.domain.clone().unwrap_or_default(),
+            rdp_resolution: format!("{}x{}", v.width, v.height),
+            ssh_keepalive_secs: String::new(),
+            ssh_startup_command: String::new(),
+        },
+        ConnectionSettings::Telnet(v) => ProfileFormValues {
+            kind: 2,
+            host: v.host.clone(),
+            port: v.port.to_string(),
+            username: String::new(),
+            auth_method: 1,
+            rdp_domain: String::new(),
+            rdp_resolution: default_resolution,
+            ssh_keepalive_secs: String::new(),
+            ssh_startup_command: String::new(),
+        },
+        ConnectionSettings::Local(_) => ProfileFormValues {
+            kind: 3,
+            host: String::new(),
+            port: String::new(),
+            username: String::new(),
+            auth_method: 1,
+            rdp_domain: String::new(),
+            rdp_resolution: default_resolution,
+            ssh_keepalive_secs: String::new(),
+            ssh_startup_command: String::new(),
+        },
     }
 }
 
@@ -726,6 +750,8 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
     let state = shared.clone();
     ui.on_profile_save(move || {
         let Some(ui) = weak.upgrade() else { return };
+        ui.set_profile_ssh_keepalive_error(SharedString::default());
+        ui.set_profile_ssh_startup_command_error(SharedString::default());
         let mut form = ui.get_profile_form();
         let Ok(id) = crate::domain_ui_id::parse_connection_form_id(form.id.as_str()) else {
             super::push_toast(&ui, &state, "Invalid connection ID.");
@@ -829,7 +855,18 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             .or(duplicate_settings.as_ref());
         let settings = match profile_settings(&form, kind, base_settings, ssh_key_ref) {
             Ok(value) => value,
-            Err(error) => {
+            Err(ProfileSettingsError::SshAdvanced(err)) => {
+                ui.set_profile_ssh_keepalive_error(
+                    err.keepalive_error.as_deref().unwrap_or("").into(),
+                );
+                ui.set_profile_ssh_startup_command_error(
+                    err.startup_command_error.as_deref().unwrap_or("").into(),
+                );
+                ui.set_profile_save_error(err.summary().into());
+                ui.set_profile_ssh_advanced_expanded(true);
+                return;
+            }
+            Err(ProfileSettingsError::General(error)) => {
                 super::push_toast(&ui, &state, &error);
                 return;
             }
@@ -931,29 +968,54 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
     });
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProfileSettingsError {
+    General(String),
+    SshAdvanced(crate::profile_validation::SshAdvancedValidationError),
+}
+
 fn profile_settings(
     form: &ConnProfile,
     kind: ConnectionKind,
     base_settings: Option<&ConnectionSettings>,
     ssh_key_ref: Option<cm_core::CredentialRef>,
-) -> Result<ConnectionSettings, String> {
+) -> Result<ConnectionSettings, ProfileSettingsError> {
     Ok(match kind {
-        ConnectionKind::Ssh => ConnectionSettings::Ssh(SshSettings::new(
-            form.host.to_string(),
-            profile_port(form)?,
-            form.username.to_string(),
-            match form.auth_method {
+        ConnectionKind::Ssh => {
+            let (keepalive_secs, startup_command) =
+                crate::profile_validation::validate_ssh_advanced_fields(
+                    form.ssh_keepalive_secs.as_str(),
+                    form.ssh_startup_command.as_str(),
+                )
+                .map_err(ProfileSettingsError::SshAdvanced)?;
+            let mut settings = base_settings
+                .and_then(|s| match s {
+                    ConnectionSettings::Ssh(ssh) => Some(ssh.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    SshSettings::new("", SshSettings::DEFAULT_PORT, "", SshAuthMethod::Password)
+                });
+            settings.host = form.host.to_string();
+            settings.port = profile_port(form).map_err(ProfileSettingsError::General)?;
+            settings.username = form.username.to_string();
+            settings.auth_method = match form.auth_method {
                 0 => SshAuthMethod::PublicKey {
                     key_ref: ssh_key_ref.ok_or_else(|| {
-                        "Select a saved SSH-key credential for public-key authentication."
-                            .to_owned()
+                        ProfileSettingsError::General(
+                            "Select a saved SSH-key credential for public-key authentication."
+                                .to_owned(),
+                        )
                     })?,
                 },
                 2 => SshAuthMethod::Agent,
                 3 => SshAuthMethod::KeyboardInteractive,
                 _ => SshAuthMethod::Password,
-            },
-        )),
+            };
+            settings.keepalive_secs = keepalive_secs;
+            settings.startup_command = startup_command;
+            ConnectionSettings::Ssh(settings)
+        }
         ConnectionKind::Rdp => {
             let mut pair = form.rdp_resolution.split('x');
             let width = pair
@@ -965,11 +1027,13 @@ fn profile_settings(
                 .and_then(|x| x.parse::<u16>().ok())
                 .unwrap_or(RdpSettings::DEFAULT_HEIGHT);
             if pair.next().is_some() {
-                return Err("Resolution must be WIDTHxHEIGHT".into());
+                return Err(ProfileSettingsError::General(
+                    "Resolution must be WIDTHxHEIGHT".into(),
+                ));
             }
             ConnectionSettings::Rdp(RdpSettings {
                 host: form.host.to_string(),
-                port: profile_port(form)?,
+                port: profile_port(form).map_err(ProfileSettingsError::General)?,
                 domain: if form.rdp_domain.trim().is_empty() {
                     None
                 } else {
@@ -992,7 +1056,7 @@ fn profile_settings(
         }
         ConnectionKind::Telnet => ConnectionSettings::Telnet(TelnetSettings {
             host: form.host.trim().to_owned(),
-            port: profile_port(form)?,
+            port: profile_port(form).map_err(ProfileSettingsError::General)?,
         }),
         ConnectionKind::LocalTerminal => ConnectionSettings::Local(
             base_settings
@@ -2606,6 +2670,8 @@ mod tests {
             inline_has_secret: false,
             color: 0,
             inherited_color: 0,
+            ssh_keepalive_secs: "".into(),
+            ssh_startup_command: "".into(),
         }
     }
 
@@ -2686,20 +2752,26 @@ mod tests {
     fn duplicate_profile_settings_preserve_hidden_ssh_and_rdp_values() {
         let key_ref =
             cm_core::CredentialRef::new(CredentialId::new(83), cm_core::CredentialPurpose::SshKey);
-        let ssh_base = ConnectionSettings::Ssh(SshSettings::new(
-            "ssh.example",
-            22,
-            "alice",
-            SshAuthMethod::PublicKey {
-                key_ref: key_ref.clone(),
-            },
-        ));
+        let ssh_base = ConnectionSettings::Ssh(
+            SshSettings::new(
+                "ssh.example",
+                22,
+                "alice",
+                SshAuthMethod::PublicKey {
+                    key_ref: key_ref.clone(),
+                },
+            )
+            .with_keepalive_secs(Some(30))
+            .with_startup_command(Some("echo hi".into())),
+        );
         let mut ssh_form = profile_form();
         ssh_form.kind = 0;
         ssh_form.host = "ssh.example".into();
         ssh_form.port = "22".into();
         ssh_form.username = "alice".into();
         ssh_form.auth_method = 0;
+        ssh_form.ssh_keepalive_secs = "30".into();
+        ssh_form.ssh_startup_command = "echo hi".into();
         assert_eq!(
             profile_settings(
                 &ssh_form,
@@ -2733,6 +2805,51 @@ mod tests {
             panic!("expected RDP settings");
         };
         assert_eq!(duplicate.color_depth, 16);
+    }
+
+    #[test]
+    fn browser_profile_ssh_advanced_maps_and_validates_identically() {
+        let conn = Connection::new(
+            ConnectionId::new(12),
+            None,
+            "ssh-browser".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(
+                SshSettings::new("ssh.lab", 22, "ops", SshAuthMethod::Password)
+                    .with_keepalive_secs(Some(120))
+                    .with_startup_command(Some("uname -a".into())),
+            ),
+            None,
+            0,
+            10,
+            10,
+        )
+        .unwrap();
+        let values = profile_values(&conn);
+        assert_eq!(values.ssh_keepalive_secs, "120");
+        assert_eq!(values.ssh_startup_command, "uname -a");
+
+        let mut form = profile_form();
+        form.kind = 0;
+        form.host = "ssh.lab".into();
+        form.port = "22".into();
+        form.username = "ops".into();
+        form.auth_method = 1;
+        form.ssh_keepalive_secs = "4000".into();
+        form.ssh_startup_command = "bad\ncmd".into();
+        let err = profile_settings(&form, ConnectionKind::Ssh, Some(&conn.settings), None)
+            .expect_err("invalid advanced SSH options must fail");
+        match err {
+            ProfileSettingsError::SshAdvanced(adv) => {
+                assert!(
+                    adv.keepalive_error
+                        .as_deref()
+                        .is_some_and(|m| m.contains("10–3600"))
+                );
+                assert!(adv.startup_command_error.is_some());
+            }
+            other => panic!("expected SshAdvanced error, got {other:?}"),
+        }
     }
 
     #[test]

@@ -32,6 +32,7 @@ mod domain_ui_id;
 mod input;
 pub mod keys;
 pub mod launchpad_query;
+mod profile_validation;
 mod selection;
 pub mod settings_search;
 pub mod shortcuts;

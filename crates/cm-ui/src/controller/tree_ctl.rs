@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use cm_core::{
     Connection, ConnectionId, ConnectionKind, ConnectionSettings, CredentialId, CredentialPurpose,
-    CredentialRef, CredentialSource, Group, GroupId, LocalSettings, RdpSettings, Secret,
-    SshAuthMethod, SshSettings, TelnetSettings,
+    CredentialRef, CredentialSource, Group, GroupId, RdpSettings, Secret, SshAuthMethod,
+    SshSettings, TelnetSettings,
 };
 use cm_session::{PaneLayout, SessionStatus};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -139,9 +139,14 @@ fn wire_new_connection(ctx: &Ctx) {
                 inline_has_secret: false,
                 color: 0,
                 inherited_color,
+                ssh_keepalive_secs: SharedString::from(""),
+                ssh_startup_command: SharedString::from(""),
             };
             drop(st);
             ui.set_profile_save_error(SharedString::default());
+            ui.set_profile_ssh_keepalive_error(SharedString::default());
+            ui.set_profile_ssh_startup_command_error(SharedString::default());
+            ui.set_profile_ssh_advanced_expanded(false);
             ui.set_profile_form(form);
             ui.set_profile_editor_open(true);
         }
@@ -227,8 +232,9 @@ fn wire_edit_conn(ctx: &Ctx) {
             let Some(conn) = st.conn_tree.conn_by_id(conn_id.get()) else {
                 return;
             };
-            let (kind, host, port, mut username, auth_method, mut rdp_domain, rdp_resolution) =
-                profile_fields_from_conn(conn);
+            let fields = profile_fields_from_conn(conn);
+            let mut username = fields.username;
+            let mut rdp_domain = fields.rdp_domain;
             let (cred_mode, inline_username, inline_domain, inline_has_secret) =
                 cred_mode_fields(&conn.credential_source);
             if let Some(u) = inline_username {
@@ -263,27 +269,32 @@ fn wire_edit_conn(ctx: &Ctx) {
                 id: connection_id_text(conn.id),
                 name: SharedString::from(conn.name.as_str()),
                 group_id: conn.group_id.map(group_id_text).unwrap_or_default(),
-                kind,
-                host: SharedString::from(host.as_str()),
-                port: SharedString::from(port.as_str()),
+                kind: fields.kind,
+                host: SharedString::from(fields.host.as_str()),
+                port: SharedString::from(fields.port.as_str()),
                 username: SharedString::from(username.as_str()),
-                auth_method,
+                auth_method: fields.auth_method,
                 selected_cred_idx: cred_sel_idx,
                 effective_cred_name: SharedString::from(eff_name.as_str()),
                 effective_cred_username: SharedString::from(eff_username.as_str()),
                 effective_inherited: inherited,
                 selected_group_idx,
                 rdp_domain: SharedString::from(rdp_domain.as_str()),
-                rdp_resolution: SharedString::from(rdp_resolution.as_str()),
+                rdp_resolution: SharedString::from(fields.rdp_resolution.as_str()),
                 cred_mode,
                 // Never populate the actual secret - only its presence.
                 inline_password: SharedString::from(""),
                 inline_has_secret,
                 color,
                 inherited_color,
+                ssh_keepalive_secs: SharedString::from(fields.ssh_keepalive_secs.as_str()),
+                ssh_startup_command: SharedString::from(fields.ssh_startup_command.as_str()),
             };
             drop(st);
             ui.set_profile_save_error(SharedString::default());
+            ui.set_profile_ssh_keepalive_error(SharedString::default());
+            ui.set_profile_ssh_startup_command_error(SharedString::default());
+            ui.set_profile_ssh_advanced_expanded(false);
             ui.set_profile_form(form);
             ui.set_profile_editor_open(true);
         }
@@ -719,6 +730,12 @@ fn wire_profile_form_edited(ctx: &Ctx) {
             if !ui.get_profile_save_error().is_empty() {
                 ui.set_profile_save_error(SharedString::default());
             }
+            if !ui.get_profile_ssh_keepalive_error().is_empty() {
+                ui.set_profile_ssh_keepalive_error(SharedString::default());
+            }
+            if !ui.get_profile_ssh_startup_command_error().is_empty() {
+                ui.set_profile_ssh_startup_command_error(SharedString::default());
+            }
             let mut form = ui.get_profile_form();
             let new_inherited = {
                 let st = state.borrow();
@@ -773,6 +790,8 @@ fn save_profile_from_editor(
     toast_next_id: &Rc<RefCell<i32>>,
 ) -> Option<ConnectionId> {
     let mut form = ui.get_profile_form();
+    ui.set_profile_ssh_keepalive_error(SharedString::default());
+    ui.set_profile_ssh_startup_command_error(SharedString::default());
     if form.name.trim().is_empty() {
         let msg = "Connection name is required.";
         ui.set_profile_save_error(msg.into());
@@ -813,7 +832,25 @@ fn save_profile_from_editor(
             _ => st.conn_tree.next_sort_in_group(group_id),
         }
     };
-    let settings = settings_from_form(&form);
+    let existing_settings = {
+        let st = state.borrow();
+        (form_id != ConnectionId::UNSAVED)
+            .then(|| st.conn_tree.conn_by_id(form_id.get()))
+            .flatten()
+            .map(|c| c.settings.clone())
+    };
+    let settings = match settings_from_form(&form, existing_settings.as_ref()) {
+        Ok(settings) => settings,
+        Err(err) => {
+            ui.set_profile_ssh_keepalive_error(err.keepalive_error.as_deref().unwrap_or("").into());
+            ui.set_profile_ssh_startup_command_error(
+                err.startup_command_error.as_deref().unwrap_or("").into(),
+            );
+            ui.set_profile_save_error(err.summary().into());
+            ui.set_profile_ssh_advanced_expanded(true);
+            return None;
+        }
+    };
     let kind = kind_from_form_int(form.kind);
     if kind == ConnectionKind::Telnet {
         form.selected_cred_idx = 0;
@@ -923,6 +960,9 @@ fn save_profile_from_editor(
     }
 
     ui.set_profile_save_error(SharedString::default());
+    ui.set_profile_ssh_keepalive_error(SharedString::default());
+    ui.set_profile_ssh_startup_command_error(SharedString::default());
+    ui.set_profile_ssh_advanced_expanded(false);
     ui.set_profile_editor_open(false);
     let mut st = state.borrow_mut();
     if let Err(e) = st.conn_tree.reload(repo_ps.as_ref()) {
@@ -1576,54 +1616,74 @@ pub(super) fn is_ancestor_or_self(
     crate::tree_drag::is_group_self_or_descendant(groups, target, candidate_parent)
 }
 
-/// Returns `(kind, host, port, username, auth_method, rdp_domain, rdp_resolution)`.
+/// Per-kind connection fields mapped into [`ConnProfile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProfileFormFields {
+    pub(super) kind: i32,
+    pub(super) host: String,
+    pub(super) port: String,
+    pub(super) username: String,
+    pub(super) auth_method: i32,
+    pub(super) rdp_domain: String,
+    pub(super) rdp_resolution: String,
+    pub(super) ssh_keepalive_secs: String,
+    pub(super) ssh_startup_command: String,
+}
+
+/// Extracts editor fields from a saved [`Connection`].
 /// `rdp_domain`/`rdp_resolution` are only meaningful for `kind == 1` (RDP);
-/// SSH/Local return them empty/default since the editor hides those fields.
-pub(super) fn profile_fields_from_conn(
-    conn: &Connection,
-) -> (i32, String, String, String, i32, String, String) {
+/// `ssh_keepalive_secs`/`ssh_startup_command` are only meaningful for `kind == 0` (SSH).
+pub(super) fn profile_fields_from_conn(conn: &Connection) -> ProfileFormFields {
     match &conn.settings {
-        ConnectionSettings::Ssh(s) => (
-            0,
-            s.host.clone(),
-            s.port.to_string(),
-            s.username.clone(),
-            match s.auth_method {
+        ConnectionSettings::Ssh(s) => ProfileFormFields {
+            kind: 0,
+            host: s.host.clone(),
+            port: s.port.to_string(),
+            username: s.username.clone(),
+            auth_method: match s.auth_method {
                 SshAuthMethod::PublicKey { .. } => 0,
                 SshAuthMethod::Password => 1,
                 SshAuthMethod::Agent => 2,
                 SshAuthMethod::KeyboardInteractive => 3,
             },
-            String::new(),
-            default_rdp_resolution(),
-        ),
-        ConnectionSettings::Rdp(s) => (
-            1,
-            s.host.clone(),
-            s.port.to_string(),
-            s.username.clone().unwrap_or_default(),
-            1,
-            s.domain.clone().unwrap_or_default(),
-            format!("{}x{}", s.width, s.height),
-        ),
-        ConnectionSettings::Telnet(s) => (
-            2,
-            s.host.clone(),
-            s.port.to_string(),
-            String::new(),
-            1,
-            String::new(),
-            default_rdp_resolution(),
-        ),
-        ConnectionSettings::Local(_) => (
-            3,
-            String::new(),
-            String::new(),
-            String::new(),
-            1,
-            String::new(),
-            default_rdp_resolution(),
-        ),
+            rdp_domain: String::new(),
+            rdp_resolution: default_rdp_resolution(),
+            ssh_keepalive_secs: s.keepalive_secs.map(|v| v.to_string()).unwrap_or_default(),
+            ssh_startup_command: s.startup_command.clone().unwrap_or_default(),
+        },
+        ConnectionSettings::Rdp(s) => ProfileFormFields {
+            kind: 1,
+            host: s.host.clone(),
+            port: s.port.to_string(),
+            username: s.username.clone().unwrap_or_default(),
+            auth_method: 1,
+            rdp_domain: s.domain.clone().unwrap_or_default(),
+            rdp_resolution: format!("{}x{}", s.width, s.height),
+            ssh_keepalive_secs: String::new(),
+            ssh_startup_command: String::new(),
+        },
+        ConnectionSettings::Telnet(s) => ProfileFormFields {
+            kind: 2,
+            host: s.host.clone(),
+            port: s.port.to_string(),
+            username: String::new(),
+            auth_method: 1,
+            rdp_domain: String::new(),
+            rdp_resolution: default_rdp_resolution(),
+            ssh_keepalive_secs: String::new(),
+            ssh_startup_command: String::new(),
+        },
+        ConnectionSettings::Local(_) => ProfileFormFields {
+            kind: 3,
+            host: String::new(),
+            port: String::new(),
+            username: String::new(),
+            auth_method: 1,
+            rdp_domain: String::new(),
+            rdp_resolution: default_rdp_resolution(),
+            ssh_keepalive_secs: String::new(),
+            ssh_startup_command: String::new(),
+        },
     }
 }
 
@@ -1637,56 +1697,103 @@ pub(super) fn default_rdp_resolution() -> String {
     )
 }
 
-pub(super) fn settings_from_form(form: &ConnProfile) -> ConnectionSettings {
-    match form.kind {
+pub(super) fn settings_from_form(
+    form: &ConnProfile,
+    existing: Option<&ConnectionSettings>,
+) -> Result<ConnectionSettings, crate::profile_validation::SshAdvancedValidationError> {
+    Ok(match form.kind {
         1 => {
             let (width, height) = sessions::parse_qc_resolution(form.rdp_resolution.as_str());
-            ConnectionSettings::Rdp(RdpSettings {
-                host: form.host.to_string(),
-                port: form
-                    .port
-                    .as_str()
-                    .parse::<u16>()
-                    .unwrap_or(RdpSettings::DEFAULT_PORT),
-                domain: {
-                    let d = form.rdp_domain.trim().to_owned();
-                    if d.is_empty() { None } else { Some(d) }
-                },
-                username: {
-                    let u = form.username.trim().to_owned();
-                    if u.is_empty() { None } else { Some(u) }
-                },
-                width,
-                height,
-                color_depth: RdpSettings::default().color_depth,
-            })
-        }
-        2 => ConnectionSettings::Telnet(TelnetSettings {
-            host: form.host.trim().to_owned(),
-            port: form
+            let mut settings = existing
+                .and_then(|s| match s {
+                    ConnectionSettings::Rdp(rdp) => Some(rdp.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            settings.host = form.host.to_string();
+            settings.port = form
                 .port
                 .as_str()
                 .parse::<u16>()
-                .unwrap_or(TelnetSettings::DEFAULT_PORT),
-        }),
-        3 => ConnectionSettings::Local(LocalSettings::default()),
-        _ => ConnectionSettings::Ssh(SshSettings::new(
-            form.host.to_string(),
-            form.port
+                .unwrap_or(RdpSettings::DEFAULT_PORT);
+            settings.domain = {
+                let d = form.rdp_domain.trim().to_owned();
+                if d.is_empty() { None } else { Some(d) }
+            };
+            settings.username = {
+                let u = form.username.trim().to_owned();
+                if u.is_empty() { None } else { Some(u) }
+            };
+            settings.width = width;
+            settings.height = height;
+            ConnectionSettings::Rdp(settings)
+        }
+        2 => {
+            let mut settings = existing
+                .and_then(|s| match s {
+                    ConnectionSettings::Telnet(telnet) => Some(telnet.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| TelnetSettings {
+                    host: String::new(),
+                    port: TelnetSettings::DEFAULT_PORT,
+                });
+            settings.host = form.host.trim().to_owned();
+            settings.port = form
+                .port
                 .as_str()
                 .parse::<u16>()
-                .unwrap_or(SshSettings::DEFAULT_PORT),
-            form.username.to_string(),
-            match form.auth_method {
+                .unwrap_or(TelnetSettings::DEFAULT_PORT);
+            ConnectionSettings::Telnet(settings)
+        }
+        3 => ConnectionSettings::Local(
+            existing
+                .and_then(|s| match s {
+                    ConnectionSettings::Local(local) => Some(local.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+        ),
+        _ => {
+            let (keepalive_secs, startup_command) =
+                crate::profile_validation::validate_ssh_advanced_fields(
+                    form.ssh_keepalive_secs.as_str(),
+                    form.ssh_startup_command.as_str(),
+                )?;
+            let mut settings = existing
+                .and_then(|s| match s {
+                    ConnectionSettings::Ssh(ssh) => Some(ssh.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    SshSettings::new("", SshSettings::DEFAULT_PORT, "", SshAuthMethod::Password)
+                });
+            let existing_key_ref = match &settings.auth_method {
+                SshAuthMethod::PublicKey { key_ref } => Some(key_ref.clone()),
+                _ => None,
+            };
+            settings.host = form.host.to_string();
+            settings.port = form
+                .port
+                .as_str()
+                .parse::<u16>()
+                .unwrap_or(SshSettings::DEFAULT_PORT);
+            settings.username = form.username.to_string();
+            settings.auth_method = match form.auth_method {
                 0 => SshAuthMethod::PublicKey {
-                    key_ref: CredentialRef::new(CredentialId::UNSAVED, CredentialPurpose::SshKey),
+                    key_ref: existing_key_ref.unwrap_or_else(|| {
+                        CredentialRef::new(CredentialId::UNSAVED, CredentialPurpose::SshKey)
+                    }),
                 },
                 2 => SshAuthMethod::Agent,
                 3 => SshAuthMethod::KeyboardInteractive,
                 _ => SshAuthMethod::Password,
-            },
-        )),
-    }
+            };
+            settings.keepalive_secs = keepalive_secs;
+            settings.startup_command = startup_command;
+            ConnectionSettings::Ssh(settings)
+        }
+    })
 }
 
 pub(super) fn kind_from_form_int(n: i32) -> ConnectionKind {
@@ -1702,7 +1809,7 @@ pub(super) fn kind_from_form_int(n: i32) -> ConnectionKind {
 mod tests {
     use std::path::PathBuf;
 
-    use cm_core::{CredentialStore, Secret};
+    use cm_core::{CredentialStore, LocalSettings, Secret};
 
     use super::*;
 
@@ -2118,13 +2225,15 @@ mod tests {
             inline_has_secret: false,
             color: 0,
             inherited_color: 0,
+            ssh_keepalive_secs: SharedString::from(""),
+            ssh_startup_command: SharedString::from(""),
         }
     }
 
     #[test]
     fn profile_form_mapping_ssh() {
         let form = base_profile_form();
-        let settings = settings_from_form(&form);
+        let settings = settings_from_form(&form, None).expect("valid SSH form");
         assert!(
             matches!(
                 settings,
@@ -2140,7 +2249,7 @@ mod tests {
         form.kind = 2;
         form.host = " telnet-host ".into();
         form.port = "bad".into();
-        match settings_from_form(&form) {
+        match settings_from_form(&form, None).expect("valid Telnet form") {
             ConnectionSettings::Telnet(settings) => {
                 assert_eq!(settings.host, "telnet-host");
                 assert_eq!(settings.port, TelnetSettings::DEFAULT_PORT);
@@ -2153,7 +2262,7 @@ mod tests {
     fn ssh_kind_falls_back_to_default_port_on_garbage() {
         let mut form = base_profile_form();
         form.port = SharedString::from("not-a-port");
-        let settings = settings_from_form(&form);
+        let settings = settings_from_form(&form, None).expect("valid SSH form");
         assert!(matches!(
             settings,
             ConnectionSettings::Ssh(SshSettings { port: 22, .. })
@@ -2167,7 +2276,7 @@ mod tests {
         let mut form = base_profile_form();
         form.kind = 1;
         form.port = SharedString::from("");
-        let settings = settings_from_form(&form);
+        let settings = settings_from_form(&form, None).expect("valid RDP form");
         assert!(matches!(
             settings,
             ConnectionSettings::Rdp(RdpSettings { port: 3389, .. })
@@ -2183,7 +2292,7 @@ mod tests {
         form.username = SharedString::from("administrator");
         form.rdp_domain = SharedString::from("CORP");
         form.rdp_resolution = SharedString::from("1920x1080");
-        let settings = settings_from_form(&form);
+        let settings = settings_from_form(&form, None).expect("valid RDP form");
         match settings {
             ConnectionSettings::Rdp(s) => {
                 assert_eq!(s.host, "win11-tgt");
@@ -2203,7 +2312,7 @@ mod tests {
         form.kind = 1;
         form.rdp_domain = SharedString::from("   ");
         form.rdp_resolution = SharedString::from("garbage");
-        let settings = settings_from_form(&form);
+        let settings = settings_from_form(&form, None).expect("valid RDP form");
         match settings {
             ConnectionSettings::Rdp(s) => {
                 assert_eq!(s.domain, None, "blank domain should map to None");
@@ -2237,15 +2346,150 @@ mod tests {
             0,
         )
         .expect("valid RDP connection");
-        let (kind, host, port, username, auth_method, rdp_domain, rdp_resolution) =
-            profile_fields_from_conn(&conn);
-        assert_eq!(kind, 1);
-        assert_eq!(host, "10.0.0.5");
-        assert_eq!(port, "3389");
-        assert_eq!(username, "admin");
-        assert_eq!(auth_method, 1);
-        assert_eq!(rdp_domain, "CORP");
-        assert_eq!(rdp_resolution, "1024x768");
+        let fields = profile_fields_from_conn(&conn);
+        assert_eq!(fields.kind, 1);
+        assert_eq!(fields.host, "10.0.0.5");
+        assert_eq!(fields.port, "3389");
+        assert_eq!(fields.username, "admin");
+        assert_eq!(fields.auth_method, 1);
+        assert_eq!(fields.rdp_domain, "CORP");
+        assert_eq!(fields.rdp_resolution, "1024x768");
+        assert_eq!(fields.ssh_keepalive_secs, "");
+        assert_eq!(fields.ssh_startup_command, "");
+    }
+
+    #[test]
+    fn settings_from_form_preserves_hidden_rdp_local_and_ssh_values() {
+        // Mirrors browser `workspace::tests::duplicate_profile_settings_preserve_hidden_ssh_and_rdp_values`.
+        let rdp_base = ConnectionSettings::Rdp(RdpSettings {
+            host: "rdp.example".into(),
+            port: 3389,
+            domain: Some("CORP".into()),
+            username: Some("alice".into()),
+            width: 1600,
+            height: 900,
+            color_depth: 16,
+        });
+        let mut rdp_form = base_profile_form();
+        rdp_form.kind = 1;
+        rdp_form.host = "rdp.example".into();
+        rdp_form.port = "3389".into();
+        rdp_form.username = "alice".into();
+        rdp_form.rdp_domain = "CORP".into();
+        rdp_form.rdp_resolution = "1600x900".into();
+        let ConnectionSettings::Rdp(saved_rdp) =
+            settings_from_form(&rdp_form, Some(&rdp_base)).expect("valid RDP form")
+        else {
+            panic!("expected RDP settings");
+        };
+        assert_eq!(
+            saved_rdp.color_depth, 16,
+            "saving an RDP profile must preserve non-default stored color_depth"
+        );
+
+        let local_base = ConnectionSettings::Local(LocalSettings {
+            program: Some("/bin/zsh".into()),
+            args: vec!["-l".into()],
+            working_dir: Some("/srv/app".into()),
+            env: vec![("FOO".into(), "bar".into())],
+        });
+        let mut local_form = base_profile_form();
+        local_form.kind = 3;
+        assert_eq!(
+            settings_from_form(&local_form, Some(&local_base)).expect("valid Local form"),
+            local_base,
+            "saving a Local profile must preserve stored program/args/working_dir/env"
+        );
+
+        let key_ref = CredentialRef::new(CredentialId::new(83), CredentialPurpose::SshKey);
+        let ssh_base = ConnectionSettings::Ssh(
+            SshSettings::new(
+                "ssh.example",
+                22,
+                "alice",
+                SshAuthMethod::PublicKey {
+                    key_ref: key_ref.clone(),
+                },
+            )
+            .with_keepalive_secs(Some(45))
+            .with_startup_command(Some("tmux attach || tmux".into())),
+        );
+        let mut ssh_form = base_profile_form();
+        ssh_form.kind = 0;
+        ssh_form.host = "ssh.example".into();
+        ssh_form.port = "22".into();
+        ssh_form.username = "alice".into();
+        ssh_form.auth_method = 0;
+        ssh_form.ssh_keepalive_secs = "45".into();
+        ssh_form.ssh_startup_command = "tmux attach || tmux".into();
+        assert_eq!(
+            settings_from_form(&ssh_form, Some(&ssh_base)).expect("valid SSH form"),
+            ssh_base,
+            "saving an SSH profile must preserve public-key ref, keepalive_secs, and startup_command"
+        );
+    }
+
+    #[test]
+    fn ssh_advanced_fields_round_trip_validate_and_duplicate() {
+        let mut form = base_profile_form();
+        form.ssh_keepalive_secs = "60".into();
+        form.ssh_startup_command = "echo ready".into();
+        let settings = settings_from_form(&form, None).expect("valid SSH advanced options");
+        let conn = Connection::new(
+            ConnectionId::new(7),
+            None,
+            "ssh-adv".into(),
+            ConnectionKind::Ssh,
+            settings.clone(),
+            None,
+            0,
+            10,
+            10,
+        )
+        .expect("valid SSH connection");
+
+        let fields = profile_fields_from_conn(&conn);
+        assert_eq!(fields.ssh_keepalive_secs, "60");
+        assert_eq!(fields.ssh_startup_command, "echo ready");
+
+        let dup = duplicate_connection(&conn, 1, 20).expect("duplicate SSH connection");
+        assert_eq!(
+            dup.settings, settings,
+            "duplicate must copy keepalive_secs and startup_command"
+        );
+
+        // Clearing resets both to None.
+        let mut cleared_form = base_profile_form();
+        cleared_form.ssh_keepalive_secs = "   ".into();
+        cleared_form.ssh_startup_command = "".into();
+        let ConnectionSettings::Ssh(cleared) =
+            settings_from_form(&cleared_form, Some(&settings)).expect("cleared form is valid")
+        else {
+            panic!("expected SSH settings");
+        };
+        assert_eq!(cleared.keepalive_secs, None);
+        assert_eq!(cleared.startup_command, None);
+
+        // Invalid values return structured inline errors without silent truncation.
+        let mut bad_form = base_profile_form();
+        bad_form.ssh_keepalive_secs = "5".into();
+        bad_form.ssh_startup_command = "a"
+            .repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES + 1)
+            .into();
+        let err =
+            settings_from_form(&bad_form, None).expect_err("invalid advanced fields must fail");
+        assert!(
+            err.keepalive_error
+                .as_deref()
+                .is_some_and(|m| m.contains("10–3600")),
+            "keepalive error must include range: {err:?}"
+        );
+        assert!(
+            err.startup_command_error
+                .as_deref()
+                .is_some_and(|m| m.contains("1024")),
+            "startup command error must include byte limit: {err:?}"
+        );
     }
 
     // group name list helpers - -------------------------------------------

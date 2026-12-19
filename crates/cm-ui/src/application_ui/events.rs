@@ -568,6 +568,9 @@ fn close_editor(ui: &crate::AppWindow, kind: super::state::EditorKind) {
             let mut form = ui.get_profile_form();
             form.inline_password = "".into();
             ui.set_profile_form(form);
+            ui.set_profile_ssh_advanced_expanded(false);
+            ui.set_profile_ssh_keepalive_error("".into());
+            ui.set_profile_ssh_startup_command_error("".into());
             ui.set_profile_editor_open(false);
         }
         super::state::EditorKind::Group => ui.set_group_editor_open(false),

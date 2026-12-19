@@ -3874,6 +3874,9 @@ export component AppWindow inherits Window {
     // ── Profile editor modal ───────────────────────────────────
     in-out property <bool>        profile-editor-open: false;
     in-out property <ConnProfile> profile-form;
+    in-out property <bool>        profile-ssh-advanced-expanded: false;
+    in-out property <string>      profile-ssh-keepalive-error: "";
+    in-out property <string>      profile-ssh-startup-command-error: "";
     in property <bool>            profile-save-and-connect-available: false;
     callback profile-save();
     callback profile-save-and-connect();
@@ -6255,7 +6258,11 @@ export component AppWindow inherits Window {
         // Inline password too, not just the explicit Cancel button below -
         // mirrors ProfileEditor's own `cancel` body exactly.
         dismissed => {
+            global-shortcuts.focus();
             root.profile-form.inline-password = "";
+            root.profile-ssh-advanced-expanded = false;
+            root.profile-ssh-keepalive-error = "";
+            root.profile-ssh-startup-command-error = "";
             root.profile-editor-open = false;
             root.profile-editor-cancelled();
         }
@@ -6268,16 +6275,29 @@ export component AppWindow inherits Window {
             save-pending: root.profile-save-pending;
             mutation-blocked: !root.workspace-writable || root.workspace-refresh-required;
             save-error: root.profile-save-error;
+            ssh-advanced-expanded <=> root.profile-ssh-advanced-expanded;
+            ssh-keepalive-error: root.profile-ssh-keepalive-error;
+            ssh-startup-command-error: root.profile-ssh-startup-command-error;
             save-and-connect-available: root.profile-save-and-connect-available;
             form-edited => { root.profile-form-edited(); }
-            save   => { root.profile-save(); }
-            save-and-connect => { root.profile-save-and-connect(); }
+            save => {
+                global-shortcuts.focus();
+                root.profile-save();
+            }
+            save-and-connect => {
+                global-shortcuts.focus();
+                root.profile-save-and-connect();
+            }
             // Inline password otherwise lingers in `profile-form` until the
             // next editor-open (save/open already clear it - see
             // tree_ctl::wire_profile_save / wire_edit_conn) - close the gap
             // on cancel too.
             cancel => {
+                global-shortcuts.focus();
                 root.profile-form.inline-password = "";
+                root.profile-ssh-advanced-expanded = false;
+                root.profile-ssh-keepalive-error = "";
+                root.profile-ssh-startup-command-error = "";
                 root.profile-editor-open = false;
                 root.profile-editor-cancelled();
             }

@@ -770,8 +770,13 @@ pub(super) fn dispatch_palette_action(
                 inline_has_secret: false,
                 color: 0,
                 inherited_color: 0,
+                ssh_keepalive_secs: SharedString::from(""),
+                ssh_startup_command: SharedString::from(""),
             };
             ui.set_profile_save_error(SharedString::default());
+            ui.set_profile_ssh_keepalive_error(SharedString::default());
+            ui.set_profile_ssh_startup_command_error(SharedString::default());
+            ui.set_profile_ssh_advanced_expanded(false);
             ui.set_profile_form(form);
             ui.set_profile_editor_open(true);
         }
@@ -803,8 +808,13 @@ pub(super) fn dispatch_palette_action(
                 inline_has_secret: false,
                 color: 0,
                 inherited_color: 0,
+                ssh_keepalive_secs: SharedString::from(""),
+                ssh_startup_command: SharedString::from(""),
             };
             ui.set_profile_save_error(SharedString::default());
+            ui.set_profile_ssh_keepalive_error(SharedString::default());
+            ui.set_profile_ssh_startup_command_error(SharedString::default());
+            ui.set_profile_ssh_advanced_expanded(false);
             ui.set_profile_form(form);
             ui.set_profile_editor_open(true);
         }
@@ -833,8 +843,13 @@ pub(super) fn dispatch_palette_action(
                 inline_has_secret: false,
                 color: 0,
                 inherited_color: 0,
+                ssh_keepalive_secs: SharedString::from(""),
+                ssh_startup_command: SharedString::from(""),
             };
             ui.set_profile_save_error(SharedString::default());
+            ui.set_profile_ssh_keepalive_error(SharedString::default());
+            ui.set_profile_ssh_startup_command_error(SharedString::default());
+            ui.set_profile_ssh_advanced_expanded(false);
             ui.set_profile_form(form);
             ui.set_profile_editor_open(true);
         }

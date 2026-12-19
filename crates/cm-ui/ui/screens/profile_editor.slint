@@ -10,9 +10,9 @@
 
 import { Theme } from "../theme.slint";
 import {
-    ColorSwatchPicker, FormField, PrimaryButton, SecondaryButton, SegmentedControl, Card
+    ColorSwatchPicker, EditableFocus, FormField, PrimaryButton, SecondaryButton, SegmentedControl, Card
 } from "../components.slint";
-import { ComboBox, ScrollView } from "std-widgets.slint";
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 
 // ── ConnProfile ────────────────────────────────────────────────────────────
 // Data bag for the connection profile editor. All fields are in-out so Rust
@@ -58,6 +58,9 @@ export struct ConnProfile {
     // `inherited-color`: 0 = none, 1..=8 = effective colour of selected group chain.
     color: int,
     inherited-color: int,
+    // SSH Advanced options (`kind == 0` only; empty string = unset / off).
+    ssh-keepalive-secs: string,
+    ssh-startup-command: string,
 }
 
 // ── GroupForm ──────────────────────────────────────────────────────────────
@@ -102,6 +105,9 @@ export component ProfileEditor inherits Rectangle {
     in property <bool> save-pending: false;
     in property <bool> mutation-blocked: false;
     in property <string> save-error: "";
+    in-out property <bool> ssh-advanced-expanded: false;
+    in property <string> ssh-keepalive-error: "";
+    in property <string> ssh-startup-command-error: "";
     // Dual-consumer gate: native enables "Save and connect"; WASM keeps false
     // so no dead action button is displayed.
     in property <bool> save-and-connect-available: false;
@@ -109,6 +115,35 @@ export component ProfileEditor inherits Rectangle {
     callback save-and-connect();
     callback cancel();
     callback form-edited();
+
+    property <bool> ssh-keepalive-focused: false;
+    property <bool> ssh-startup-command-focused: false;
+
+    function release-ssh-advanced-editable-focus() {
+        if (root.ssh-keepalive-focused) {
+            root.ssh-keepalive-focused = false;
+            EditableFocus.report(false);
+        }
+        if (root.ssh-startup-command-focused) {
+            root.ssh-startup-command-focused = false;
+            EditableFocus.report(false);
+        }
+    }
+
+    function toggle-ssh-advanced() {
+        if (root.ssh-advanced-expanded) {
+            root.release-ssh-advanced-editable-focus();
+            root.ssh-advanced-expanded = false;
+        } else {
+            root.ssh-advanced-expanded = true;
+        }
+    }
+
+    changed ssh-advanced-expanded => {
+        if (!root.ssh-advanced-expanded) {
+            root.release-ssh-advanced-editable-focus();
+        }
+    }
 
     // no dialog role in Slint 1.17 — groupbox + "<Title> dialog".
     accessible-role: groupbox;
@@ -292,6 +327,10 @@ export component ProfileEditor inherits Rectangle {
                                 root.form.cred-mode = 0;
                                 root.form.inline-password = "";
                                 root.form.inline-has-secret = false;
+                            }
+                            if (new-kind != 0) {
+                                root.release-ssh-advanced-editable-focus();
+                                root.ssh-advanced-expanded = false;
                             }
                         }
                     }
@@ -546,6 +585,160 @@ export component ProfileEditor inherits Rectangle {
                     font-size: Theme.font-sm;
                     font-family: Theme.font-family;
                     wrap: word-wrap;
+                }
+
+                // ── SSH Advanced (collapsed by default) ───────────────
+                if root.form.kind == 0 : profile-ssh-advanced-section := VerticalLayout {
+                    spacing: Theme.space-3;
+
+                    profile-ssh-advanced-toggle := Rectangle {
+                        height: Theme.control-height;
+                        border-radius: Theme.radius-sm;
+                        background: ssh-advanced-toggle-touch.has-hover ? Theme.color-hover : transparent;
+                        border-width: ssh-advanced-toggle-focus.has-focus ? 2px : 1px;
+                        border-color: ssh-advanced-toggle-focus.has-focus ? Theme.color-accent : Theme.color-stroke;
+
+                        accessible-role: button;
+                        accessible-label: "Advanced";
+                        accessible-checked: root.ssh-advanced-expanded;
+                        accessible-action-default => {
+                            if (root.ssh-advanced-expanded) {
+                                ssh-advanced-toggle-focus.focus();
+                            }
+                            root.toggle-ssh-advanced();
+                        }
+                        forward-focus: ssh-advanced-toggle-focus;
+
+                        HorizontalLayout {
+                            padding-left: Theme.space-3;
+                            padding-right: Theme.space-3;
+                            spacing: Theme.space-2;
+                            alignment: start;
+
+                            Text {
+                                text: root.ssh-advanced-expanded ? "\u{EAB4}" : "\u{EAB6}";
+                                font-family: Theme.font-family-icons;
+                                font-size: Theme.icon-xs;
+                                color: Theme.color-text-secondary;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                            Text {
+                                text: "Advanced";
+                                color: Theme.color-text;
+                                font-size: Theme.font-sm;
+                                font-family: Theme.font-family;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+
+                        ssh-advanced-toggle-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                ssh-advanced-toggle-focus.focus();
+                                root.toggle-ssh-advanced();
+                            }
+                        }
+
+                        ssh-advanced-toggle-focus := FocusScope {
+                            width: 0px;
+                            height: 0px;
+                            key-pressed(event) => {
+                                if (event.text == Key.Space || event.text == Key.Return) {
+                                    root.toggle-ssh-advanced();
+                                    accept
+                                } else {
+                                    reject
+                                }
+                            }
+                        }
+                    }
+
+                    if root.ssh-advanced-expanded : profile-ssh-advanced-body := VerticalLayout {
+                        spacing: Theme.space-4;
+                        padding-left: Theme.space-2;
+
+                        profile-ssh-keepalive-field := VerticalLayout {
+                            spacing: Theme.space-2;
+                            Text {
+                                text: "Keep-alive interval (seconds)";
+                                color: Theme.color-text-secondary;
+                                font-size: Theme.font-sm;
+                                font-family: Theme.font-family;
+                                font-weight: 600;
+                            }
+                            profile-ssh-keepalive-input := LineEdit {
+                                min-width: 0px;
+                                placeholder-text: "Off (10–3600)";
+                                text <=> root.form.ssh-keepalive-secs;
+                                input-type: InputType.number;
+                                font-size: Theme.font-base;
+                                accessible-label: "Keep-alive interval (seconds)";
+                                edited(_) => { root.form-edited(); }
+                                changed has-focus => {
+                                    if (self.has-focus != root.ssh-keepalive-focused) {
+                                        root.ssh-keepalive-focused = self.has-focus;
+                                        EditableFocus.report(self.has-focus);
+                                    }
+                                }
+                            }
+                            if root.ssh-keepalive-error != "" : profile-ssh-keepalive-error := Text {
+                                text: root.ssh-keepalive-error;
+                                color: Theme.color-error-foreground;
+                                font-size: Theme.font-xs;
+                                font-family: Theme.font-family;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: root.ssh-keepalive-error;
+                            }
+                        }
+
+                        profile-ssh-startup-command-field := VerticalLayout {
+                            spacing: Theme.space-2;
+                            Text {
+                                text: "Startup command";
+                                color: Theme.color-text-secondary;
+                                font-size: Theme.font-sm;
+                                font-family: Theme.font-family;
+                                font-weight: 600;
+                            }
+                            profile-ssh-startup-command-input := LineEdit {
+                                min-width: 0px;
+                                placeholder-text: "Optional command to run after login";
+                                text <=> root.form.ssh-startup-command;
+                                input-type: InputType.text;
+                                font-size: Theme.font-base;
+                                accessible-label: "Startup command";
+                                edited(_) => { root.form-edited(); }
+                                changed has-focus => {
+                                    if (self.has-focus != root.ssh-startup-command-focused) {
+                                        root.ssh-startup-command-focused = self.has-focus;
+                                        EditableFocus.report(self.has-focus);
+                                    }
+                                }
+                            }
+                            profile-ssh-startup-command-helper := Text {
+                                text: "Runs once after login. Stored in plain text — do not put passwords here.";
+                                color: Theme.color-text-secondary;
+                                font-size: Theme.font-xs;
+                                font-family: Theme.font-family;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: "Runs once after login. Stored in plain text — do not put passwords here.";
+                            }
+                            if root.ssh-startup-command-error != "" : profile-ssh-startup-command-error := Text {
+                                text: root.ssh-startup-command-error;
+                                color: Theme.color-error-foreground;
+                                font-size: Theme.font-xs;
+                                font-family: Theme.font-family;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: root.ssh-startup-command-error;
+                            }
+                        }
+                    }
                 }
 
                 Rectangle { vertical-stretch: 1; min-height: 0px; }

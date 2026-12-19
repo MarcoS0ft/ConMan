@@ -444,7 +444,13 @@ pub(super) fn set_editor_pending(ui: &AppWindow, kind: state::EditorKind, pendin
 pub(super) fn set_editor_error(ui: &AppWindow, kind: state::EditorKind, message: &str) {
     let message = SharedString::from(message);
     match kind {
-        state::EditorKind::Profile => ui.set_profile_save_error(message),
+        state::EditorKind::Profile => {
+            if message.is_empty() {
+                ui.set_profile_ssh_keepalive_error(SharedString::default());
+                ui.set_profile_ssh_startup_command_error(SharedString::default());
+            }
+            ui.set_profile_save_error(message);
+        }
         state::EditorKind::Group => ui.set_group_save_error(message),
         state::EditorKind::Credential => ui.set_cred_save_error(message),
         state::EditorKind::CredentialFolder => ui.set_cred_folder_save_error(message),
