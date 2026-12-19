@@ -30,12 +30,32 @@ ConMan can run in a browser through a headless `conman-gateway`. The gateway
 runs the sessions and connects to remote hosts. It can start on Linux without
 a desktop login, including when using saved credentials.
 
-- **Connections:** Open saved SSH, Telnet, and RDP profiles, or use Quick
-  Connect for a temporary SSH or RDP session with a password.
-- **Sessions:** Use tabs and resizable split panes. The gateway supports up to
-  eight sessions, including up to two RDP sessions at 1920 × 1080 each. A page
-  reload or brief network interruption can restore active sessions within 60
-  seconds. Signing out or restarting the gateway ends those sessions.
+- **Connections:** Open saved SSH, Telnet, and RDP profiles (with colour
+  labels, SSH keep-alive intervals, and startup commands), save and launch
+  directly from the profile editor (**Save and connect**), drag connections and
+  groups to reorder the tree, or use Quick Connect for a temporary SSH or RDP
+  session with a password.
+- **Workspace, tabs, and split panes:** Open up to 6 recursive split panes per
+  tab (within the gateway's 8-session / 2-RDP-at-1920 × 1080 limit) using
+  **Split right** / **Split down** (same-connection split or the **Split …
+  with…** picker), resize dividers by mouse or `Ctrl+Shift+Alt+Arrows`,
+  **Equalize**, **Zoom / Restore** (`Ctrl+Shift+Enter`, pausing hidden-sibling
+  rasterization while keeping gateway flow control healthy), and **Swap** panes.
+  Move live sessions across tabs client-side (**Move into split**, **Move pane
+  to new tab**, **Move pane to tab…**) or rearrange directly via tab-dock drag,
+  pane-header drag (center swap / outer-edge re-split), and tree-to-session
+  split drag. The tab strip supports dynamic shrink, overflow scrolling, **All
+  tabs**, drag reorder, session-local rename, **Close other / right tabs** with
+  active-session close confirmation, and the **`+`** new-tab menu with
+  session-local recents. A page reload or brief network interruption can
+  restore active sessions within 60 seconds; signing out or restarting the
+  gateway ends those sessions.
+- **Navigation and shortcuts:** Use the `Ctrl+K` Command Palette (multi-token
+  search across connections, open tabs, pane actions, Settings sections, and
+  theme toggles), Home/Launchpad search, full-page searchable **Settings**
+  (`Ctrl+,` / `Esc`), `Ctrl+Tab` / `Ctrl+1–9`, `Shift+PageUp` /
+  `Shift+PageDown` terminal scrollback, and reserved `Ctrl+Shift` workspace
+  shortcuts across terminal, RDP, and Home views.
 - **Terminal and clipboard:** Search SSH and Telnet history, copy selected or
   visible text, and paste from the browser clipboard. RDP supports explicit
   text copy and paste. Copy All Scrollback is available on desktop.
@@ -46,6 +66,22 @@ a desktop login, including when using saved credentials.
 - **Import and export:** Preview additive ConMan JSON imports up to 16 MiB and
   confirm before applying them. JSON exports exclude secrets. Importing secrets
   requires an available credential store and persistent gateway state.
+- **Desktop-only workspace features (hidden in browser):**
+  - **Detach / Reattach sessions** (and **Reattach in split**): requires
+    gateway-tracked detached session state and paused frame delivery; active
+    sessions are already retained for 60 seconds across reloads.
+  - **Broadcast input and recipient marking:** requires multi-session browser
+    clipboard paste authority and atomic multi-target input admission.
+  - **Quick Connect "Save as connection":** browser Quick Connect is
+    password-only without persisting the typed password, and saved
+    prompt-password profiles do not yet have a browser connect-time password
+    challenge.
+  - **Saved layouts, Restore last session, and "Open all in split":** browser
+    sessions are managed by the gateway without local session-restore or
+    named-layout wire persistence.
+  - **Cross-reload persisted recents:** the gateway workspace bootstrap does
+    not expose persisted recents yet, so the Launchpad and **`+`** menu track
+    session-local recents within the current browser session.
 
 Chromium testing covered SSH, Telnet, concurrent RDP sessions, and reopening a
 saved SSH connection after a gateway cold boot. Broader browser compatibility
