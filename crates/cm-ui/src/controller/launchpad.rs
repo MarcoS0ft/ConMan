@@ -40,6 +40,7 @@ pub(super) fn refresh_recents(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     let items = recent_items(&st, MAX_RESULTS);
     st.launchpad_recents_model.set_vec(items);
     refresh_new_tab_recents(&st);
+    layouts::refresh_saved_layouts_for_state(&st);
 }
 
 /// Refreshes the top-5 recent saved connections exposed in the "+" button's

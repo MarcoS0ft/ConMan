@@ -221,7 +221,7 @@ impl cm_core::CredentialStore for RecordingCredentialStore {
 }
 
 #[derive(Default)]
-struct MemoryCredentialStore(
+pub(crate) struct MemoryCredentialStore(
     std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
 );
 
@@ -278,6 +278,64 @@ fn harness_with_services(
         update,
         Arc::new(NullCredentialStore),
     )
+}
+
+/// Builds a harness backed by caller-supplied `SqliteRepository`,
+/// `MemoryConfigStore`, `MockSessionProvider`, and optional `AgentModeConfig`.
+/// Enables realistic "quit and relaunch with `startup = restore`" tests over
+/// the exact same database and app_state.
+pub(crate) fn harness_from_parts(
+    sqlite: Arc<SqliteRepository>,
+    config_store: Arc<dyn AppConfigStore>,
+    provider: Arc<MockSessionProvider>,
+    first_launch: bool,
+    agent_mode: Option<cm_ui::AgentModeConfig>,
+) -> TestHarness {
+    harness_from_parts_with_secrets(
+        sqlite,
+        config_store,
+        provider,
+        Arc::new(NullCredentialStore),
+        first_launch,
+        agent_mode,
+    )
+}
+
+pub(crate) fn harness_from_parts_with_secrets(
+    sqlite: Arc<SqliteRepository>,
+    config_store: Arc<dyn AppConfigStore>,
+    provider: Arc<MockSessionProvider>,
+    secrets: Arc<dyn cm_core::CredentialStore>,
+    first_launch: bool,
+    agent_mode: Option<cm_ui::AgentModeConfig>,
+) -> TestHarness {
+    let repo: Arc<dyn ConnectionRepository> = sqlite.clone();
+    let import_repo: Arc<dyn cm_storage::AtomicImportRepository> = sqlite.clone();
+    let app_state: Arc<dyn AppStateRepository> = sqlite;
+    let config = AppConfig {
+        repo,
+        import_repo,
+        config_store,
+        config_path: std::path::PathBuf::from("conman.ini"),
+        app_state,
+        build_identity: cm_ui::BuildIdentity {
+            version: "0.1.0-dev.test".to_owned(),
+            details: "Connection Manager 0.1.0-dev.test\nTarget: test".to_owned(),
+        },
+        secrets,
+        session_provider: provider,
+        secure_clipboard_root: None,
+        activation_rx: None,
+        first_launch,
+        agent_mode,
+        update: None,
+    };
+    let harness = cm_ui::build_for_test(config);
+    harness
+        .ui
+        .window()
+        .set_size(slint::LogicalSize::new(1600.0, 1200.0));
+    harness
 }
 
 fn harness_with_services_and_secrets(

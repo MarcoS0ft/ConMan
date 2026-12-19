@@ -270,6 +270,7 @@ fn dispatch_focus_dir(state: &Rc<RefCell<State>>, ui: &AppWindow, dir: FocusDir)
     ui.set_active_pane(new_focus as i32);
     if new_focus != old_focus {
         panes::refresh_pane_frames_for_focus_change(state, old_focus, new_focus);
+        startup::persist_session_tabs(state);
         tabs::defer_focus_active_session(ui);
     }
 }
@@ -2565,7 +2566,7 @@ fn apply_saved_profile_label(
     origin_connection_id: Option<cm_core::ConnectionId>,
     label: &str,
 ) {
-    let (tab_idx, effective_title) = {
+    let (tab_idx, effective_title, color_label) = {
         let mut st = state.borrow_mut();
         if st.tabs.len() != tab_count_before + 1 || st.active != tab_count_before {
             return;
@@ -2579,16 +2580,19 @@ fn apply_saved_profile_label(
         primary.identity = label.to_owned();
         primary.title = label.to_owned();
         let effective = st.tabs[tab_count_before].effective_title();
-        (tab_count_before, effective)
+        let color = tabs::tab_color_label(&st.tabs[tab_count_before], &st.conn_tree);
+        (tab_count_before, effective, color)
     };
 
     if let Some(mut item) = tab_model.row_data(tab_idx) {
         item.title = SharedString::from(effective_title);
         item.can_duplicate = true;
+        item.color_label = color_label;
         tab_model.set_row_data(tab_idx, item);
     }
     ui.set_session_identity(SharedString::from(label));
     panes::refresh_pane_move_targets(state, tab_model, ui);
+    startup::persist_session_tabs(state);
 }
 
 /// What [`wire_reconnect`] resolved for the active tab, before the old
@@ -4623,6 +4627,7 @@ fn tick_tab(
     }
     if !panes_to_close.is_empty() {
         had_activity = true;
+        startup::persist_session_tabs_for_state(st);
         // Tab-strip badge update applies to ALL tabs whose pane count changed,
         // not only the active one (fix j: background tabs must sync their badge).
         if let Some(mut item) = tab_model.row_data(i) {

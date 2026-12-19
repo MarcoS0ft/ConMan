@@ -187,6 +187,20 @@ impl ConnectionTree {
         }
     }
 
+    /// Returns direct child connection IDs of `group_id` in tree order
+    /// (`(sort, id)`), excluding nested subgroups and their descendants.
+    /// Includes all connection kinds (SSH, RDP, Telnet, Local).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn direct_child_connection_ids(&self, group_id: GroupId) -> Vec<ConnectionId> {
+        let mut group_conns: Vec<&Connection> = self
+            .connections
+            .iter()
+            .filter(|c| c.group_id == Some(group_id))
+            .collect();
+        group_conns.sort_by_key(|c| (c.sort, c.id.get()));
+        group_conns.into_iter().map(|c| c.id).collect()
+    }
+
     fn push_group(&self, group: &Group, depth: usize, out: &mut Vec<ConnRow>) {
         if depth >= MAX_DEPTH {
             return;

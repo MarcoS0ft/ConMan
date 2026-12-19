@@ -67,6 +67,7 @@ pub(super) enum PaletteCommand {
     SwapPaneUp,
     SwapPaneDown,
     MovePaneToNewTab,
+    SaveLayoutAs,
     ClosePane,
     DetachSession,
     ToggleBroadcast,
@@ -86,7 +87,7 @@ pub(super) enum PaletteCommand {
 /// `VecModel<PaletteAction>`, eliminating fragile label-string matching and
 /// disambiguating tabs, saved connections, or detached sessions that share a
 /// title.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PalettePayload {
     Command(PaletteCommand),
     OpenSettingsSection(SettingsSection),
@@ -98,6 +99,9 @@ pub(super) enum PalettePayload {
     JoinTab(u32),
     ReattachDetached(usize),
     ReattachInSplit(usize),
+    OpenLayout(String),
+    RenameLayout(String),
+    DeleteLayout(String),
     SplitWithSaved {
         conn_id: ConnectionId,
         layout: PaneLayout,
@@ -115,7 +119,7 @@ impl PalettePayload {
     /// Whether this payload operates on the occluded session or pane canvas
     /// behind the full-page Settings overlay and must be suppressed while
     /// `settings-page-open` is `true`.
-    fn is_occluded_by_settings(self) -> bool {
+    fn is_occluded_by_settings(&self) -> bool {
         matches!(
             self,
             Self::Command(
@@ -130,6 +134,7 @@ impl PalettePayload {
                     | PaletteCommand::SwapPaneUp
                     | PaletteCommand::SwapPaneDown
                     | PaletteCommand::MovePaneToNewTab
+                    | PaletteCommand::SaveLayoutAs
                     | PaletteCommand::ClosePane
                     | PaletteCommand::DetachSession
                     | PaletteCommand::ToggleBroadcast
@@ -170,6 +175,7 @@ pub(super) struct PaletteActiveTabContext {
     pub(super) active_is_zoomed: bool,
     pub(super) pane_split_available: bool,
     pub(super) pane_move_available: bool,
+    pub(super) layouts_available: bool,
     pub(super) agent_mode_available: bool,
     pub(super) settings_page_open: bool,
 }
@@ -260,6 +266,7 @@ fn collect_palette_tabs(st: &State, tab_model: &Rc<VecModel<TabItem>>) -> Vec<Pa
 fn collect_active_tab_context(st: &State, ui: &AppWindow) -> PaletteActiveTabContext {
     let settings_page_open = ui.get_settings_page_open();
     let agent_mode_available = ui.get_agent_mode_available();
+    let layouts_available = ui.get_layouts_available();
     match st.tabs.get(st.active) {
         Some(tab) => PaletteActiveTabContext {
             active_tab: Some(st.active),
@@ -268,10 +275,12 @@ fn collect_active_tab_context(st: &State, ui: &AppWindow) -> PaletteActiveTabCon
             active_is_zoomed: tab.zoomed_pane.is_some(),
             pane_split_available: ui.get_pane_split_available() && !settings_page_open,
             pane_move_available: ui.get_pane_move_available() && !settings_page_open,
+            layouts_available,
             agent_mode_available,
             settings_page_open,
         },
         None => PaletteActiveTabContext {
+            layouts_available,
             agent_mode_available,
             settings_page_open,
             ..PaletteActiveTabContext::default()
@@ -288,7 +297,7 @@ fn wire_open_palette(ctx: &Ctx) {
         let state = ctx.state.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
-                let (labels, saved, focused, tabs, active_ctx) = {
+                let (labels, saved, saved_layouts, focused, tabs, active_ctx) = {
                     let mut st = state.borrow_mut();
                     st.palette_mode = PaletteMode::Normal;
                     let labels: Vec<String> = st.detached.iter().map(|d| d.label.clone()).collect();
@@ -296,6 +305,11 @@ fn wire_open_palette(ctx: &Ctx) {
                         st.conn_tree.groups(),
                         st.conn_tree.connections(),
                     );
+                    let saved_layouts = if ui.get_layouts_available() {
+                        layouts::list_named_layouts_for_palette(&st)
+                    } else {
+                        Vec::new()
+                    };
                     let focused = if ui.get_settings_page_open() {
                         sessions::FocusedSessionKind::None
                     } else {
@@ -303,7 +317,7 @@ fn wire_open_palette(ctx: &Ctx) {
                     };
                     let tabs = collect_palette_tabs(&st, &tab_model_op);
                     let active_ctx = collect_active_tab_context(&st, &ui);
-                    (labels, saved, focused, tabs, active_ctx)
+                    (labels, saved, saved_layouts, focused, tabs, active_ctx)
                 };
                 let q = SharedString::default();
                 ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
@@ -316,6 +330,7 @@ fn wire_open_palette(ctx: &Ctx) {
                     &labels,
                     &tabs,
                     &saved,
+                    &saved_layouts,
                     focused,
                     active_ctx,
                 );
@@ -520,18 +535,25 @@ fn wire_palette_edited(ctx: &Ctx) {
             let mode = state.borrow().palette_mode;
             match mode {
                 PaletteMode::Normal => {
-                    let (labels, saved, focused, tabs, active_ctx) = {
+                    let (labels, saved, saved_layouts, focused, tabs, active_ctx) = {
                         let st = state.borrow();
                         let ui_opt = weak.upgrade();
                         let settings_open = ui_opt
                             .as_ref()
                             .is_some_and(|ui| ui.get_settings_page_open());
+                        let layouts_avail =
+                            ui_opt.as_ref().is_some_and(|ui| ui.get_layouts_available());
                         let labels: Vec<String> =
                             st.detached.iter().map(|d| d.label.clone()).collect();
                         let saved = ordered_palette_connections(
                             st.conn_tree.groups(),
                             st.conn_tree.connections(),
                         );
+                        let saved_layouts = if layouts_avail {
+                            layouts::list_named_layouts_for_palette(&st)
+                        } else {
+                            Vec::new()
+                        };
                         let focused = if settings_open {
                             sessions::FocusedSessionKind::None
                         } else {
@@ -542,7 +564,7 @@ fn wire_palette_edited(ctx: &Ctx) {
                             .as_ref()
                             .map(|ui| collect_active_tab_context(&st, ui))
                             .unwrap_or_default();
-                        (labels, saved, focused, tabs, active_ctx)
+                        (labels, saved, saved_layouts, focused, tabs, active_ctx)
                     };
                     rebuild_palette_model_for(
                         &pal_model,
@@ -551,6 +573,7 @@ fn wire_palette_edited(ctx: &Ctx) {
                         &labels,
                         &tabs,
                         &saved,
+                        &saved_layouts,
                         focused,
                         active_ctx,
                     );
@@ -686,6 +709,7 @@ fn rebuild_palette_model(
         detached_labels,
         &tabs,
         &[],
+        &[],
         sessions::FocusedSessionKind::None,
         PaletteActiveTabContext::default(),
     );
@@ -699,6 +723,7 @@ fn rebuild_palette_model_for(
     detached_labels: &[String],
     tab_entries: &[PaletteTabEntry],
     saved_connections: &[SavedConnectionEntry],
+    saved_layouts: &[cm_core::NamedLayout],
     focused: sessions::FocusedSessionKind,
     active_ctx: PaletteActiveTabContext,
 ) {
@@ -707,6 +732,7 @@ fn rebuild_palette_model_for(
         detached_labels,
         tab_entries,
         saved_connections,
+        saved_layouts,
         focused,
         active_ctx,
     );
@@ -724,7 +750,7 @@ pub(super) fn dispatch_palette_action(
     ui: &AppWindow,
     idx: usize,
 ) {
-    let Some(payload) = palette_payloads.borrow().get(idx).copied() else {
+    let Some(payload) = palette_payloads.borrow().get(idx).cloned() else {
         return;
     };
     // Guard occluded session/pane actions (PANES, FOCUSED SESSION, split/join
@@ -941,6 +967,10 @@ pub(super) fn dispatch_palette_action(
                 panes::move_pane_to_new_tab(state, tab_model, ui, active, pane_id);
             }
         }
+        PalettePayload::Command(PaletteCommand::SaveLayoutAs) => {
+            let active = state.borrow().active;
+            layouts::open_save_layout_dialog(state, ui, active);
+        }
         PalettePayload::Command(PaletteCommand::ClosePane) => {
             if let Some(pane_id) = panes::focused_pane_id(state) {
                 close::request_pane_close(state, tab_model, ui, pane_id);
@@ -1083,6 +1113,16 @@ pub(super) fn dispatch_palette_action(
                     Side::After,
                 );
             }
+        }
+        // ── LAYOUTS (dynamic, by layout name) ────────────────────────────────
+        PalettePayload::OpenLayout(name) => {
+            layouts::open_named_layout(state, tab_model, ui, &name);
+        }
+        PalettePayload::RenameLayout(old_name) => {
+            layouts::open_rename_layout_dialog(state, ui, old_name);
+        }
+        PalettePayload::DeleteLayout(name) => {
+            layouts::delete_named_layout(state, &name);
         }
         // ── SPLIT PICKER (dynamic, by exact connection id or local shell) ────
         PalettePayload::SplitWithLocal(layout) => {
@@ -1731,6 +1771,7 @@ fn filter_palette_actions_for(
         detached_labels,
         &tabs,
         &[],
+        &[],
         focused,
         PaletteActiveTabContext::default(),
     )
@@ -1915,6 +1956,7 @@ fn filter_palette_entries_for(
     detached_labels: &[String],
     tab_entries: &[PaletteTabEntry],
     saved_connections: &[SavedConnectionEntry],
+    saved_layouts: &[cm_core::NamedLayout],
     focused: sessions::FocusedSessionKind,
     active_ctx: PaletteActiveTabContext,
 ) -> Vec<(PaletteAction, PalettePayload)> {
@@ -2019,6 +2061,82 @@ fn filter_palette_entries_for(
             keywords: &["separate", "extract", "split", "tab"],
             extra_search: Vec::new(),
         });
+    }
+    if active_ctx.layouts_available {
+        if !active_ctx.settings_page_open && active_ctx.active_tab.is_some() {
+            all.push(PaletteCandidate {
+                action: PaletteAction {
+                    category: SharedString::from("LAYOUTS"),
+                    first_in_group: false,
+                    label: SharedString::from("Save layout as\u{2026}"),
+                    detail: SharedString::from("Save the active tab's pane arrangement"),
+                    kind: SharedString::from(""),
+                    shortcut: SharedString::from(""),
+                    glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
+                    status: SharedString::from(""),
+                    selected: false,
+                },
+                payload: PalettePayload::Command(PaletteCommand::SaveLayoutAs),
+                keywords: &["layout", "save", "workspace", "preset"],
+                extra_search: Vec::new(),
+            });
+        }
+        for layout in saved_layouts {
+            let pane_count = layouts::count_snapshot_leaves(&layout.tab.panes);
+            let detail = if pane_count == 1 {
+                "1 pane".to_owned()
+            } else {
+                format!("{pane_count} panes")
+            };
+            all.push(PaletteCandidate {
+                action: PaletteAction {
+                    category: SharedString::from("LAYOUTS"),
+                    first_in_group: false,
+                    label: SharedString::from(format!("Open layout: {}", layout.name).as_str()),
+                    detail: SharedString::from(detail.as_str()),
+                    kind: SharedString::from(""),
+                    shortcut: SharedString::from(""),
+                    glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
+                    status: SharedString::from(""),
+                    selected: false,
+                },
+                payload: PalettePayload::OpenLayout(layout.name.clone()),
+                keywords: &["layout", "open", "restore", "workspace"],
+                extra_search: vec![layout.name.clone()],
+            });
+            all.push(PaletteCandidate {
+                action: PaletteAction {
+                    category: SharedString::from("LAYOUTS"),
+                    first_in_group: false,
+                    label: SharedString::from(format!("Rename layout: {}", layout.name).as_str()),
+                    detail: SharedString::from("Manage layouts"),
+                    kind: SharedString::from(""),
+                    shortcut: SharedString::from(""),
+                    glyph: SharedString::from("\u{F03EB}"), // md-pencil
+                    status: SharedString::from(""),
+                    selected: false,
+                },
+                payload: PalettePayload::RenameLayout(layout.name.clone()),
+                keywords: &["layout", "manage", "rename", "edit"],
+                extra_search: vec![layout.name.clone()],
+            });
+            all.push(PaletteCandidate {
+                action: PaletteAction {
+                    category: SharedString::from("LAYOUTS"),
+                    first_in_group: false,
+                    label: SharedString::from(format!("Delete layout: {}", layout.name).as_str()),
+                    detail: SharedString::from("Manage layouts"),
+                    kind: SharedString::from(""),
+                    shortcut: SharedString::from(""),
+                    glyph: SharedString::from("\u{EA81}"), // cod-trash
+                    status: SharedString::from(""),
+                    selected: false,
+                },
+                payload: PalettePayload::DeleteLayout(layout.name.clone()),
+                keywords: &["layout", "manage", "delete", "remove"],
+                extra_search: vec![layout.name.clone()],
+            });
+        }
     }
     all.extend(session_palette_candidates(focused));
     // One "Connect: <name>" entry per saved connection, followed by
@@ -2555,13 +2673,14 @@ mod tests {
             &detached,
             &tabs,
             &[],
+            &[],
             sessions::FocusedSessionKind::None,
             PaletteActiveTabContext::default(),
         );
         let tab_payloads: Vec<PalettePayload> = entries
             .iter()
             .filter(|(a, _)| a.label.as_str() == "Switch to: shell")
-            .map(|(_, p)| *p)
+            .map(|(_, p)| p.clone())
             .collect();
         assert_eq!(
             tab_payloads,
@@ -2570,7 +2689,7 @@ mod tests {
         let detached_payloads: Vec<PalettePayload> = entries
             .iter()
             .filter(|(a, _)| a.label.as_str() == "Reattach: prod [pane 1]")
-            .map(|(_, p)| *p)
+            .map(|(_, p)| p.clone())
             .collect();
         assert_eq!(
             detached_payloads,
@@ -2746,6 +2865,7 @@ mod tests {
             &[],
             &[],
             &saved,
+            &[],
             sessions::FocusedSessionKind::None,
             PaletteActiveTabContext::default(),
         );
@@ -2772,6 +2892,7 @@ mod tests {
             &[],
             &[],
             &saved,
+            &[],
             sessions::FocusedSessionKind::None,
             PaletteActiveTabContext::default(),
         );
@@ -2790,6 +2911,7 @@ mod tests {
             active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
+            layouts_available: false,
             agent_mode_available: false,
             settings_page_open: false,
         };
@@ -2798,6 +2920,7 @@ mod tests {
             &[],
             &[],
             &saved,
+            &[],
             sessions::FocusedSessionKind::None,
             active_ctx,
         );
@@ -2858,6 +2981,7 @@ mod tests {
             active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
+            layouts_available: false,
             agent_mode_available: false,
             settings_page_open: false,
         };
@@ -2866,13 +2990,14 @@ mod tests {
             &detached,
             &tabs,
             &[],
+            &[],
             sessions::FocusedSessionKind::None,
             single_ctx,
         );
         let join_payloads: Vec<_> = entries
             .iter()
             .filter(|(a, _)| a.label.as_str().starts_with("Join tab: "))
-            .map(|(a, p)| (a.label.to_string(), *p))
+            .map(|(a, p)| (a.label.to_string(), p.clone()))
             .collect();
         assert_eq!(
             join_payloads,
@@ -2886,7 +3011,7 @@ mod tests {
         let session_labels: Vec<_> = entries
             .iter()
             .filter(|(a, _)| a.category.as_str() == "SESSIONS")
-            .map(|(a, p)| (a.label.to_string(), *p))
+            .map(|(a, p)| (a.label.to_string(), p.clone()))
             .collect();
         assert_eq!(
             session_labels,
@@ -2911,6 +3036,7 @@ mod tests {
             active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
+            layouts_available: false,
             agent_mode_available: false,
             settings_page_open: false,
         };
@@ -2918,6 +3044,7 @@ mod tests {
             "",
             &detached,
             &tabs,
+            &[],
             &[],
             sessions::FocusedSessionKind::None,
             multi_ctx,
@@ -2969,6 +3096,7 @@ mod tests {
                 active_is_zoomed: false,
                 pane_split_available: true,
                 pane_move_available: true,
+                layouts_available: false,
                 agent_mode_available: false,
                 settings_page_open: false,
             },
@@ -2979,12 +3107,14 @@ mod tests {
                 active_is_zoomed: false,
                 pane_split_available: false,
                 pane_move_available: false,
+                layouts_available: false,
                 agent_mode_available: false,
                 settings_page_open: false,
             },
         ] {
             let entries = filter_palette_entries_for(
                 "",
+                &[],
                 &[],
                 &[],
                 &[],
@@ -3015,11 +3145,13 @@ mod tests {
             active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
+            layouts_available: false,
             agent_mode_available: false,
             settings_page_open: false,
         };
         let split_entries = filter_palette_entries_for(
             "",
+            &[],
             &[],
             &[],
             &[],
@@ -3055,6 +3187,7 @@ mod tests {
         };
         let zoomed_matches = filter_palette_entries_for(
             "zoom",
+            &[],
             &[],
             &[],
             &[],
@@ -3127,11 +3260,13 @@ mod tests {
             active_is_zoomed: false,
             pane_split_available: true,
             pane_move_available: true,
+            layouts_available: false,
             agent_mode_available: false,
             settings_page_open: false,
         };
         let entries = filter_palette_entries_for(
             "",
+            &[],
             &[],
             &[],
             &[],
@@ -3237,6 +3372,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
             sessions::FocusedSessionKind::None,
             PaletteActiveTabContext::default(),
         );
@@ -3259,6 +3395,7 @@ mod tests {
         }));
         let with_agent = filter_palette_entries_for(
             "settings mcp",
+            &[],
             &[],
             &[],
             &[],
@@ -3333,9 +3470,10 @@ mod tests {
                 PalettePayload::ApplyTerminalTheme(TerminalTheme::Light),
             ),
         ];
-        for &(query, expected_label, expected_payload) in cases {
+        for (query, expected_label, expected_payload) in cases {
             let matches = filter_palette_entries_for(
                 query,
+                &[],
                 &[],
                 &[],
                 &[],
@@ -3345,11 +3483,11 @@ mod tests {
             assert!(
                 matches
                     .iter()
-                    .any(|(a, p)| a.label.as_str() == expected_label && *p == expected_payload),
+                    .any(|(a, p)| a.label.as_str() == *expected_label && p == expected_payload),
                 "query {query:?} must match {expected_label:?} ({expected_payload:?}), got {:?}",
                 matches
                     .iter()
-                    .map(|(a, p)| (a.label.to_string(), *p))
+                    .map(|(a, p)| (a.label.to_string(), p.clone()))
                     .collect::<Vec<_>>()
             );
         }
@@ -3389,6 +3527,7 @@ mod tests {
             active_is_zoomed: false,
             pane_split_available: false,
             pane_move_available: false,
+            layouts_available: false,
             agent_mode_available: false,
             settings_page_open: true,
         };
@@ -3398,6 +3537,7 @@ mod tests {
             &detached,
             &tabs,
             &saved,
+            &[],
             sessions::FocusedSessionKind::None,
             settings_ctx,
         );
@@ -3426,5 +3566,79 @@ mod tests {
                 "expected allowed entry {required_label:?} to remain visible over Settings"
             );
         }
+    }
+
+    #[test]
+    fn palette_layouts_category_is_capability_gated_and_lists_all_actions() {
+        let saved_layouts = vec![cm_core::NamedLayout {
+            name: "Prod Cluster".to_owned(),
+            tab: cm_core::TabLayoutSnapshot {
+                panes: cm_core::PaneTreeSnapshot::Split {
+                    dir: cm_core::SplitDir::Right,
+                    ratio: 0.5,
+                    first: Box::new(cm_core::PaneTreeSnapshot::Leaf(
+                        cm_core::SessionTabEntry::Connection(ConnectionId::new(1)),
+                    )),
+                    second: Box::new(cm_core::PaneTreeSnapshot::Leaf(
+                        cm_core::SessionTabEntry::Local,
+                    )),
+                },
+                focused: 0,
+            },
+        }];
+
+        // When `layouts_available == false`, zero LAYOUTS entries appear.
+        let disabled = filter_palette_entries_for(
+            "",
+            &[],
+            &[],
+            &[],
+            &saved_layouts,
+            sessions::FocusedSessionKind::None,
+            PaletteActiveTabContext {
+                active_tab: Some(0),
+                layouts_available: false,
+                ..PaletteActiveTabContext::default()
+            },
+        );
+        assert!(
+            !disabled
+                .iter()
+                .any(|(a, _)| a.category.as_str() == "LAYOUTS"),
+            "LAYOUTS entries must be hidden when layouts_available is false"
+        );
+
+        // When `layouts_available == true`, Save / Open / Rename / Delete appear.
+        let enabled = filter_palette_entries_for(
+            "",
+            &[],
+            &[],
+            &[],
+            &saved_layouts,
+            sessions::FocusedSessionKind::None,
+            PaletteActiveTabContext {
+                active_tab: Some(0),
+                layouts_available: true,
+                ..PaletteActiveTabContext::default()
+            },
+        );
+        assert!(enabled.iter().any(|(a, p)| {
+            a.category.as_str() == "LAYOUTS"
+                && a.label.as_str() == "Save layout as\u{2026}"
+                && *p == PalettePayload::Command(PaletteCommand::SaveLayoutAs)
+        }));
+        assert!(enabled.iter().any(|(a, p)| {
+            a.label.as_str() == "Open layout: Prod Cluster"
+                && a.detail.as_str() == "2 panes"
+                && *p == PalettePayload::OpenLayout("Prod Cluster".to_owned())
+        }));
+        assert!(enabled.iter().any(|(a, p)| {
+            a.label.as_str() == "Rename layout: Prod Cluster"
+                && *p == PalettePayload::RenameLayout("Prod Cluster".to_owned())
+        }));
+        assert!(enabled.iter().any(|(a, p)| {
+            a.label.as_str() == "Delete layout: Prod Cluster"
+                && *p == PalettePayload::DeleteLayout("Prod Cluster".to_owned())
+        }));
     }
 }

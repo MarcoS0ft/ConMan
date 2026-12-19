@@ -82,6 +82,7 @@ mod drag_drop;
 mod import_export;
 mod keys_ctl;
 mod launchpad;
+mod layouts;
 mod overlays;
 mod palette;
 mod panes;
@@ -770,6 +771,10 @@ struct State {
     pending_close: Option<close::CloseIntent>,
     /// Stable tab number (`Tab::num`) targeted by the open Rename tab modal.
     pending_rename_tab_num: Option<u32>,
+    /// Active Save/Rename named-layout modal state.
+    pending_layout_dialog: Option<layouts::PendingLayoutDialogMode>,
+    /// Pending confirmation state when "Open all in split" targets > MAX_PANES connections.
+    pending_group_grid_confirm: Option<layouts::PendingGroupGridConfirm>,
     /// Physical keys pressed while the modal owns the global Slint keyboard
     /// boundary. Key-up remains swallowed even when Escape or a mouse action
     /// closes the modal between the two.
@@ -857,6 +862,8 @@ struct State {
     /// callbacks (`launchpad.rs`) can refresh it without widening every
     /// intermediate function signature.
     launchpad_recents_model: Rc<VecModel<crate::RecentItem>>,
+    /// Saved named layouts shown on the Home / Launchpad surface when `layouts-available`.
+    launchpad_saved_layouts_model: Rc<VecModel<crate::SavedLayoutItem>>,
     /// Top-5 recent saved connections backing the "+" button's right-click menu.
     new_tab_recents_model: Rc<VecModel<crate::RecentItem>>,
     /// Slint list-model backing `tabs`, mirrored here so live in-place updates
@@ -1224,6 +1231,45 @@ pub(crate) fn active_tab_pane_render_counts_probe(ctx: &Ctx) -> Box<dyn Fn() -> 
     })
 }
 
+/// Test-only observation seam returning each live tab's `(is_home, focused_pane,
+/// Vec<(PaneRect, Option<ConnectionId>, String /* status dot */)>)` so layout
+/// persistence/restore and group-grid tests can assert exact pane geometry,
+/// focus, per-pane origin, and failure presentation directly.
+#[cfg(any(test, feature = "ui-introspection"))]
+#[allow(clippy::type_complexity)]
+pub(crate) fn tab_layouts_probe(
+    ctx: &Ctx,
+) -> Box<
+    dyn Fn() -> Vec<(
+        bool,
+        usize,
+        Vec<(cm_session::PaneRect, Option<cm_core::ConnectionId>, String)>,
+    )>,
+> {
+    let state = ctx.state.clone();
+    Box::new(move || {
+        let st = state.borrow();
+        st.tabs
+            .iter()
+            .map(|tab| {
+                let rects = tab.pane_group.rects();
+                let panes = rects
+                    .into_iter()
+                    .map(|rect| {
+                        let pane = tab.pane(rect.pane);
+                        let origin = pane.and_then(|p| p.origin_connection_id);
+                        let status = pane
+                            .map(|p| session_status_dot(&p.session.status()).to_owned())
+                            .unwrap_or_default();
+                        (rect, origin, status)
+                    })
+                    .collect();
+                (tab.is_empty, tab.pane_group.focused(), panes)
+            })
+            .collect()
+    })
+}
+
 #[cfg(any(test, feature = "ui-introspection"))]
 pub(crate) fn rdp_frame_to_image_count() -> usize {
     sessions::frame_to_image_call_count()
@@ -1294,6 +1340,9 @@ fn assemble(
     // shared shortcut reference from `crate::shortcuts`.
     let launchpad_recents_model: Rc<VecModel<crate::RecentItem>> = Rc::new(VecModel::default());
     ui.set_launchpad_recents(ModelRc::from(launchpad_recents_model.clone()));
+    let launchpad_saved_layouts_model: Rc<VecModel<crate::SavedLayoutItem>> =
+        Rc::new(VecModel::default());
+    ui.set_launchpad_saved_layouts(ModelRc::from(launchpad_saved_layouts_model.clone()));
     ui.set_launchpad_shortcuts(ModelRc::from(Rc::new(VecModel::from(
         crate::shortcuts::home_shortcut_items(),
     ))));
@@ -1408,6 +1457,8 @@ fn assemble(
         auto_accept_rdp_certificates: stored_settings.auto_accept_rdp_certificates,
         pending_close: None,
         pending_rename_tab_num: None,
+        pending_layout_dialog: None,
+        pending_group_grid_confirm: None,
         close_modal_global_keys: BTreeSet::new(),
         close_modal_rdp_keys: BTreeSet::new(),
         suppressed_rdp_shortcut_keys: BTreeSet::new(),
@@ -1454,6 +1505,7 @@ fn assemble(
         secure_clipboard_root,
         // see the field doc comment.
         launchpad_recents_model: launchpad_recents_model.clone(),
+        launchpad_saved_layouts_model: launchpad_saved_layouts_model.clone(),
         new_tab_recents_model: new_tab_recents_model.clone(),
         // see the field doc comment.
         tab_model: tab_model.clone(),
@@ -1503,10 +1555,10 @@ fn assemble(
     let restore_snapshot = if first_launch {
         None
     } else if stored_settings.startup == cm_core::StartupBehavior::Restore {
-        match AppStateService::new(app_state.as_ref()).load_session_tabs() {
+        match AppStateService::new(app_state.as_ref()).load_session_tabs_v2() {
             Ok(snap) => snap,
             Err(e) => {
-                tracing::warn!("failed to load session-tab snapshot: {e}");
+                tracing::warn!("failed to load session-tab v2 snapshot: {e}");
                 None
             }
         }
@@ -1560,6 +1612,7 @@ fn assemble(
     palette::wire_palette(&ctx);
     overlays::wire_overlays(&ctx);
     launchpad::wire_launchpad(&ctx);
+    layouts::wire_layouts(&ctx);
     import_export::wire_import_export(&ctx);
 
     // Redraw timer - -------------------------------------------------------

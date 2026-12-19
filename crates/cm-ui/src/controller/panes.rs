@@ -1146,6 +1146,9 @@ fn wire_pane_focused(ctx: &Ctx) {
             // `set_row_data` — never `set_vec`, which destroys live PaneSlots.
             if let Some((old_focused, new_focused)) = focus_transition {
                 refresh_pane_frames_for_focus_change(&state, old_focused, new_focused);
+                if old_focused != new_focused {
+                    startup::persist_session_tabs(&state);
+                }
             }
         }
     });
@@ -1667,6 +1670,7 @@ pub(super) fn swap_panes_in_active_tab(
         ui.set_active_pane(source_pane as i32);
         sync_pane_geometry_update(state, true);
         refresh_live_colors(state);
+        startup::persist_session_tabs(state);
         tabs::defer_focus_active_session(ui);
     }
     swapped
@@ -1701,6 +1705,7 @@ fn swap_focused_pane_with(
     };
     if swapped {
         sync_pane_geometry_update(state, true);
+        startup::persist_session_tabs(state);
         tabs::defer_focus_active_session(ui);
     }
     swapped
@@ -1728,6 +1733,7 @@ pub(super) fn equalize_panes(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     };
     if changed {
         sync_pane_geometry_update(state, true);
+        startup::persist_session_tabs(state);
     }
 }
 
@@ -1759,6 +1765,7 @@ pub(super) fn move_pane_divider(
     };
     if changed {
         sync_pane_geometry_update(state, true);
+        startup::persist_session_tabs(state);
     }
 }
 
@@ -1821,6 +1828,7 @@ pub(super) fn keyboard_resize_pane(
         debounce
     };
     sync_pane_geometry_update(state, false);
+    startup::persist_session_tabs(state);
     if let Some(debounce) = debounce {
         let state = state.clone();
         let weak = ui.as_weak();
@@ -2308,6 +2316,7 @@ fn commit_split_pane(
     rebuild_pane_cells(state);
     refresh_broadcast_label(state, ui);
     refresh_pane_move_targets(state, tab_model, ui);
+    startup::persist_session_tabs(state);
     tabs::defer_focus_active_session(ui);
 }
 
@@ -3072,7 +3081,7 @@ fn push_toast(
     push_toast_with_kind(toast_model, toast_next_id, message, 3);
 }
 
-fn push_toast_with_kind(
+pub(super) fn push_toast_with_kind(
     toast_model: &Rc<VecModel<ToastEntry>>,
     toast_next_id: &Rc<RefCell<i32>>,
     message: String,
@@ -3266,6 +3275,7 @@ pub(super) fn do_close_pane(
     drop(st);
     // The pane model and root image have now been replaced or cleared.
     drop(retired_frame);
+    startup::persist_session_tabs(state);
     tabs::defer_focus_active_session(ui);
 }
 
@@ -3412,7 +3422,11 @@ pub(super) fn reattach_session(
 /// Compute and settle every pane's logical surface dimensions in `tab` from
 /// the unsplit session area (`area_w`, `area_h`) and `PaneGroup::rects()`,
 /// sending at most one resize per pane whose dimensions or scale changed.
-fn settle_tab_pane_sizes(tab: &mut Tab, geom: ViewportGeometry, metrics: SplitPaneMetrics) {
+pub(super) fn settle_tab_pane_sizes(
+    tab: &mut Tab,
+    geom: ViewportGeometry,
+    metrics: SplitPaneMetrics,
+) {
     if tab.is_empty {
         tab.needs_resize = false;
         return;
@@ -3508,7 +3522,7 @@ fn disarm_broadcast_for_pane_move(state: &Rc<RefCell<State>>, ui: &AppWindow) {
     );
 }
 
-fn build_tab_item(tab: &Tab, conn_tree: &crate::tree::ConnectionTree) -> TabItem {
+pub(super) fn build_tab_item(tab: &Tab, conn_tree: &crate::tree::ConnectionTree) -> TabItem {
     let primary = tab.primary_pane();
     let title = tab.effective_title();
     let status = if tab.is_empty {

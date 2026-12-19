@@ -598,3 +598,194 @@ fn profile_editor_ssh_advanced_expanded_is_labeled_with_zero_allowlist_entries()
         );
     }
 }
+
+#[test]
+fn layouts_home_and_dialogs_are_labeled_with_zero_allowlist_entries() {
+    use slint::{ComponentHandle, ModelRc, VecModel};
+    use std::rc::Rc;
+
+    i_slint_backend_testing::init_no_event_loop();
+
+    let app = cm_ui::AppWindow::new().expect("AppWindow::new() failed");
+    app.show().expect("AppWindow::show() failed");
+    app.set_layouts_available(true);
+    app.set_launchpad_open(true);
+    app.set_launchpad_saved_layouts(ModelRc::from(Rc::new(VecModel::from(vec![
+        cm_ui::SavedLayoutItem {
+            name: "Prod Cluster".into(),
+            meta: "3 panes".into(),
+        },
+        cm_ui::SavedLayoutItem {
+            name: "Ops Grid".into(),
+            meta: "6 panes".into(),
+        },
+    ]))));
+
+    let must_label = roles_requiring_label();
+    let shared_interactive = known_shared_interactive_types();
+    let allowlist = allowlisted_ids();
+    assert!(
+        allowlist.is_empty(),
+        "Saved layouts UI must add zero a11y allowlist entries"
+    );
+
+    for (open_name_dlg, overwrite_pending, open_group_confirm, w, h, label) in [
+        (
+            false,
+            false,
+            false,
+            1280.0_f32,
+            760.0_f32,
+            "home-layouts-1280x760",
+        ),
+        (false, false, false, 520.0, 400.0, "home-layouts-520x400"),
+        (
+            true,
+            false,
+            false,
+            1280.0,
+            760.0,
+            "layout-name-dialog-1280x760",
+        ),
+        (
+            true,
+            false,
+            false,
+            520.0,
+            400.0,
+            "layout-name-dialog-520x400",
+        ),
+        (
+            true,
+            true,
+            false,
+            1280.0,
+            760.0,
+            "layout-overwrite-dialog-1280x760",
+        ),
+        (
+            true,
+            true,
+            false,
+            520.0,
+            400.0,
+            "layout-overwrite-dialog-520x400",
+        ),
+        (
+            false,
+            false,
+            true,
+            1280.0,
+            760.0,
+            "group-grid-confirm-1280x760",
+        ),
+        (
+            false,
+            false,
+            true,
+            520.0,
+            400.0,
+            "group-grid-confirm-520x400",
+        ),
+    ] {
+        app.set_layout_name_open(open_name_dlg);
+        app.set_layout_name_overwrite_pending(overwrite_pending);
+        app.set_layout_name_overwrite_message(if overwrite_pending {
+            "Overwrite existing layout 'Prod Cluster'?".into()
+        } else {
+            "".into()
+        });
+        app.set_group_grid_confirm_open(open_group_confirm);
+        app.set_group_grid_confirm_title("Open 7 connections in 2 tabs?".into());
+        app.set_group_grid_confirm_message(
+            "\"Prod\" has 7 direct connections. Opening all in split will create 2 tabs.".into(),
+        );
+        app.window().set_size(slint::LogicalSize::new(w, h));
+        let _ = app.root_element().size();
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+
+        let mut violations: Vec<String> = Vec::new();
+        let mut saw_saved_layout_btn = false;
+        let mut saw_layout_dialog = false;
+        let mut saw_group_confirm_dialog = false;
+
+        app.root_element().visit_descendants(|elem: ElementHandle| {
+            let id = elem.id().map(|s| s.to_string());
+            let id_str = id.as_deref().unwrap_or("<no id>");
+            if allowlist.contains(id_str) {
+                return ControlFlow::<()>::Continue(());
+            }
+
+            if elem.accessible_role() == Some(AccessibleRole::Button)
+                && elem
+                    .accessible_label()
+                    .is_some_and(|l| l.starts_with("Open layout: Prod Cluster"))
+            {
+                saw_saved_layout_btn = true;
+            }
+            if elem.accessible_role() == Some(AccessibleRole::Groupbox)
+                && elem.accessible_label().as_deref() == Some("Save layout dialog")
+            {
+                saw_layout_dialog = true;
+            }
+            if elem.accessible_role() == Some(AccessibleRole::Groupbox)
+                && elem.accessible_label().as_deref()
+                    == Some("Open group in split confirmation dialog")
+            {
+                saw_group_confirm_dialog = true;
+            }
+
+            if let Some(role) = elem.accessible_role()
+                && must_label.contains(&role)
+            {
+                let label_empty = elem.accessible_label().is_none_or(|l| l.is_empty());
+                if label_empty {
+                    violations.push(format!(
+                        "[{label}] unlabeled element: id={id_str} role={role:?} type={:?}",
+                        elem.type_name().map(|t| t.to_string())
+                    ));
+                }
+            }
+
+            let type_name = elem.type_name().map(|t| t.to_string());
+            let inherits_shared = type_name
+                .as_deref()
+                .is_some_and(|t| shared_interactive.contains(t))
+                || elem
+                    .bases()
+                    .is_some_and(|mut bases| bases.any(|b| shared_interactive.contains(b.as_str())));
+            if inherits_shared && elem.accessible_role().is_none() {
+                violations.push(format!(
+                    "[{label}] shared interactive component with no accessible-role: id={id_str} type={type_name:?}"
+                ));
+            }
+
+            ControlFlow::Continue(())
+        });
+
+        if !open_name_dlg && !open_group_confirm && w >= 1000.0 {
+            assert!(
+                saw_saved_layout_btn,
+                "[{label}] Home Launchpad must expose labeled saved layout button"
+            );
+        }
+        if open_name_dlg {
+            assert!(
+                saw_layout_dialog,
+                "[{label}] LayoutNameDialog must expose labeled groupbox"
+            );
+        }
+        if open_group_confirm {
+            assert!(
+                saw_group_confirm_dialog,
+                "[{label}] GroupGridConfirmDialog must expose labeled groupbox"
+            );
+        }
+        assert!(
+            violations.is_empty(),
+            "Layouts a11y audit found {} violation(s) in {label}:\n{}",
+            violations.len(),
+            violations.join("\n")
+        );
+    }
+}

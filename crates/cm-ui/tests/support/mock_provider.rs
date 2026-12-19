@@ -300,6 +300,7 @@ pub(crate) struct MockSessionProvider {
         Arc<Mutex<VecDeque<Sender<cm_core::TerminalBufferExportReply>>>>,
     ssh_verifiers: Mutex<Vec<Arc<dyn HostKeyVerifier>>>,
     rdp_verifiers: Mutex<Vec<Arc<dyn CertVerifier>>>,
+    fail_ssh_hosts: Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl MockSessionProvider {
@@ -354,7 +355,17 @@ impl MockSessionProvider {
             pending_terminal_buffer_export_replies: Arc::new(Mutex::new(VecDeque::new())),
             ssh_verifiers: Mutex::new(Vec::new()),
             rdp_verifiers: Mutex::new(Vec::new()),
+            fail_ssh_hosts: Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    /// Configures `connect_ssh` to return a synchronous `SessionSetupError`
+    /// whenever `settings.host == host`.
+    pub(crate) fn script_fail_ssh_host(&self, host: impl Into<String>, reason: impl Into<String>) {
+        self.fail_ssh_hosts
+            .lock()
+            .expect("MockSessionProvider fail_ssh_hosts poisoned")
+            .insert(host.into(), reason.into());
     }
 
     /// Installs a one-shot status cell for the very next `spawn_local` call
@@ -731,7 +742,7 @@ impl SessionProvider for MockSessionProvider {
 
     fn connect_ssh(
         &self,
-        _settings: &SshSettings,
+        settings: &SshSettings,
         _target: cm_core::SessionNetworkTarget,
         _auth: SshAuthInput,
         verifier: Arc<dyn HostKeyVerifier>,
@@ -739,6 +750,15 @@ impl SessionProvider for MockSessionProvider {
         _options: cm_core::TerminalOptions,
     ) -> Result<Box<dyn Session>, SessionSetupError> {
         self.ssh_connect_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(reason) = self
+            .fail_ssh_hosts
+            .lock()
+            .expect("MockSessionProvider fail_ssh_hosts poisoned")
+            .get(&settings.host)
+            .cloned()
+        {
+            return Err(SessionSetupError::new(reason));
+        }
         self.ssh_verifiers
             .lock()
             .expect("MockSessionProvider SSH verifiers poisoned")

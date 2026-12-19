@@ -69,7 +69,7 @@ pub use application_ui::{
 };
 pub use generated_ui::{
     AppWindow, ConnRow, CredRow, KbdPromptRow, PaletteAction, PaneCell, PaneDivider, RecentItem,
-    RemoteCursor, SettingsFilterMask, ShortcutRefItem, TabItem, Theme, ToastEntry,
+    RemoteCursor, SavedLayoutItem, SettingsFilterMask, ShortcutRefItem, TabItem, Theme, ToastEntry,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -258,6 +258,14 @@ pub struct TestHarness {
     terminal_paste_request_probe: Box<dyn Fn() -> usize>,
     ui_text_copy_submission_count_probe: Box<dyn Fn() -> usize>,
     active_tab_pane_render_counts_probe: Box<dyn Fn() -> Vec<u64>>,
+    #[allow(clippy::type_complexity)]
+    tab_layouts_probe: Box<
+        dyn Fn() -> Vec<(
+            bool,
+            usize,
+            Vec<(cm_session::PaneRect, Option<cm_core::ConnectionId>, String)>,
+        )>,
+    >,
     redraw_running_probe: Box<dyn Fn() -> bool>,
     redraw_interval_ms_probe: Box<dyn Fn() -> Option<u64>>,
     _keepalive: Box<dyn std::any::Any>,
@@ -302,6 +310,19 @@ impl TestHarness {
     #[must_use]
     pub fn active_tab_pane_render_counts(&self) -> Vec<u64> {
         (self.active_tab_pane_render_counts_probe)()
+    }
+
+    /// Snapshot of all live tabs: `(is_home, focused_pane, Vec<(PaneRect, Option<ConnectionId>, status_dot)>)`.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn tab_layouts_snapshot(
+        &self,
+    ) -> Vec<(
+        bool,
+        usize,
+        Vec<(cm_session::PaneRect, Option<cm_core::ConnectionId>, String)>,
+    )> {
+        (self.tab_layouts_probe)()
     }
 
     /// Cumulative `frame_to_image` RGBA conversion count on the current thread.
@@ -350,6 +371,7 @@ pub fn build_for_test(config: AppConfig) -> TestHarness {
     let terminal_paste_request_probe = controller::terminal_paste_request_probe(&ctx);
     let ui_text_copy_submission_count_probe = controller::ui_text_copy_submission_count_probe(&ctx);
     let active_tab_pane_render_counts_probe = controller::active_tab_pane_render_counts_probe(&ctx);
+    let tab_layouts_probe = controller::tab_layouts_probe(&ctx);
     let redraw_weak_running = std::rc::Rc::downgrade(&redraw);
     let redraw_running_probe: Box<dyn Fn() -> bool> = Box::new(move || {
         redraw_weak_running
@@ -369,6 +391,7 @@ pub fn build_for_test(config: AppConfig) -> TestHarness {
         terminal_paste_request_probe,
         ui_text_copy_submission_count_probe,
         active_tab_pane_render_counts_probe,
+        tab_layouts_probe,
         redraw_running_probe,
         redraw_interval_ms_probe,
         _keepalive: Box::new((ctx, redraw)),

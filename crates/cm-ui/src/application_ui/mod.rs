@@ -638,6 +638,15 @@ mod tests {
     }
 
     #[test]
+    fn browser_application_ui_keeps_layouts_available_false() {
+        let (_app, window, _controller) = attach_for_test();
+        assert!(
+            !window.get_layouts_available(),
+            "browser WASM / application_ui must keep layouts-available false"
+        );
+    }
+
+    #[test]
     fn poll_is_explicit_bounded_and_closes_observer_registration() {
         let (app, _window, mut controller) = attach_for_test();
         let observed = Rc::new(RefCell::new(Vec::new()));

@@ -11,7 +11,8 @@ import { Modal, QuickConnectForm, HostKeyDialog, CertDialog, KbdInteractiveDialo
 import { CommandPalette, PaletteAction } from "screens/command_palette.slint";
 import { SettingsPanel, SettingsFilterMask } from "screens/settings_panel.slint";
 import { ConnectingOverlay, ErrorOverlay, SearchOverlay } from "screens/session_overlays.slint";
-import { Launchpad, RecentItem, ShortcutRefItem } from "screens/launchpad.slint";
+import { Launchpad, RecentItem, SavedLayoutItem, ShortcutRefItem } from "screens/launchpad.slint";
+export { SavedLayoutItem }
 import {
     ConnProfile, GroupForm, ProfileEditor, GroupEditor
 } from "screens/profile_editor.slint";
@@ -770,6 +771,7 @@ component Tab inherits Rectangle {
     in property <bool>   tab-management-available: false;
     in property <bool>   pane-split-available: false;
     in property <bool>   pane-move-available: false;
+    in property <bool>   layouts-available: false;
     in property <bool>   can-split: false;
     in property <[PaneMoveTarget]> move-targets;
     in property <int>    drag-cancel-rev: 0;
@@ -780,6 +782,7 @@ component Tab inherits Rectangle {
     callback close-others-clicked();
     callback close-right-clicked();
     callback rename-clicked();
+    callback save-layout-clicked();
     // the tab context menu's session actions - Home never wires
     // these (see the ContextMenuArea below), so the controller doesn't need
     // its own `is-home` guard at the callback site, just the usual
@@ -1078,6 +1081,10 @@ component Tab inherits Rectangle {
             if root.tab-management-available && !root.is-home : MenuItem {
                 title: "Rename…";
                 activated => { root.rename-clicked(); }
+            }
+            if !root.is-home && root.layouts-available : MenuItem {
+                title: "Save layout as…";
+                activated => { root.save-layout-clicked(); }
             }
             if !root.is-home && root.pane-split-available : MenuSeparator {}
             if !root.is-home && root.pane-split-available : MenuItem {
@@ -1553,6 +1560,7 @@ component ConnectionRow inherits Rectangle {
     in property <int> row-index: 0;
     in property <int> row-count: 0;
     in property <bool> drag-enabled: false;
+    in property <bool> layouts-available: false;
     in property <bool> tree-drag-in-progress: false;
     in property <bool> drag-source: false;
     in property <bool> drop-targeted: false;
@@ -1572,6 +1580,8 @@ component ConnectionRow inherits Rectangle {
     // Open this connection into the active tab's next pane slot (leaf only).
     // SSH, Local, and RDP all use the same in-pane connection path.
     callback connect-in-split-clicked();
+    // Open direct child connections of this group as balanced split tabs (group only).
+    callback open-group-in-split-clicked();
     callback delete-clicked();
     callback move-up();         // reorder: move one step up within same parent
     callback move-down();       // reorder: move one step down within same parent
@@ -1886,6 +1896,10 @@ component ConnectionRow inherits Rectangle {
             if !data.is-group : MenuItem {
                 title: "Connect in split";
                 activated => { root.connect-in-split-clicked(); }
+            }
+            if data.is-group && root.layouts-available : MenuItem {
+                title: "Open all in split";
+                activated => { root.open-group-in-split-clicked(); }
             }
             if data.is-group : MenuItem {
                 title: "New child";
@@ -3044,6 +3058,215 @@ component TabRenameDialog inherits Rectangle {
     }
 }
 
+component LayoutNameDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <int> open-revision: 0;
+    in property <string> dialog-title: "Save layout";
+    in property <string> placeholder: "e.g. Prod cluster";
+    in property <string> action-label: "Save";
+    in-out property <string> name-text: "";
+    in-out property <string> error-text: "";
+    in-out property <bool> overwrite-pending: false;
+    in property <string> overwrite-message: "";
+    in property <length> max-dialog-width: 380px;
+    callback save(bool /* from-enter */);
+    callback cancel(bool /* from-escape */);
+
+    accessible-role: groupbox;
+    accessible-label: "Save layout dialog";
+
+    width: min(380px, max(280px, root.max-dialog-width));
+    background: Theme.color-overlay;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: Theme.color-stroke;
+    drop-shadow-blur: 16px;
+    drop-shadow-color: Theme.color-scrim.with-alpha(0.3);
+    forward-focus: layout-name-input;
+
+    changed open => {
+        if (root.open) {
+            layout-name-input.focus();
+            layout-name-input.select-all();
+        }
+    }
+    changed open-revision => {
+        if (root.open) {
+            layout-name-input.focus();
+            layout-name-input.select-all();
+        }
+    }
+
+    TouchArea {}
+
+    layout-name-keyboard := FocusScope {
+        width: 100%;
+        height: 100%;
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.cancel(true);
+                accept
+            } else {
+                reject
+            }
+        }
+        capture-key-released(e) => {
+            if (e.text == Key.Escape || e.text == Key.Return) {
+                accept
+            } else {
+                reject
+            }
+        }
+
+        VerticalLayout {
+            padding: Theme.space-5;
+            spacing: Theme.space-4;
+
+            layout-name-title-text := Text {
+                text: root.dialog-title;
+                color: Theme.color-text;
+                font-size: Theme.font-lg;
+                font-family: Theme.font-family;
+                font-weight: 700;
+            }
+
+            layout-name-input := LineEdit {
+                text <=> root.name-text;
+                placeholder-text: root.placeholder;
+                font-size: Theme.font-base;
+                accessible-label: "Layout name";
+                edited(_) => {
+                    root.error-text = "";
+                    root.overwrite-pending = false;
+                }
+                accepted => { root.save(true); }
+                changed has-focus => { EditableFocus.report(self.has-focus); }
+            }
+
+            if root.overwrite-pending && root.overwrite-message != "" : layout-overwrite-banner := Rectangle {
+                background: Theme.color-card;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: Theme.color-connecting;
+                HorizontalLayout {
+                    padding: Theme.space-3;
+                    spacing: Theme.space-2;
+                    Text {
+                        text: root.overwrite-message;
+                        color: Theme.color-connecting-foreground;
+                        font-size: Theme.font-sm;
+                        font-family: Theme.font-family;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+
+            if root.error-text != "" : layout-name-error-text := Text {
+                text: root.error-text;
+                color: Theme.color-error-foreground;
+                font-size: Theme.font-sm;
+                font-family: Theme.font-family;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                Rectangle { horizontal-stretch: 1; }
+                layout-name-cancel-btn := SecondaryButton {
+                    text: "Cancel";
+                    clicked => { root.cancel(false); }
+                }
+                layout-name-save-btn := PrimaryButton {
+                    text: root.overwrite-pending ? "Overwrite" : root.action-label;
+                    clicked => { root.save(false); }
+                }
+            }
+        }
+    }
+}
+
+component GroupGridConfirmDialog inherits Rectangle {
+    in property <string> title: "";
+    in property <string> message: "";
+    in property <string> action-label: "Open";
+    in property <length> max-dialog-width: 440px;
+    callback confirm(bool /* from-enter */);
+    callback cancel(bool /* from-escape */);
+
+    accessible-role: groupbox;
+    accessible-label: "Open group in split confirmation dialog";
+
+    width: min(440px, max(280px, root.max-dialog-width));
+    background: Theme.color-overlay;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: Theme.color-stroke;
+    drop-shadow-blur: 16px;
+    drop-shadow-color: Theme.color-scrim.with-alpha(0.3);
+    forward-focus: group-grid-keyboard;
+
+    TouchArea {}
+
+    group-grid-keyboard := FocusScope {
+        width: 100%;
+        height: 100%;
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.cancel(true);
+                accept
+            } else if (e.text == Key.Return) {
+                root.confirm(true);
+                accept
+            } else {
+                reject
+            }
+        }
+        capture-key-released(e) => {
+            if (e.text == Key.Escape || e.text == Key.Return) {
+                accept
+            } else {
+                reject
+            }
+        }
+
+        VerticalLayout {
+            padding: Theme.space-5;
+            spacing: Theme.space-4;
+
+            group-grid-confirm-title-text := Text {
+                text: root.title;
+                color: Theme.color-text;
+                font-size: Theme.font-lg;
+                font-family: Theme.font-family;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+
+            group-grid-confirm-message-text := Text {
+                text: root.message;
+                color: Theme.color-text-secondary;
+                font-size: Theme.font-base;
+                font-family: Theme.font-family;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                Rectangle { horizontal-stretch: 1; }
+                group-grid-confirm-cancel-btn := SecondaryButton {
+                    text: "Cancel";
+                    clicked => { root.cancel(false); }
+                }
+                group-grid-confirm-accept-btn := PrimaryButton {
+                    text: root.action-label;
+                    clicked => { root.confirm(false); }
+                }
+            }
+        }
+    }
+}
+
 // ── AppWindow ──────────────────────────────────────────────────────────────
 export component AppWindow inherits Window {
     title: "Connection Manager";
@@ -3408,6 +3631,7 @@ export component AppWindow inherits Window {
     // from_status`), which get a neutral "Session ended" title instead.
     in property <bool>       error-is-failure: true;
     in property <[RecentItem]> launchpad-recents;
+    in property <[SavedLayoutItem]> launchpad-saved-layouts;
     in property <[ShortcutRefItem]> launchpad-shortcuts;
     in-out property <string> launchpad-query: "";
     in-out property <int> launchpad-selected: -1;
@@ -3448,6 +3672,7 @@ export component AppWindow inherits Window {
     in property <bool> has-move-target-tabs: false;      // another session tab below max-panes exists
     in property <bool> pane-detach-available: false;     // detach-session is wired
     in property <bool> pane-broadcast-available: false;  // toggle-broadcast is wired
+    in property <bool> layouts-available: false;         // saved layouts & open-group-as-grid are wired (native only)
     // Authoritative split-pane limit seeded from `cm_session::MAX_PANES` by the
     // native controller (never hardcoded in Slint).
     in property <int>  max-panes: 1;
@@ -3545,6 +3770,39 @@ export component AppWindow inherits Window {
     callback delete-confirm-accept();
     callback delete-confirm-cancel();
 
+    in-out property <bool>   layout-name-open: false;
+    changed layout-name-open => {
+        if (self.layout-name-open) {
+            root.layout-name-enter-swallowed = false;
+            root.layout-name-escape-swallowed = false;
+        } else {
+            global-shortcuts.focus();
+        }
+    }
+    in property <string>     layout-name-title: "Save layout";
+    in property <string>     layout-name-placeholder: "e.g. Prod cluster";
+    in property <string>     layout-name-action-label: "Save";
+    in-out property <string> layout-name-text: "";
+    in-out property <string> layout-name-error: "";
+    in-out property <bool>   layout-name-overwrite-pending: false;
+    in property <string>     layout-name-overwrite-message: "";
+    in-out property <int>    layout-name-open-revision: 0;
+    property <bool>          layout-name-enter-swallowed: false;
+    property <bool>          layout-name-escape-swallowed: false;
+    callback dismiss-layout-name-dialog();
+    dismiss-layout-name-dialog => {
+        if (root.layout-name-open) {
+            global-shortcuts.focus();
+            root.layout-name-open = false;
+        }
+    }
+    in-out property <bool>   group-grid-confirm-open: false;
+    in property <string>     group-grid-confirm-title: "";
+    in property <string>     group-grid-confirm-message: "";
+    in property <string>     group-grid-confirm-action-label: "Open";
+    property <bool>          group-grid-confirm-escape-swallowed: false;
+    property <bool>          group-grid-confirm-enter-swallowed: false;
+
     // ── Active-session close confirmation ────────────────────────────
     in-out property <bool> close-confirm-open: false;
     in property <string> close-confirm-title: "Disconnect active connection?";
@@ -3632,7 +3890,9 @@ export component AppWindow inherits Window {
         || root.cred-folder-editor-open
         || root.recovery-summary-open
         || root.recovery-confirm-open
-        || root.tab-rename-open;
+        || root.tab-rename-open
+        || root.layout-name-open
+        || root.group-grid-confirm-open;
 
     // ── Settings page overlay (Decision C3) ──────────────────────────
     in-out property <bool> settings-page-open: false;
@@ -3916,6 +4176,13 @@ export component AppWindow inherits Window {
     callback open-tab-rename(int);
     callback commit-tab-rename(string);
     callback cancel-tab-rename();
+    callback open-save-layout(int);
+    callback commit-layout-name(string, bool);
+    callback cancel-layout-name();
+    callback open-saved-layout(string);
+    callback open-group-in-split(string);
+    callback group-grid-confirm-accept();
+    callback group-grid-confirm-cancel();
     // the tab strip's right-click context menu (mirrors the
     // connection tree row's ContextMenuArea/MenuItem shape). Home suppresses
     // these entirely (see the `Tab` instantiation below) - there is no
@@ -4074,6 +4341,14 @@ export component AppWindow inherits Window {
                 root.tab-rename-enter-swallowed = false;
                 root.tab-rename-escape-swallowed = false;
             }
+            if (!root.layout-name-open) {
+                root.layout-name-enter-swallowed = false;
+                root.layout-name-escape-swallowed = false;
+            }
+            if (!root.group-grid-confirm-open) {
+                root.group-grid-confirm-enter-swallowed = false;
+                root.group-grid-confirm-escape-swallowed = false;
+            }
             if (e.text != Key.Escape) {
                 root.settings-escape-swallowed = false;
             }
@@ -4108,6 +4383,22 @@ export component AppWindow inherits Window {
                     root.tab-rename-open = false;
                     global-shortcuts.focus();
                     root.cancel-tab-rename();
+                }
+                accept
+            } else if (root.layout-name-open) {
+                if (e.text == Key.Escape) {
+                    root.layout-name-escape-swallowed = true;
+                    root.dismiss-layout-name-dialog();
+                    root.cancel-layout-name();
+                }
+                accept
+            } else if (root.group-grid-confirm-open) {
+                if (e.text == Key.Escape) {
+                    root.group-grid-confirm-escape-swallowed = true;
+                    root.group-grid-confirm-cancel();
+                } else if (e.text == Key.Return) {
+                    root.group-grid-confirm-enter-swallowed = true;
+                    root.group-grid-confirm-accept();
                 }
                 accept
             } else if (root.tab-list-open) {
@@ -4181,6 +4472,18 @@ export component AppWindow inherits Window {
             } else if (root.tab-rename-enter-swallowed && e.text == Key.Return) {
                 root.tab-rename-enter-swallowed = false;
                 accept
+            } else if (root.layout-name-escape-swallowed && e.text == Key.Escape) {
+                root.layout-name-escape-swallowed = false;
+                accept
+            } else if (root.layout-name-enter-swallowed && e.text == Key.Return) {
+                root.layout-name-enter-swallowed = false;
+                accept
+            } else if (root.group-grid-confirm-escape-swallowed && e.text == Key.Escape) {
+                root.group-grid-confirm-escape-swallowed = false;
+                accept
+            } else if (root.group-grid-confirm-enter-swallowed && e.text == Key.Return) {
+                root.group-grid-confirm-enter-swallowed = false;
+                accept
             } else if (root.settings-escape-swallowed && e.text == Key.Escape) {
                 root.settings-escape-swallowed = false;
                 accept
@@ -4191,7 +4494,7 @@ export component AppWindow inherits Window {
                 && (e.text == Key.Control || e.text == Key.ControlR)) {
                 root.settings-ctrl-release-swallowed = false;
                 accept
-            } else if (root.tab-list-open || root.tab-rename-open) {
+            } else if (root.tab-list-open || root.tab-rename-open || root.layout-name-open || root.group-grid-confirm-open) {
                 accept
             } else if (e.modifiers.control &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
@@ -4477,6 +4780,7 @@ export component AppWindow inherits Window {
                                             && root.workspace-writable
                                             && !root.workspace-refresh-required
                                             && root.conn-filter == "";
+                                        layouts-available: root.layouts-available;
                                         tree-drag-in-progress: root.tree-drag-active;
                                         drag-source: root.tree-drag-active && root.tree-drag-source == idx;
                                         drop-targeted: root.tree-drag-active && root.tree-drop-group-index == idx;
@@ -4491,6 +4795,7 @@ export component AppWindow inherits Window {
                                         new-sub => { root.new-connection(conn.id); }
                                         duplicate-clicked => { root.duplicate-conn-row(conn.id); }
                                         connect-in-split-clicked => { root.connect-in-split-row(conn.id); }
+                                        open-group-in-split-clicked => { root.open-group-in-split(conn.id); }
                                         delete-clicked => {
                                             root.delete-conn-row(conn.id, conn.is-group);
                                         }
@@ -5446,10 +5751,13 @@ export component AppWindow inherits Window {
                 import-available: root.workspace-writable
                     && !root.workspace-refresh-required
                     && (!root.shared-browser-credential-mode || root.workspace-import-supported);
+                layouts-available: root.layouts-available;
+                saved-layouts: root.launchpad-saved-layouts;
                 shortcut-items: root.launchpad-shortcuts;
                 edited(q) => { root.launchpad-edited(q); }
                 submit-query(q) => { root.launchpad-submitted(q); }
                 open-recent(i) => { root.open-recent(i); }
+                open-layout(name) => { root.open-saved-layout(name); }
                 local-shell => { root.new-tab(); }
                 quick-connect => { root.quick-connect(); }
                 new-connection => { root.new-connection(""); }
@@ -5915,6 +6223,7 @@ export component AppWindow inherits Window {
                                     tab-management-available: root.tab-management-available;
                                     pane-split-available: root.pane-split-available;
                                     pane-move-available: root.pane-move-available;
+                                    layouts-available: root.layouts-available;
                                     can-split: !tab.is-home && tab.pane-count < root.max-panes;
                                     move-targets: tab.move-targets;
                                     item-index: idx;
@@ -5963,6 +6272,7 @@ export component AppWindow inherits Window {
                                     close-others-clicked => { root.tab-close-others(idx); }
                                     close-right-clicked => { root.tab-close-right(idx); }
                                     rename-clicked => { root.open-tab-rename(idx); }
+                                    save-layout-clicked => { root.open-save-layout(idx); }
                                     reconnect-clicked => { root.tab-reconnect(idx); }
                                     disconnect-clicked => { root.tab-disconnect(idx); }
                                     duplicate-clicked => { root.tab-duplicate(idx); }
@@ -6612,6 +6922,62 @@ export component AppWindow inherits Window {
                 root.tab-rename-open = false;
                 global-shortcuts.focus();
                 root.cancel-tab-rename();
+            }
+        }
+    }
+
+    layout-name-modal := Modal {
+        open: root.layout-name-open;
+        dismissed => {
+            root.dismiss-layout-name-dialog();
+            root.cancel-layout-name();
+        }
+        layout-name-dialog := LayoutNameDialog {
+            open: root.layout-name-open;
+            open-revision: root.layout-name-open-revision;
+            dialog-title: root.layout-name-title;
+            placeholder: root.layout-name-placeholder;
+            action-label: root.layout-name-action-label;
+            name-text <=> root.layout-name-text;
+            error-text <=> root.layout-name-error;
+            overwrite-pending <=> root.layout-name-overwrite-pending;
+            overwrite-message: root.layout-name-overwrite-message;
+            max-dialog-width: root.resolved-window-width * 1px - Theme.space-6;
+            save(from-enter) => {
+                if (from-enter) {
+                    root.layout-name-enter-swallowed = true;
+                }
+                root.commit-layout-name(root.layout-name-text, root.layout-name-overwrite-pending);
+            }
+            cancel(from-escape) => {
+                if (from-escape) {
+                    root.layout-name-escape-swallowed = true;
+                }
+                root.dismiss-layout-name-dialog();
+                root.cancel-layout-name();
+            }
+        }
+    }
+
+    group-grid-confirm-modal := Modal {
+        open: root.group-grid-confirm-open;
+        dismissed => { root.group-grid-confirm-cancel(); }
+        group-grid-confirm-dialog := GroupGridConfirmDialog {
+            title: root.group-grid-confirm-title;
+            message: root.group-grid-confirm-message;
+            action-label: root.group-grid-confirm-action-label;
+            max-dialog-width: root.resolved-window-width * 1px - Theme.space-6;
+            confirm(from-enter) => {
+                if (from-enter) {
+                    root.group-grid-confirm-enter-swallowed = true;
+                }
+                root.group-grid-confirm-accept();
+            }
+            cancel(from-escape) => {
+                if (from-escape) {
+                    root.group-grid-confirm-escape-swallowed = true;
+                }
+                root.group-grid-confirm-cancel();
             }
         }
     }
