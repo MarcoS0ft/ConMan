@@ -1,8 +1,10 @@
 # ConMan configuration reference
 
 ConMan stores user preferences in `conman.ini`. Connections and credentials
-are deliberately not stored in this file: connections remain in SQLite and
-credentials remain in the operating system's credential store.
+are deliberately not stored in this file: saved connections (including
+per-profile options such as colour labels, SSH keep-alive intervals, and
+plain-text SSH startup commands) remain in SQLite, and credentials remain in
+the operating system's credential store.
 
 ## Location and selection
 
