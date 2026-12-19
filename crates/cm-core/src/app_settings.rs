@@ -5,10 +5,11 @@
 //! stored via [`AppStateRepository`]. Connection data and credentials do not
 //! cross either boundary.
 
-use crate::error::{AppConfigError, RepositoryError};
+use crate::error::{AppConfigError, LayoutError, RepositoryError};
 use crate::ids::ConnectionId;
 use crate::ports::{AppConfigStore, AppStateRepository};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
@@ -727,7 +728,37 @@ pub const STATE_SIDEBAR_COLLAPSED: &str = "ui.sidebar-collapsed";
 pub const STATE_SIDE_PANEL_WIDTH: &str = "ui.side-panel-width";
 pub const STATE_FIRST_RUN_SEEDED: &str = "app.first-run-seeded";
 pub const STATE_SESSION_TABS: &str = "session.tabs";
+pub const STATE_SESSION_TABS_V2: &str = "session.tabs.v2";
+pub const STATE_NAMED_LAYOUTS: &str = "layouts";
 pub const STATE_RENDERER_PROBE_CACHE: &str = "render.probe-cache";
+
+/// Maximum number of leaf panes permitted in a persisted layout tree.
+pub const MAX_LAYOUT_PANES: usize = 6;
+/// Maximum node depth permitted in a persisted layout tree (root `Leaf` = 1;
+/// a 6-pane linear chain of 5 splits has depth 6).
+pub const MAX_LAYOUT_DEPTH: usize = 6;
+/// Minimum clamped split ratio for persisted pane trees.
+pub const MIN_LAYOUT_SPLIT_RATIO: f32 = 0.15;
+/// Maximum clamped split ratio for persisted pane trees.
+pub const MAX_LAYOUT_SPLIT_RATIO: f32 = 0.85;
+/// Maximum number of machine-local named layouts stored under [`STATE_NAMED_LAYOUTS`].
+pub const MAX_NAMED_LAYOUTS: usize = 50;
+/// Minimum trimmed character count for a named layout.
+pub const NAMED_LAYOUT_NAME_MIN_CHARS: usize = 1;
+/// Maximum trimmed character count for a named layout.
+pub const NAMED_LAYOUT_NAME_MAX_CHARS: usize = 64;
+/// Defensive upper bound on restored tabs in a [`SessionTabSnapshotV2`].
+pub const MAX_SESSION_TABS: usize = 128;
+
+/// Defensive byte ceiling for untrusted layout JSON payloads read from `app_state`.
+const MAX_LAYOUT_STATE_JSON_BYTES: usize = 512 * 1024;
+/// Hard node-visit ceiling for [`PaneTreeSnapshot::validate`] (a valid 6-leaf
+/// full binary tree has at most 11 nodes).
+const MAX_VALIDATE_STEPS: usize = 64;
+/// Hard node-visit ceiling for bounded fallback leaf search on rejected trees.
+const MAX_FALLBACK_SCAN_STEPS: usize = 1024;
+/// Hard entry-scan ceiling when sanitizing stored `"layouts"` arrays.
+const MAX_STORED_LAYOUT_SCAN: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppState {
@@ -752,10 +783,387 @@ pub enum SessionTabEntry {
     Connection(ConnectionId),
 }
 
+impl SessionTabEntry {
+    /// Returns `true` when this entry can legally be restored (a local shell or
+    /// a persisted positive [`ConnectionId`]).
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        match self {
+            Self::Local => true,
+            Self::Connection(id) => id.get() > 0,
+        }
+    }
+
+    /// Validates this entry, rejecting unsaved (`0`) or negative connection ids.
+    pub fn validate(&self) -> Result<(), LayoutError> {
+        match self {
+            Self::Local => Ok(()),
+            Self::Connection(id) if id.get() > 0 => Ok(()),
+            Self::Connection(id) => Err(LayoutError::InvalidConnectionId(id.get())),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SessionTabSnapshot {
     pub tabs: Vec<SessionTabEntry>,
     pub active: usize,
+}
+
+/// Split orientation for a [`PaneTreeSnapshot::Split`] node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitDir {
+    /// Side-by-side split (first = left, second = right).
+    Right,
+    /// Stacked split (first = top, second = bottom).
+    Down,
+}
+
+/// Neutral, serializable binary split tree describing a tab's pane arrangement.
+///
+/// Independent of `cm-session` so persistence stays in `cm-core`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum PaneTreeSnapshot {
+    Leaf(SessionTabEntry),
+    Split {
+        dir: SplitDir,
+        ratio: f32,
+        first: Box<PaneTreeSnapshot>,
+        second: Box<PaneTreeSnapshot>,
+    },
+}
+
+impl PaneTreeSnapshot {
+    /// Validates structural invariants without mutating the tree:
+    /// - node depth `<= MAX_LAYOUT_DEPTH` (root `Leaf` has depth 1; a 6-pane
+    ///   linear chain of 5 splits has depth 6),
+    /// - leaf count in `1..=MAX_LAYOUT_PANES`,
+    /// - every split `ratio` is finite (`ratio.is_finite()`),
+    /// - every `SessionTabEntry::Connection(id)` has a positive persisted id.
+    ///
+    /// Finite ratios outside `MIN_LAYOUT_SPLIT_RATIO..=MAX_LAYOUT_SPLIT_RATIO`
+    /// pass validation and are clamped by [`Self::sanitize`] /
+    /// [`TabLayoutSnapshot::sanitize`].
+    pub fn validate(&self) -> Result<(), LayoutError> {
+        self.validate_and_count_leaves().map(|_| ())
+    }
+
+    fn validate_and_count_leaves(&self) -> Result<usize, LayoutError> {
+        let mut stack: Vec<(&Self, usize)> = Vec::with_capacity(MAX_LAYOUT_DEPTH + 1);
+        stack.push((self, 1));
+        let mut leaves: usize = 0;
+
+        for _ in 0..MAX_VALIDATE_STEPS {
+            let Some((node, depth)) = stack.pop() else {
+                break;
+            };
+            if depth > MAX_LAYOUT_DEPTH {
+                return Err(LayoutError::DepthExceeded {
+                    max: MAX_LAYOUT_DEPTH,
+                });
+            }
+            match node {
+                Self::Leaf(entry) => {
+                    entry.validate()?;
+                    leaves += 1;
+                    if leaves > MAX_LAYOUT_PANES {
+                        return Err(LayoutError::TooManyPanes {
+                            max: MAX_LAYOUT_PANES,
+                        });
+                    }
+                }
+                Self::Split {
+                    ratio,
+                    first,
+                    second,
+                    ..
+                } => {
+                    if !ratio.is_finite() {
+                        return Err(LayoutError::NonFiniteRatio);
+                    }
+                    let next_depth = depth + 1;
+                    if next_depth > MAX_LAYOUT_DEPTH {
+                        return Err(LayoutError::DepthExceeded {
+                            max: MAX_LAYOUT_DEPTH,
+                        });
+                    }
+                    // Push `second` then `first` for deterministic left-to-right pre-order.
+                    stack.push((second.as_ref(), next_depth));
+                    stack.push((first.as_ref(), next_depth));
+                }
+            }
+        }
+
+        if !stack.is_empty() || leaves == 0 {
+            return Err(LayoutError::TooManyPanes {
+                max: MAX_LAYOUT_PANES,
+            });
+        }
+        Ok(leaves)
+    }
+
+    /// Bounded iterative pre-order search for the first valid [`SessionTabEntry`].
+    #[must_use]
+    pub fn first_valid_leaf(&self) -> Option<SessionTabEntry> {
+        let mut stack: Vec<&Self> = Vec::with_capacity(MAX_LAYOUT_DEPTH + 1);
+        stack.push(self);
+
+        for _ in 0..MAX_FALLBACK_SCAN_STEPS {
+            let Some(node) = stack.pop() else {
+                break;
+            };
+            match node {
+                Self::Leaf(entry) => {
+                    if entry.is_valid() {
+                        return Some(entry.clone());
+                    }
+                }
+                Self::Split { first, second, .. } => {
+                    stack.push(second.as_ref());
+                    stack.push(first.as_ref());
+                }
+            }
+        }
+        None
+    }
+
+    /// Defensively sanitizes the pane tree per Memo P14.12 §2:
+    /// - Valid trees preserve structure with every split ratio clamped into
+    ///   `MIN_LAYOUT_SPLIT_RATIO..=MAX_LAYOUT_SPLIT_RATIO`.
+    /// - Rejected trees fall back to their first valid leaf as a single pane.
+    /// - Returns `None` if no valid leaf is found within bounded traversal.
+    #[must_use]
+    pub fn sanitize(&self) -> Option<Self> {
+        if self.validate_and_count_leaves().is_ok()
+            && let Some(clamped) = self.clone_clamped_validated()
+        {
+            return Some(clamped);
+        }
+        self.first_valid_leaf().map(Self::Leaf)
+    }
+
+    /// Iterative post-order copy of an already-validated tree with split ratios
+    /// clamped into `MIN_LAYOUT_SPLIT_RATIO..=MAX_LAYOUT_SPLIT_RATIO`.
+    fn clone_clamped_validated(&self) -> Option<Self> {
+        enum Frame<'a> {
+            Visit(&'a PaneTreeSnapshot),
+            BuildSplit { dir: SplitDir, ratio: f32 },
+        }
+
+        let mut work: Vec<Frame<'_>> = Vec::with_capacity(MAX_LAYOUT_PANES * 2);
+        let mut built: Vec<Self> = Vec::with_capacity(MAX_LAYOUT_PANES);
+        work.push(Frame::Visit(self));
+
+        for _ in 0..(MAX_VALIDATE_STEPS * 2) {
+            let Some(frame) = work.pop() else {
+                break;
+            };
+            match frame {
+                Frame::Visit(Self::Leaf(entry)) => {
+                    built.push(Self::Leaf(entry.clone()));
+                }
+                Frame::Visit(Self::Split {
+                    dir,
+                    ratio,
+                    first,
+                    second,
+                }) => {
+                    work.push(Frame::BuildSplit {
+                        dir: *dir,
+                        ratio: ratio.clamp(MIN_LAYOUT_SPLIT_RATIO, MAX_LAYOUT_SPLIT_RATIO),
+                    });
+                    work.push(Frame::Visit(second.as_ref()));
+                    work.push(Frame::Visit(first.as_ref()));
+                }
+                Frame::BuildSplit { dir, ratio } => {
+                    let second = Box::new(built.pop()?);
+                    let first = Box::new(built.pop()?);
+                    built.push(Self::Split {
+                        dir,
+                        ratio,
+                        first,
+                        second,
+                    });
+                }
+            }
+        }
+
+        if work.is_empty() && built.len() == 1 {
+            built.pop()
+        } else {
+            None
+        }
+    }
+}
+
+/// Serializable layout snapshot of a single tab (pane tree + focused leaf index).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabLayoutSnapshot {
+    pub panes: PaneTreeSnapshot,
+    pub focused: usize,
+}
+
+impl TabLayoutSnapshot {
+    /// Validates the pane tree and verifies `focused` is within `0..leaf_count`.
+    pub fn validate(&self) -> Result<(), LayoutError> {
+        let leaf_count = self.panes.validate_and_count_leaves()?;
+        if self.focused >= leaf_count {
+            return Err(LayoutError::FocusedOutOfRange {
+                focused: self.focused,
+                pane_count: leaf_count,
+            });
+        }
+        Ok(())
+    }
+
+    /// Defensively sanitizes the tab layout:
+    /// - Valid pane trees have finite ratios clamped into
+    ///   `MIN_LAYOUT_SPLIT_RATIO..=MAX_LAYOUT_SPLIT_RATIO` and `focused`
+    ///   clamped into `0..leaf_count`.
+    /// - Rejected pane trees fall back to their first valid leaf as a
+    ///   single-pane tab with `focused = 0`.
+    /// - Returns `None` if no valid leaf exists.
+    #[must_use]
+    pub fn sanitize(&self) -> Option<Self> {
+        if let Ok(leaf_count) = self.panes.validate_and_count_leaves()
+            && let Some(panes) = self.panes.clone_clamped_validated()
+        {
+            let focused = self.focused.min(leaf_count.saturating_sub(1));
+            return Some(Self { panes, focused });
+        }
+        self.panes.first_valid_leaf().map(|entry| Self {
+            panes: PaneTreeSnapshot::Leaf(entry),
+            focused: 0,
+        })
+    }
+}
+
+/// V2 session-restore snapshot capturing each open tab's split pane tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SessionTabSnapshotV2 {
+    pub tabs: Vec<TabLayoutSnapshot>,
+    pub active: usize,
+}
+
+impl SessionTabSnapshotV2 {
+    /// Validates tab count, every tab layout, and that `active` is in bounds
+    /// (`0` when empty, `0..tabs.len()` otherwise).
+    pub fn validate(&self) -> Result<(), LayoutError> {
+        if self.tabs.len() > MAX_SESSION_TABS {
+            return Err(LayoutError::TooManyTabs {
+                max: MAX_SESSION_TABS,
+            });
+        }
+        for tab in &self.tabs {
+            tab.validate()?;
+        }
+        if self.tabs.is_empty() {
+            if self.active != 0 {
+                return Err(LayoutError::ActiveTabOutOfRange {
+                    active: self.active,
+                    tab_count: 0,
+                });
+            }
+        } else if self.active >= self.tabs.len() {
+            return Err(LayoutError::ActiveTabOutOfRange {
+                active: self.active,
+                tab_count: self.tabs.len(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Defensively sanitizes every tab, drops tabs with no valid leaf, caps
+    /// tab count at [`MAX_SESSION_TABS`], and clamps `active` into
+    /// `0..tabs.len()` (or `0` when empty).
+    #[must_use]
+    pub fn sanitize(&self) -> Self {
+        let mut tabs = Vec::with_capacity(self.tabs.len().min(MAX_SESSION_TABS));
+        for tab in self.tabs.iter().take(MAX_SESSION_TABS) {
+            if let Some(sanitized) = tab.sanitize() {
+                tabs.push(sanitized);
+            }
+        }
+        let active = if tabs.is_empty() {
+            0
+        } else {
+            self.active.min(tabs.len() - 1)
+        };
+        Self { tabs, active }
+    }
+}
+
+/// Validates and trims a named layout identifier.
+///
+/// Trims leading/trailing whitespace, requires `1..=64` Unicode scalar values,
+/// and rejects any control character or Unicode line/paragraph separator
+/// (`\u{2028}`, `\u{2029}`).
+pub fn validate_layout_name(raw: &str) -> Result<String, LayoutError> {
+    let trimmed = raw.trim();
+    let char_count = trimmed.chars().count();
+    if char_count < NAMED_LAYOUT_NAME_MIN_CHARS {
+        return Err(LayoutError::EmptyName);
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(LayoutError::InvalidNameChars);
+    }
+    if char_count > NAMED_LAYOUT_NAME_MAX_CHARS {
+        return Err(LayoutError::NameTooLong {
+            len: char_count,
+            max: NAMED_LAYOUT_NAME_MAX_CHARS,
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Machine-local saved tab layout stored under [`STATE_NAMED_LAYOUTS`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedLayout {
+    pub name: String,
+    pub tab: TabLayoutSnapshot,
+}
+
+impl NamedLayout {
+    /// Validates the trimmed layout name and tab layout invariants.
+    pub fn validate(&self) -> Result<(), LayoutError> {
+        validate_layout_name(&self.name)?;
+        self.tab.validate()?;
+        Ok(())
+    }
+
+    /// Validates the layout and returns a normalized copy with trimmed name and
+    /// split ratios clamped into `MIN_LAYOUT_SPLIT_RATIO..=MAX_LAYOUT_SPLIT_RATIO`.
+    pub fn normalized(&self) -> Result<Self, LayoutError> {
+        let name = validate_layout_name(&self.name)?;
+        let leaf_count = self.tab.panes.validate_and_count_leaves()?;
+        if self.tab.focused >= leaf_count {
+            return Err(LayoutError::FocusedOutOfRange {
+                focused: self.tab.focused,
+                pane_count: leaf_count,
+            });
+        }
+        let panes = self
+            .tab
+            .panes
+            .clone_clamped_validated()
+            .ok_or(LayoutError::TooManyPanes {
+                max: MAX_LAYOUT_PANES,
+            })?;
+        Ok(Self {
+            name,
+            tab: TabLayoutSnapshot {
+                panes,
+                focused: self.tab.focused,
+            },
+        })
+    }
 }
 
 pub struct AppStateService<'a> {
@@ -809,6 +1217,165 @@ impl<'a> AppStateService<'a> {
         Ok(serde_json::from_str::<SessionTabSnapshot>(&raw)
             .ok()
             .filter(|snapshot| !snapshot.tabs.is_empty()))
+    }
+    /// Sanitizes and persists the V2 session-tab layout snapshot under
+    /// [`STATE_SESSION_TABS_V2`] only (never writes legacy [`STATE_SESSION_TABS`]).
+    pub fn save_session_tabs_v2(
+        &self,
+        snapshot: &SessionTabSnapshotV2,
+    ) -> Result<(), RepositoryError> {
+        let sanitized = snapshot.sanitize();
+        let json = serde_json::to_string(&sanitized)
+            .map_err(|error| RepositoryError::Backend(error.to_string()))?;
+        self.repo.set_state(STATE_SESSION_TABS_V2, &json)
+    }
+    /// Loads the V2 session-tab layout snapshot defensively.
+    ///
+    /// Reads [`STATE_SESSION_TABS_V2`] first; if present, sanitizes per Memo
+    /// P14.12 §2 and returns `None` when empty or corrupt. When
+    /// [`STATE_SESSION_TABS_V2`] is absent, performs a one-time fallback read
+    /// of legacy [`STATE_SESSION_TABS`], upgrading each entry into a
+    /// single-leaf [`TabLayoutSnapshot`].
+    pub fn load_session_tabs_v2(&self) -> Result<Option<SessionTabSnapshotV2>, RepositoryError> {
+        if let Some(raw) = self.repo.get_state(STATE_SESSION_TABS_V2)? {
+            if raw.len() > MAX_LAYOUT_STATE_JSON_BYTES {
+                return Ok(None);
+            }
+            let Ok(parsed) = serde_json::from_str::<SessionTabSnapshotV2>(&raw) else {
+                return Ok(None);
+            };
+            let sanitized = parsed.sanitize();
+            return Ok((!sanitized.tabs.is_empty()).then_some(sanitized));
+        }
+
+        let Some(raw_v1) = self.repo.get_state(STATE_SESSION_TABS)? else {
+            return Ok(None);
+        };
+        if raw_v1.len() > MAX_LAYOUT_STATE_JSON_BYTES {
+            return Ok(None);
+        }
+        let Ok(v1) = serde_json::from_str::<SessionTabSnapshot>(&raw_v1) else {
+            return Ok(None);
+        };
+        let upgraded = SessionTabSnapshotV2 {
+            tabs: v1
+                .tabs
+                .into_iter()
+                .take(MAX_SESSION_TABS)
+                .map(|entry| TabLayoutSnapshot {
+                    panes: PaneTreeSnapshot::Leaf(entry),
+                    focused: 0,
+                })
+                .collect(),
+            active: v1.active,
+        }
+        .sanitize();
+        Ok((!upgraded.tabs.is_empty()).then_some(upgraded))
+    }
+    /// Loads all saved named layouts from [`STATE_NAMED_LAYOUTS`] defensively.
+    ///
+    /// Corrupt or oversized JSON returns an empty list. Valid arrays are
+    /// sanitized per entry, deduplicated by trimmed name, and capped at
+    /// [`MAX_NAMED_LAYOUTS`].
+    pub fn list_named_layouts(&self) -> Result<Vec<NamedLayout>, RepositoryError> {
+        let Some(raw) = self.repo.get_state(STATE_NAMED_LAYOUTS)? else {
+            return Ok(Vec::new());
+        };
+        if raw.len() > MAX_LAYOUT_STATE_JSON_BYTES {
+            return Ok(Vec::new());
+        }
+        let Ok(parsed) = serde_json::from_str::<Vec<NamedLayout>>(&raw) else {
+            return Ok(Vec::new());
+        };
+
+        let mut seen = HashSet::with_capacity(parsed.len().min(MAX_NAMED_LAYOUTS));
+        let mut out = Vec::with_capacity(parsed.len().min(MAX_NAMED_LAYOUTS));
+        for entry in parsed.into_iter().take(MAX_STORED_LAYOUT_SCAN) {
+            if out.len() >= MAX_NAMED_LAYOUTS {
+                break;
+            }
+            let Ok(name) = validate_layout_name(&entry.name) else {
+                continue;
+            };
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some(tab) = entry.tab.sanitize() {
+                out.push(NamedLayout { name, tab });
+            }
+        }
+        Ok(out)
+    }
+    /// Validates and saves a named layout under [`STATE_NAMED_LAYOUTS`].
+    ///
+    /// When a layout with the same trimmed name already exists, returns
+    /// [`LayoutError::DuplicateName`] if `overwrite == false`, or replaces it
+    /// in place if `overwrite == true`. Refuses adding a new layout once
+    /// [`MAX_NAMED_LAYOUTS`] are stored with [`LayoutError::LimitReached`].
+    pub fn save_named_layout(
+        &self,
+        layout: NamedLayout,
+        overwrite: bool,
+    ) -> Result<(), LayoutError> {
+        let normalized = layout.normalized()?;
+        let mut layouts = self.list_named_layouts()?;
+        if let Some(existing) = layouts.iter_mut().find(|item| item.name == normalized.name) {
+            if !overwrite {
+                return Err(LayoutError::DuplicateName(normalized.name));
+            }
+            *existing = normalized;
+        } else {
+            if layouts.len() >= MAX_NAMED_LAYOUTS {
+                return Err(LayoutError::LimitReached {
+                    max: MAX_NAMED_LAYOUTS,
+                });
+            }
+            layouts.push(normalized);
+        }
+        self.write_named_layouts(&layouts)?;
+        Ok(())
+    }
+    /// Renames an existing saved layout in place after validating `new_name`.
+    ///
+    /// Returns [`LayoutError::NotFound`] when `old_name` does not exist and
+    /// [`LayoutError::DuplicateName`] when `new_name` collides with another
+    /// saved layout.
+    pub fn rename_named_layout(&self, old_name: &str, new_name: &str) -> Result<(), LayoutError> {
+        let new_trimmed = validate_layout_name(new_name)?;
+        let old_trimmed = old_name.trim();
+        let mut layouts = self.list_named_layouts()?;
+        let Some(idx) = layouts.iter().position(|item| item.name == old_trimmed) else {
+            return Err(LayoutError::NotFound(old_trimmed.to_owned()));
+        };
+        if layouts
+            .iter()
+            .enumerate()
+            .any(|(i, item)| i != idx && item.name == new_trimmed)
+        {
+            return Err(LayoutError::DuplicateName(new_trimmed));
+        }
+        layouts[idx].name = new_trimmed;
+        self.write_named_layouts(&layouts)?;
+        Ok(())
+    }
+    /// Deletes the saved layout with trimmed name `name`.
+    ///
+    /// Returns `Ok(true)` if an entry was removed, or `Ok(false)` when no
+    /// matching layout existed.
+    pub fn delete_named_layout(&self, name: &str) -> Result<bool, LayoutError> {
+        let trimmed = name.trim();
+        let mut layouts = self.list_named_layouts()?;
+        let Some(idx) = layouts.iter().position(|item| item.name == trimmed) else {
+            return Ok(false);
+        };
+        layouts.remove(idx);
+        self.write_named_layouts(&layouts)?;
+        Ok(true)
+    }
+    fn write_named_layouts(&self, layouts: &[NamedLayout]) -> Result<(), RepositoryError> {
+        let json = serde_json::to_string(layouts)
+            .map_err(|error| RepositoryError::Backend(error.to_string()))?;
+        self.repo.set_state(STATE_NAMED_LAYOUTS, &json)
     }
     pub fn load_renderer_probe_cache(&self) -> Result<Option<RendererBackend>, RepositoryError> {
         Ok(self
@@ -1185,5 +1752,723 @@ mod tests {
             .save_renderer_probe_cache(RendererBackend::Auto)
             .unwrap();
         assert_eq!(service.load_renderer_probe_cache().unwrap(), None);
+    }
+
+    fn leaf_local() -> PaneTreeSnapshot {
+        PaneTreeSnapshot::Leaf(SessionTabEntry::Local)
+    }
+
+    fn leaf_conn(id: i64) -> PaneTreeSnapshot {
+        PaneTreeSnapshot::Leaf(SessionTabEntry::Connection(ConnectionId::new(id)))
+    }
+
+    fn split(
+        dir: SplitDir,
+        ratio: f32,
+        first: PaneTreeSnapshot,
+        second: PaneTreeSnapshot,
+    ) -> PaneTreeSnapshot {
+        PaneTreeSnapshot::Split {
+            dir,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    /// Builds a left-leaning linear chain with `splits` split nodes (`splits + 1`
+    /// leaves, node depth `splits + 1`).
+    fn linear_chain(splits: usize) -> PaneTreeSnapshot {
+        let mut tree = leaf_conn(1);
+        for i in 0..splits {
+            let dir = if i % 2 == 0 {
+                SplitDir::Right
+            } else {
+                SplitDir::Down
+            };
+            tree = split(dir, 0.5, tree, leaf_conn((i + 2) as i64));
+        }
+        tree
+    }
+
+    #[test]
+    fn layout_empty_snapshot_validates_sanitizes_and_loads_as_none() {
+        let empty = SessionTabSnapshotV2::default();
+        assert!(empty.validate().is_ok());
+        assert_eq!(empty.sanitize(), empty);
+
+        let nonzero_active = SessionTabSnapshotV2 {
+            tabs: vec![],
+            active: 3,
+        };
+        assert!(matches!(
+            nonzero_active.validate(),
+            Err(LayoutError::ActiveTabOutOfRange {
+                active: 3,
+                tab_count: 0
+            })
+        ));
+        assert_eq!(nonzero_active.sanitize(), empty);
+
+        let repo = MemoryState::default();
+        let service = AppStateService::new(&repo);
+        service.save_session_tabs_v2(&empty).unwrap();
+        assert_eq!(service.load_session_tabs_v2().unwrap(), None);
+    }
+
+    #[test]
+    fn layout_maximal_six_leaf_trees_validate_and_round_trip() {
+        // Balanced 6-leaf tree (depth 4 <= 6).
+        let balanced = split(
+            SplitDir::Right,
+            0.4,
+            split(
+                SplitDir::Down,
+                0.3,
+                leaf_local(),
+                split(SplitDir::Right, 0.5, leaf_conn(1), leaf_conn(2)),
+            ),
+            split(
+                SplitDir::Down,
+                0.7,
+                leaf_conn(3),
+                split(SplitDir::Right, 0.5, leaf_conn(4), leaf_conn(5)),
+            ),
+        );
+        assert!(balanced.validate().is_ok());
+        let balanced_tab = TabLayoutSnapshot {
+            panes: balanced.clone(),
+            focused: 5,
+        };
+        assert!(balanced_tab.validate().is_ok());
+        assert_eq!(balanced_tab.sanitize(), Some(balanced_tab.clone()));
+
+        // Maximally unbalanced 6-leaf linear chain (5 splits, node depth 6 == MAX_LAYOUT_DEPTH).
+        let chain = linear_chain(5);
+        assert!(chain.validate().is_ok());
+        let chain_tab = TabLayoutSnapshot {
+            panes: chain,
+            focused: 5,
+        };
+        assert!(chain_tab.validate().is_ok());
+
+        let snapshot = SessionTabSnapshotV2 {
+            tabs: vec![balanced_tab, chain_tab],
+            active: 1,
+        };
+        let repo = MemoryState::default();
+        let service = AppStateService::new(&repo);
+        service.save_session_tabs_v2(&snapshot).unwrap();
+        assert_eq!(service.load_session_tabs_v2().unwrap(), Some(snapshot));
+    }
+
+    #[test]
+    fn layout_over_limit_seven_leaves_rejects_and_falls_back_to_first_valid_leaf() {
+        // Balanced 7-leaf tree (depth 4 <= 6, leaves 7 > 6).
+        let seven = split(
+            SplitDir::Right,
+            0.5,
+            split(
+                SplitDir::Down,
+                0.5,
+                split(SplitDir::Right, 0.5, leaf_conn(11), leaf_conn(12)),
+                split(SplitDir::Right, 0.5, leaf_conn(13), leaf_conn(14)),
+            ),
+            split(
+                SplitDir::Down,
+                0.5,
+                split(SplitDir::Right, 0.5, leaf_conn(15), leaf_conn(16)),
+                leaf_conn(17),
+            ),
+        );
+        assert!(matches!(
+            seven.validate(),
+            Err(LayoutError::TooManyPanes {
+                max: MAX_LAYOUT_PANES
+            })
+        ));
+        let tab = TabLayoutSnapshot {
+            panes: seven,
+            focused: 4,
+        };
+        assert_eq!(
+            tab.sanitize(),
+            Some(TabLayoutSnapshot {
+                panes: leaf_conn(11),
+                focused: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn layout_deep_degenerate_tree_and_40_deep_json_never_overflow_stack() {
+        // 6 splits = 7 leaves, node depth 7 > MAX_LAYOUT_DEPTH.
+        let depth_seven = linear_chain(6);
+        assert!(matches!(
+            depth_seven.validate(),
+            Err(LayoutError::DepthExceeded {
+                max: MAX_LAYOUT_DEPTH
+            })
+        ));
+        assert_eq!(depth_seven.sanitize(), Some(leaf_conn(1)));
+
+        // 40-deep JSON (both left-leaning and right-leaning) parses and falls
+        // back to its first valid leaf cleanly without stack overflow.
+        let deep_left = linear_chain(40);
+        let deep_left_json = serde_json::to_string(&SessionTabSnapshotV2 {
+            tabs: vec![TabLayoutSnapshot {
+                panes: deep_left,
+                focused: 12,
+            }],
+            active: 0,
+        })
+        .unwrap();
+
+        let repo = MemoryState::default();
+        let service = AppStateService::new(&repo);
+        repo.set_state(STATE_SESSION_TABS_V2, &deep_left_json)
+            .unwrap();
+        assert_eq!(
+            service.load_session_tabs_v2().unwrap(),
+            Some(SessionTabSnapshotV2 {
+                tabs: vec![TabLayoutSnapshot {
+                    panes: leaf_conn(1),
+                    focused: 0,
+                }],
+                active: 0,
+            })
+        );
+
+        // Beyond serde_json's recursion limit (200 splits): fails soft to None.
+        let mut extreme_json = String::from(r#"{"tabs":[{"panes":"#);
+        for _ in 0..200 {
+            extreme_json.push_str(r#"{"Split":{"dir":"Right","ratio":0.5,"first":"#);
+        }
+        extreme_json.push_str(r#"{"Leaf":"Local"}"#);
+        for _ in 0..200 {
+            extreme_json.push_str(r#","second":{"Leaf":"Local"}}}"#);
+        }
+        extreme_json.push_str(r#","focused":0}],"active":0}"#);
+        repo.set_state(STATE_SESSION_TABS_V2, &extreme_json)
+            .unwrap();
+        assert_eq!(service.load_session_tabs_v2().unwrap(), None);
+    }
+
+    #[test]
+    fn layout_non_finite_ratios_rejected_and_finite_out_of_range_clamped() {
+        for bad_ratio in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let tree = split(SplitDir::Right, bad_ratio, leaf_conn(9), leaf_local());
+            assert!(matches!(tree.validate(), Err(LayoutError::NonFiniteRatio)));
+            let tab = TabLayoutSnapshot {
+                panes: tree,
+                focused: 1,
+            };
+            assert!(matches!(tab.validate(), Err(LayoutError::NonFiniteRatio)));
+            assert_eq!(
+                tab.sanitize(),
+                Some(TabLayoutSnapshot {
+                    panes: leaf_conn(9),
+                    focused: 0,
+                })
+            );
+        }
+
+        // Finite out-of-range ratios are clamped while preserving tree shape.
+        let out_of_range = split(
+            SplitDir::Right,
+            0.01,
+            leaf_local(),
+            split(
+                SplitDir::Down,
+                0.99,
+                leaf_conn(2),
+                split(SplitDir::Right, -3.5, leaf_conn(3), leaf_conn(4)),
+            ),
+        );
+        assert!(out_of_range.validate().is_ok());
+        let expected = split(
+            SplitDir::Right,
+            MIN_LAYOUT_SPLIT_RATIO,
+            leaf_local(),
+            split(
+                SplitDir::Down,
+                MAX_LAYOUT_SPLIT_RATIO,
+                leaf_conn(2),
+                split(
+                    SplitDir::Right,
+                    MIN_LAYOUT_SPLIT_RATIO,
+                    leaf_conn(3),
+                    leaf_conn(4),
+                ),
+            ),
+        );
+        assert_eq!(out_of_range.sanitize(), Some(expected));
+    }
+
+    #[test]
+    fn layout_invalid_connection_ids_and_focused_clamping() {
+        // Tree with only invalid connection ids is dropped entirely.
+        let all_invalid = split(SplitDir::Right, 0.5, leaf_conn(0), leaf_conn(-5));
+        assert!(matches!(
+            all_invalid.validate(),
+            Err(LayoutError::InvalidConnectionId(0))
+        ));
+        assert_eq!(all_invalid.sanitize(), None);
+
+        // Rejected tree with invalid first leaf falls back to first *valid* leaf.
+        let first_invalid = split(SplitDir::Right, f32::NAN, leaf_conn(0), leaf_conn(42));
+        assert_eq!(first_invalid.sanitize(), Some(leaf_conn(42)));
+
+        // Valid tree with out-of-range `focused` fails validate, clamps in sanitize.
+        let valid_two = split(SplitDir::Down, 0.4, leaf_local(), leaf_conn(5));
+        let tab = TabLayoutSnapshot {
+            panes: valid_two.clone(),
+            focused: 99,
+        };
+        assert!(matches!(
+            tab.validate(),
+            Err(LayoutError::FocusedOutOfRange {
+                focused: 99,
+                pane_count: 2
+            })
+        ));
+        assert_eq!(
+            tab.sanitize(),
+            Some(TabLayoutSnapshot {
+                panes: valid_two,
+                focused: 1,
+            })
+        );
+
+        // Snapshot drops tabs with no valid leaf and clamps `active`.
+        let snap = SessionTabSnapshotV2 {
+            tabs: vec![
+                TabLayoutSnapshot {
+                    panes: leaf_conn(0),
+                    focused: 0,
+                },
+                TabLayoutSnapshot {
+                    panes: leaf_local(),
+                    focused: 5,
+                },
+            ],
+            active: 99,
+        };
+        assert_eq!(
+            snap.sanitize(),
+            SessionTabSnapshotV2 {
+                tabs: vec![TabLayoutSnapshot {
+                    panes: leaf_local(),
+                    focused: 0,
+                }],
+                active: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn layout_serde_rejects_unknown_variants_and_fields() {
+        let cases = [
+            // Unknown PaneTreeSnapshot variant
+            r#"{"tabs":[{"panes":{"Unknown":"Local"},"focused":0}],"active":0}"#,
+            // Unknown SplitDir variant
+            r#"{"tabs":[{"panes":{"Split":{"dir":"Single","ratio":0.5,"first":{"Leaf":"Local"},"second":{"Leaf":"Local"}}},"focused":0}],"active":0}"#,
+            // Unknown SessionTabEntry variant
+            r#"{"tabs":[{"panes":{"Leaf":"QuickConnect"},"focused":0}],"active":0}"#,
+            // Unknown field on Split
+            r#"{"tabs":[{"panes":{"Split":{"dir":"Right","ratio":0.5,"first":{"Leaf":"Local"},"second":{"Leaf":"Local"},"manual":true}},"focused":0}],"active":0}"#,
+            // Unknown field on TabLayoutSnapshot
+            r#"{"tabs":[{"panes":{"Leaf":"Local"},"focused":0,"extra":1}],"active":0}"#,
+            // Unknown field on SessionTabSnapshotV2
+            r#"{"tabs":[{"panes":{"Leaf":"Local"},"focused":0}],"active":0,"extra":1}"#,
+        ];
+
+        let repo = MemoryState::default();
+        let service = AppStateService::new(&repo);
+        for raw in cases {
+            assert!(
+                serde_json::from_str::<SessionTabSnapshotV2>(raw).is_err(),
+                "expected serde rejection for {raw}"
+            );
+            repo.set_state(STATE_SESSION_TABS_V2, raw).unwrap();
+            assert_eq!(service.load_session_tabs_v2().unwrap(), None);
+        }
+
+        // Unknown field on NamedLayout
+        let bad_named = r#"[{"name":"ok","tab":{"panes":{"Leaf":"Local"},"focused":0},"extra":1}]"#;
+        assert!(serde_json::from_str::<Vec<NamedLayout>>(bad_named).is_err());
+        repo.set_state(STATE_NAMED_LAYOUTS, bad_named).unwrap();
+        assert!(service.list_named_layouts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_tabs_v2_falls_back_to_legacy_v1_once_and_never_writes_v1() {
+        let repo = MemoryState::default();
+        let service = AppStateService::new(&repo);
+
+        // Absent both keys -> None.
+        assert_eq!(service.load_session_tabs_v2().unwrap(), None);
+
+        // Populate legacy V1 key with out-of-range active index.
+        let v1 = SessionTabSnapshot {
+            tabs: vec![
+                SessionTabEntry::Connection(ConnectionId::new(7)),
+                SessionTabEntry::Local,
+            ],
+            active: 9,
+        };
+        service.save_session_tabs(&v1).unwrap();
+        let v1_raw_before = repo.get_state(STATE_SESSION_TABS).unwrap().unwrap();
+
+        // V2 absent -> fallback reads and upgrades V1 with active clamped.
+        assert_eq!(
+            service.load_session_tabs_v2().unwrap(),
+            Some(SessionTabSnapshotV2 {
+                tabs: vec![
+                    TabLayoutSnapshot {
+                        panes: leaf_conn(7),
+                        focused: 0,
+                    },
+                    TabLayoutSnapshot {
+                        panes: leaf_local(),
+                        focused: 0,
+                    },
+                ],
+                active: 1,
+            })
+        );
+
+        // Saving V2 takes precedence and leaves legacy V1 untouched.
+        let v2 = SessionTabSnapshotV2 {
+            tabs: vec![TabLayoutSnapshot {
+                panes: split(SplitDir::Right, 0.35, leaf_local(), leaf_conn(3)),
+                focused: 1,
+            }],
+            active: 0,
+        };
+        service.save_session_tabs_v2(&v2).unwrap();
+        assert_eq!(service.load_session_tabs_v2().unwrap(), Some(v2));
+        assert_eq!(
+            repo.get_state(STATE_SESSION_TABS).unwrap().as_deref(),
+            Some(v1_raw_before.as_str())
+        );
+
+        // Saving an empty V2 snapshot yields None (does not resurrect stale V1).
+        service
+            .save_session_tabs_v2(&SessionTabSnapshotV2::default())
+            .unwrap();
+        assert_eq!(service.load_session_tabs_v2().unwrap(), None);
+
+        // Corrupt V2 JSON yields None cleanly (does not panic or fall back to stale V1).
+        repo.set_state(STATE_SESSION_TABS_V2, "{not-json").unwrap();
+        assert_eq!(service.load_session_tabs_v2().unwrap(), None);
+
+        // Oversized payloads in V2, legacy V1, and layouts are rejected before JSON parse.
+        let oversized = " ".repeat(MAX_LAYOUT_STATE_JSON_BYTES + 1);
+        repo.set_state(STATE_SESSION_TABS_V2, &oversized).unwrap();
+        assert_eq!(service.load_session_tabs_v2().unwrap(), None);
+        repo.delete_state(STATE_SESSION_TABS_V2).unwrap();
+        repo.set_state(STATE_SESSION_TABS, &oversized).unwrap();
+        assert_eq!(service.load_session_tabs_v2().unwrap(), None);
+        repo.set_state(STATE_NAMED_LAYOUTS, &oversized).unwrap();
+        assert!(service.list_named_layouts().unwrap().is_empty());
+
+        // Tab count above MAX_SESSION_TABS fails validate and is capped by sanitize.
+        let too_many_tabs = SessionTabSnapshotV2 {
+            tabs: (0..=MAX_SESSION_TABS)
+                .map(|_| TabLayoutSnapshot {
+                    panes: leaf_local(),
+                    focused: 0,
+                })
+                .collect(),
+            active: MAX_SESSION_TABS,
+        };
+        assert!(matches!(
+            too_many_tabs.validate(),
+            Err(LayoutError::TooManyTabs {
+                max: MAX_SESSION_TABS
+            })
+        ));
+        let capped = too_many_tabs.sanitize();
+        assert_eq!(capped.tabs.len(), MAX_SESSION_TABS);
+        assert_eq!(capped.active, MAX_SESSION_TABS - 1);
+    }
+
+    #[test]
+    fn named_layout_name_validation_trims_and_enforces_boundaries() {
+        assert!(matches!(
+            validate_layout_name(""),
+            Err(LayoutError::EmptyName)
+        ));
+        assert!(matches!(
+            validate_layout_name("    "),
+            Err(LayoutError::EmptyName)
+        ));
+        assert!(matches!(
+            validate_layout_name("\t\n"),
+            Err(LayoutError::EmptyName)
+        ));
+        assert_eq!(validate_layout_name("a").unwrap(), "a");
+        assert_eq!(validate_layout_name("  Work Grid  ").unwrap(), "Work Grid");
+
+        let exact_64 = "a".repeat(NAMED_LAYOUT_NAME_MAX_CHARS);
+        assert_eq!(validate_layout_name(&exact_64).unwrap(), exact_64);
+        let padded_64 = format!("  {exact_64}  ");
+        assert_eq!(validate_layout_name(&padded_64).unwrap(), exact_64);
+        let unicode_64 = "é".repeat(NAMED_LAYOUT_NAME_MAX_CHARS);
+        assert_eq!(validate_layout_name(&unicode_64).unwrap(), unicode_64);
+
+        let too_long = "a".repeat(NAMED_LAYOUT_NAME_MAX_CHARS + 1);
+        assert!(matches!(
+            validate_layout_name(&too_long),
+            Err(LayoutError::NameTooLong {
+                len: 65,
+                max: NAMED_LAYOUT_NAME_MAX_CHARS
+            })
+        ));
+
+        for bad in [
+            "bad\nname",
+            "bad\rname",
+            "bad\tname",
+            "bad\0name",
+            "bad\u{007f}name",
+            "trailing\n",
+            "line\u{2028}sep",
+            "para\u{2029}sep",
+        ] {
+            assert!(
+                matches!(
+                    validate_layout_name(bad),
+                    Err(LayoutError::InvalidNameChars)
+                ),
+                "expected InvalidNameChars for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_layouts_crud_duplicates_overwrite_rename_delete_and_limit() {
+        let repo = MemoryState::default();
+        let service = AppStateService::new(&repo);
+
+        let tab_a = TabLayoutSnapshot {
+            panes: split(SplitDir::Right, 0.05, leaf_local(), leaf_conn(1)),
+            focused: 1,
+        };
+        let tab_b = TabLayoutSnapshot {
+            panes: leaf_conn(2),
+            focused: 0,
+        };
+
+        // Save trims name and clamps finite ratios.
+        service
+            .save_named_layout(
+                NamedLayout {
+                    name: "  Alpha  ".into(),
+                    tab: tab_a.clone(),
+                },
+                false,
+            )
+            .unwrap();
+        let list = service.list_named_layouts().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Alpha");
+        assert_eq!(
+            list[0].tab,
+            TabLayoutSnapshot {
+                panes: split(
+                    SplitDir::Right,
+                    MIN_LAYOUT_SPLIT_RATIO,
+                    leaf_local(),
+                    leaf_conn(1)
+                ),
+                focused: 1,
+            }
+        );
+
+        // Duplicate refused when overwrite == false (even with surrounding spaces).
+        assert!(matches!(
+            service.save_named_layout(
+                NamedLayout {
+                    name: " Alpha ".into(),
+                    tab: tab_b.clone(),
+                },
+                false,
+            ),
+            Err(LayoutError::DuplicateName(name)) if name == "Alpha"
+        ));
+
+        // Overwrite replaces in place when overwrite == true.
+        service
+            .save_named_layout(
+                NamedLayout {
+                    name: "Alpha".into(),
+                    tab: tab_b.clone(),
+                },
+                true,
+            )
+            .unwrap();
+        let list = service.list_named_layouts().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].tab, tab_b);
+
+        // Invalid tree rejected on save.
+        assert!(matches!(
+            service.save_named_layout(
+                NamedLayout {
+                    name: "BadTree".into(),
+                    tab: TabLayoutSnapshot {
+                        panes: split(SplitDir::Right, f32::NAN, leaf_local(), leaf_conn(1)),
+                        focused: 0,
+                    },
+                },
+                false,
+            ),
+            Err(LayoutError::NonFiniteRatio)
+        ));
+
+        // Add Beta, then test rename success, self-rename, collision, and missing.
+        service
+            .save_named_layout(
+                NamedLayout {
+                    name: "Beta".into(),
+                    tab: TabLayoutSnapshot {
+                        panes: leaf_local(),
+                        focused: 0,
+                    },
+                },
+                false,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            service.rename_named_layout("Missing", "Gamma"),
+            Err(LayoutError::NotFound(name)) if name == "Missing"
+        ));
+        assert!(matches!(
+            service.rename_named_layout("Alpha", "Beta"),
+            Err(LayoutError::DuplicateName(name)) if name == "Beta"
+        ));
+        assert!(matches!(
+            service.rename_named_layout("Alpha", "bad\nname"),
+            Err(LayoutError::InvalidNameChars)
+        ));
+        service.rename_named_layout("Alpha", "  Alpha  ").unwrap();
+        service.rename_named_layout("Alpha", "  Gamma  ").unwrap();
+        let names: Vec<String> = service
+            .list_named_layouts()
+            .unwrap()
+            .into_iter()
+            .map(|l| l.name)
+            .collect();
+        assert_eq!(names, vec!["Gamma", "Beta"]);
+
+        // Delete existing vs missing.
+        assert!(service.delete_named_layout("Gamma").unwrap());
+        assert!(!service.delete_named_layout("Gamma").unwrap());
+        assert_eq!(service.list_named_layouts().unwrap().len(), 1);
+
+        // Fill up to MAX_NAMED_LAYOUTS (50); 51st refused; overwrite existing still works.
+        for i in 1..MAX_NAMED_LAYOUTS {
+            service
+                .save_named_layout(
+                    NamedLayout {
+                        name: format!("Layout-{i:02}"),
+                        tab: tab_b.clone(),
+                    },
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            service.list_named_layouts().unwrap().len(),
+            MAX_NAMED_LAYOUTS
+        );
+
+        assert!(matches!(
+            service.save_named_layout(
+                NamedLayout {
+                    name: "Layout-51".into(),
+                    tab: tab_b.clone(),
+                },
+                false,
+            ),
+            Err(LayoutError::LimitReached {
+                max: MAX_NAMED_LAYOUTS
+            })
+        ));
+
+        // Overwriting an existing entry at the 50-layout cap succeeds.
+        service
+            .save_named_layout(
+                NamedLayout {
+                    name: "Beta".into(),
+                    tab: tab_b.clone(),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            service.list_named_layouts().unwrap().len(),
+            MAX_NAMED_LAYOUTS
+        );
+
+        // Corrupt JSON yields empty list cleanly.
+        repo.set_state(STATE_NAMED_LAYOUTS, "not valid json")
+            .unwrap();
+        assert!(service.list_named_layouts().unwrap().is_empty());
+
+        // Tampered JSON with duplicates, bad names, and an over-limit tree is
+        // sanitized defensively without panicking.
+        let tampered = serde_json::to_string(&vec![
+            NamedLayout {
+                name: "  Dup  ".into(),
+                tab: TabLayoutSnapshot {
+                    panes: linear_chain(7),
+                    focused: 5,
+                },
+            },
+            NamedLayout {
+                name: "Dup".into(),
+                tab: tab_b.clone(),
+            },
+            NamedLayout {
+                name: "   ".into(),
+                tab: tab_b,
+            },
+        ])
+        .unwrap();
+        repo.set_state(STATE_NAMED_LAYOUTS, &tampered).unwrap();
+        let sanitized = service.list_named_layouts().unwrap();
+        assert_eq!(sanitized.len(), 1);
+        assert_eq!(sanitized[0].name, "Dup");
+        assert_eq!(
+            sanitized[0].tab,
+            TabLayoutSnapshot {
+                panes: leaf_conn(1),
+                focused: 0,
+            }
+        );
+
+        // Tampered JSON containing more than MAX_NAMED_LAYOUTS entries is capped.
+        let excess: Vec<NamedLayout> = (0..(MAX_NAMED_LAYOUTS + 10))
+            .map(|i| NamedLayout {
+                name: format!("Tampered-{i:02}"),
+                tab: TabLayoutSnapshot {
+                    panes: leaf_local(),
+                    focused: 0,
+                },
+            })
+            .collect();
+        repo.set_state(
+            STATE_NAMED_LAYOUTS,
+            &serde_json::to_string(&excess).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            service.list_named_layouts().unwrap().len(),
+            MAX_NAMED_LAYOUTS
+        );
     }
 }

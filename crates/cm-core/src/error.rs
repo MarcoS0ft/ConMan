@@ -67,3 +67,38 @@ pub enum DomainError {
     #[error("SSH startup command must be a single line without control characters")]
     SshStartupCommandInvalidChars,
 }
+
+/// Validation and persistence errors for pane layout snapshots and named
+/// layouts.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum LayoutError {
+    #[error("layout has more than {max} panes")]
+    TooManyPanes { max: usize },
+    #[error("layout nesting depth exceeds {max}")]
+    DepthExceeded { max: usize },
+    #[error("layout split ratio must be finite")]
+    NonFiniteRatio,
+    #[error("layout contains an invalid connection id ({0})")]
+    InvalidConnectionId(i64),
+    #[error("focused pane index ({focused}) is out of range for {pane_count} panes")]
+    FocusedOutOfRange { focused: usize, pane_count: usize },
+    #[error("session snapshot has more than {max} tabs")]
+    TooManyTabs { max: usize },
+    #[error("active tab index ({active}) is out of range for {tab_count} tabs")]
+    ActiveTabOutOfRange { active: usize, tab_count: usize },
+    #[error("layout name must not be empty or whitespace")]
+    EmptyName,
+    #[error("layout name exceeds maximum length of {max} characters ({len} characters)")]
+    NameTooLong { len: usize, max: usize },
+    #[error("layout name must not contain control characters or line separators")]
+    InvalidNameChars,
+    #[error("a saved layout named `{0}` already exists")]
+    DuplicateName(String),
+    #[error("saved layout `{0}` was not found")]
+    NotFound(String),
+    #[error("maximum number of saved layouts ({max}) reached")]
+    LimitReached { max: usize },
+    #[error(transparent)]
+    Repository(#[from] RepositoryError),
+}

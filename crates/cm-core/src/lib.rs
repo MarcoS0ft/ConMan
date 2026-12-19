@@ -32,10 +32,14 @@ pub mod terminal;
 pub use app_settings::{
     ALL_SETTING_KEYS, AccentColor, AppSettings, AppState, AppStateService, AutomationSettings,
     DEFAULT_SCROLLBACK_LIMIT, DEFAULT_TERMINAL_FONT_FAMILY, Density, LoadedAppSettings,
-    MAX_FONT_SIZE, MAX_SCROLLBACK_LIMIT, MIN_FONT_SIZE, RendererBackend, STATE_ACTIVE_PANEL,
-    STATE_FIRST_RUN_SEEDED, STATE_RENDERER_PROBE_CACHE, STATE_SESSION_TABS, STATE_SIDE_PANEL_WIDTH,
-    STATE_SIDEBAR_COLLAPSED, ScopeSet, SessionTabEntry, SessionTabSnapshot, SettingKey,
-    SettingWarning, SettingsService, StartupBehavior, TerminalTheme, ThemeMode, UpdateChannel,
+    MAX_FONT_SIZE, MAX_LAYOUT_DEPTH, MAX_LAYOUT_PANES, MAX_LAYOUT_SPLIT_RATIO, MAX_NAMED_LAYOUTS,
+    MAX_SCROLLBACK_LIMIT, MAX_SESSION_TABS, MIN_FONT_SIZE, MIN_LAYOUT_SPLIT_RATIO,
+    NAMED_LAYOUT_NAME_MAX_CHARS, NAMED_LAYOUT_NAME_MIN_CHARS, NamedLayout, PaneTreeSnapshot,
+    RendererBackend, STATE_ACTIVE_PANEL, STATE_FIRST_RUN_SEEDED, STATE_NAMED_LAYOUTS,
+    STATE_RENDERER_PROBE_CACHE, STATE_SESSION_TABS, STATE_SESSION_TABS_V2, STATE_SIDE_PANEL_WIDTH,
+    STATE_SIDEBAR_COLLAPSED, ScopeSet, SessionTabEntry, SessionTabSnapshot, SessionTabSnapshotV2,
+    SettingKey, SettingWarning, SettingsService, SplitDir, StartupBehavior, TabLayoutSnapshot,
+    TerminalTheme, ThemeMode, UpdateChannel, validate_layout_name,
 };
 pub use connection::{
     ColorLabel, Connection, CredentialSource, Group, ResolvedAuth, effective_color,
@@ -44,7 +48,7 @@ pub use connection::{
 pub use credential::{
     Credential, CredentialFolder, CredentialKind, CredentialPurpose, CredentialRef, Secret,
 };
-pub use error::{AppConfigError, CredentialError, DomainError, RepositoryError};
+pub use error::{AppConfigError, CredentialError, DomainError, LayoutError, RepositoryError};
 pub use ids::{ConnectionId, CredentialFolderId, CredentialId, GroupId};
 pub use kind::ConnectionKind;
 pub use ports::{AppConfigStore, AppStateRepository, ConnectionRepository, CredentialStore};
