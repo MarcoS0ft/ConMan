@@ -572,12 +572,7 @@ fn do_paste(state: &Rc<RefCell<State>>) {
     st.wake_redraw();
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FocusedSessionKind {
-    None,
-    Terminal { has_selection: bool },
-    Rdp,
-}
+pub(super) use crate::palette::FocusedSessionKind;
 
 pub(super) fn focused_session_kind(st: &State) -> FocusedSessionKind {
     let Some(tab) = st.tabs.get(st.active) else {
