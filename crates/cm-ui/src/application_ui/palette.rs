@@ -742,7 +742,17 @@ mod tests {
             } if connection_id == ConnectionId::new(102)
         ));
 
+        // Clearing the search query restores session-local recents with the
+        // most recently opened connection ("Staging DB") first.
         ui.invoke_launchpad_edited("".into());
-        assert_eq!(ui.get_launchpad_recents().row_count(), 0);
+        assert!(ui.get_launchpad_recents().row_count() >= 1);
+        assert_eq!(
+            ui.get_launchpad_recents()
+                .row_data(0)
+                .unwrap()
+                .name
+                .as_str(),
+            "Staging DB"
+        );
     }
 }

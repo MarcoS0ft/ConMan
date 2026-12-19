@@ -474,6 +474,7 @@ pub(crate) struct SessionUiState {
     pending_close: Option<BrowserCloseIntent>,
     close_modal_global_keys: HashSet<String>,
     close_modal_rdp_keys: HashSet<(String, i32)>,
+    launchpad_query: String,
     challenge: Option<ChallengeState>,
     pending_challenges: HashMap<SessionKey, ChallengeState>,
     early_status: HashMap<SessionKey, cm_core::application::ApplicationSessionStatus>,
@@ -511,6 +512,7 @@ impl SessionUiState {
             pending_close: None,
             close_modal_global_keys: HashSet::new(),
             close_modal_rdp_keys: HashSet::new(),
+            launchpad_query: String::new(),
             challenge: None,
             pending_challenges: HashMap::new(),
             early_status: HashMap::new(),
@@ -737,6 +739,16 @@ pub(super) fn reconcile_bootstrap_roster(
         if let Some(key) = selected {
             state.sessions.current = state.sessions.background.remove(&key);
         }
+        for session in sessions {
+            if let Some(conn_id) = session.saved_connection_id
+                && !state
+                    .session_recents
+                    .iter()
+                    .any(|(existing, _)| *existing == conn_id)
+            {
+                state.record_session_recent(conn_id, crate::tree::now_secs());
+            }
+        }
         (
             retired,
             selected.and_then(|key| state.sessions.tab_index_for_key(key)),
@@ -801,6 +813,7 @@ pub(super) fn reconcile_bootstrap_roster(
     }
     rebuild_browser_pane_cells(ui, shared);
     refresh_session_actions(ui, shared);
+    refresh_recents(ui, shared);
     let has_active_session = shared.borrow().sessions.current.is_some();
     if has_active_session {
         // Bootstrap may select a session after TerminalSurface's initial
@@ -1741,6 +1754,10 @@ fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
         let old = state.sessions.current.as_ref().map(|view| view.key);
         if old == Some(key) {
             ui.set_active_tab(index as i32);
+            if ui.get_launchpad_open() {
+                ui.set_launchpad_open(false);
+                ui.invoke_focus_active_session();
+            }
             return;
         }
         (
@@ -1846,6 +1863,7 @@ fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
     activate_pending_challenge(ui, shared, key);
     rebuild_browser_pane_cells(ui, shared);
     refresh_session_actions(ui, shared);
+    refresh_recents(ui, shared);
 }
 
 fn request_session_tab_select(ui: &AppWindow, shared: &SharedUiState, index: i32) {
@@ -1918,10 +1936,9 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     wire_launchpad_search(ui, shared);
     wire_tab_management(ui, shared);
     wire_close_confirmation(ui, shared);
+    wire_new_tab_and_home(ui, shared);
     #[cfg(target_arch = "wasm32")]
     wire_browser_quick_connect(ui, shared);
-    #[cfg(target_arch = "wasm32")]
-    wire_browser_local_shell(ui, shared);
 
     ui.on_request_tab_select({
         let shared = shared.clone();
@@ -1937,14 +1954,6 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
             request_session_tab_select(&ui, &shared, index);
-        }
-    });
-    ui.on_open_home_tab({
-        let weak = ui.as_weak();
-        move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.invoke_dismiss_settings_page();
-            }
         }
     });
 
@@ -2592,28 +2601,10 @@ fn wire_launchpad_search(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         let shared = shared.clone();
         move |query| {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_launchpad_selected(-1);
-            }
-            let (model, items) = {
-                let state = shared.borrow();
-                let model = state.launchpad_recents_model.clone();
-                let q = query.trim();
-                let items = if q.is_empty() {
-                    Vec::new()
-                } else if let Some(ws) = state.workspace.as_ref() {
-                    crate::launchpad_query::search_launchpad_connections(
-                        &ws.connections,
-                        q,
-                        crate::launchpad_query::MAX_LAUNCHPAD_RESULTS,
-                        |id| status_for_saved_connection(&state, id),
-                    )
-                } else {
-                    Vec::new()
-                };
-                (model, items)
-            };
-            model.set_vec(items);
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_launchpad_selected(-1);
+            shared.borrow_mut().sessions.launchpad_query = query.to_string();
+            refresh_recents(&ui, &shared);
         }
     });
 
@@ -2633,6 +2624,66 @@ fn wire_launchpad_search(ui: &AppWindow, shared: &SharedUiState) {
             open_saved_connection(&ui, &shared, conn_id, OpenPlacement::NewTab);
         }
     });
+}
+
+pub(super) fn refresh_recents(ui: &AppWindow, shared: &SharedUiState) {
+    let now = crate::tree::now_secs();
+    let (launchpad_model, new_tab_model, launchpad_items, new_tab_items) = {
+        let state = shared.borrow();
+        let launchpad_model = state.launchpad_recents_model.clone();
+        let new_tab_model = state.new_tab_recents_model.clone();
+        let Some(ws) = state.workspace.as_ref() else {
+            drop(state);
+            launchpad_model.set_vec(Vec::new());
+            new_tab_model.set_vec(Vec::new());
+            return;
+        };
+        let recents: Vec<(ConnectionId, i64)> = state.session_recents.iter().copied().collect();
+        let new_tab_items = crate::launchpad_query::build_recent_items(
+            &recents,
+            &ws.connections,
+            now,
+            crate::launchpad_query::NEW_TAB_MAX_RECENTS,
+            |id| status_for_saved_connection(&state, id),
+        );
+        let q = state.sessions.launchpad_query.trim();
+        let launchpad_items = if q.is_empty() {
+            crate::launchpad_query::build_recent_items(
+                &recents,
+                &ws.connections,
+                now,
+                crate::launchpad_query::MAX_LAUNCHPAD_RESULTS,
+                |id| status_for_saved_connection(&state, id),
+            )
+        } else {
+            crate::launchpad_query::search_launchpad_connections(
+                &ws.connections,
+                q,
+                crate::launchpad_query::MAX_LAUNCHPAD_RESULTS,
+                |id| status_for_saved_connection(&state, id),
+            )
+        };
+        (
+            launchpad_model,
+            new_tab_model,
+            launchpad_items,
+            new_tab_items,
+        )
+    };
+    let _ = ui;
+    launchpad_model.set_vec(launchpad_items);
+    new_tab_model.set_vec(new_tab_items);
+}
+
+fn open_home_view(ui: &AppWindow, shared: &SharedUiState) {
+    ui.invoke_dismiss_settings_page();
+    ui.set_session_actions_open(false);
+    ui.set_tab_list_open(false);
+    shared.borrow_mut().sessions.launchpad_query.clear();
+    ui.set_launchpad_greeting(crate::launchpad_query::current_greeting().into());
+    ui.set_launchpad_selected(-1);
+    refresh_recents(ui, shared);
+    ui.set_launchpad_open(true);
 }
 
 fn defer_focus_active_session(ui: &AppWindow) {
@@ -3176,8 +3227,9 @@ fn wire_close_confirmation(ui: &AppWindow, shared: &SharedUiState) {
     });
 }
 
-#[cfg(target_arch = "wasm32")]
-fn wire_browser_local_shell(ui: &AppWindow, shared: &SharedUiState) {
+fn wire_new_tab_and_home(ui: &AppWindow, shared: &SharedUiState) {
+    ui.set_new_tab_available(true);
+
     ui.on_new_tab({
         let weak = ui.as_weak();
         let shared = shared.clone();
@@ -3193,16 +3245,38 @@ fn wire_browser_local_shell(ui: &AppWindow, shared: &SharedUiState) {
                         .capabilities
                         .contains(&cm_core::application::Capability::GatewayTerminal)
                 });
-            if !local_available || !gateway_terminal_available {
-                return;
+            if local_available && gateway_terminal_available {
+                open_quick_connect_session(
+                    &ui,
+                    &shared,
+                    cm_core::SessionTarget::GatewayTerminal,
+                    "Local shell".into(),
+                    ConnectionKind::LocalTerminal,
+                );
+            } else {
+                open_home_view(&ui, &shared);
             }
-            open_quick_connect_session(
-                &ui,
-                &shared,
-                cm_core::SessionTarget::GatewayTerminal,
-                "Local shell".into(),
-                ConnectionKind::LocalTerminal,
-            );
+        }
+    });
+
+    ui.on_open_home_tab({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            open_home_view(&ui, &shared);
+        }
+    });
+
+    ui.on_open_new_tab_recent({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |id_text| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(conn_id) = crate::domain_ui_id::parse_connection_id(id_text.as_str()) else {
+                return;
+            };
+            open_saved_connection(&ui, &shared, conn_id, OpenPlacement::NewTab);
         }
     });
 }
@@ -4755,7 +4829,6 @@ fn parse_quick_connect_resolution(value: &str) -> Option<(u16, u16)> {
     ((640..=1920).contains(&width) && (480..=1080).contains(&height)).then_some((width, height))
 }
 
-#[cfg(target_arch = "wasm32")]
 fn open_quick_connect_session(
     ui: &AppWindow,
     shared: &SharedUiState,
@@ -5346,9 +5419,13 @@ fn open_saved_connection(
             placement,
         },
     )
-    .is_none()
-        && !has_active
+    .is_some()
     {
+        shared
+            .borrow_mut()
+            .record_session_recent(id, crate::tree::now_secs());
+        refresh_recents(ui, shared);
+    } else if !has_active {
         ui.set_session_status("error".into());
         ui.set_overlay_connecting(false);
         ui.set_overlay_error(true);
@@ -12532,5 +12609,139 @@ mod tests {
         assert_eq!(shared.borrow().sessions.key_at(0), Some(k2));
         assert_eq!(shared.borrow().sessions.key_at(1), Some(k1));
         assert_eq!(shared.borrow().sessions.key_at(2), Some(k3));
+    }
+
+    #[test]
+    fn browser_new_tab_button_home_toggle_and_session_recents() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        ui.set_launchpad_recents(ModelRc::from(
+            shared.borrow().launchpad_recents_model.clone(),
+        ));
+        ui.set_new_tab_recents(ModelRc::from(shared.borrow().new_tab_recents_model.clone()));
+
+        assert!(ui.get_new_tab_available());
+        // Part B / deferred flags remain false throughout Part A.
+        assert!(!ui.get_pane_split_available());
+        assert!(!ui.get_pane_move_available());
+        assert!(!ui.get_pane_detach_available());
+        assert!(!ui.get_pane_broadcast_available());
+        assert!(!ui.get_qc_save_available());
+        assert!(!ui.get_layouts_available());
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        let mut connections = Vec::new();
+        for idx in 1..=6i64 {
+            connections.push(
+                cm_core::Connection::new(
+                    ConnectionId::new(1000 + idx),
+                    None,
+                    format!("Server {idx}"),
+                    ConnectionKind::Ssh,
+                    cm_core::ConnectionSettings::Ssh(cm_core::SshSettings::new(
+                        format!("srv{idx}.example.com"),
+                        22,
+                        "ops",
+                        cm_core::SshAuthMethod::Password,
+                    )),
+                    None,
+                    idx,
+                    0,
+                    0,
+                )
+                .unwrap(),
+            );
+        }
+        bootstrap.workspace.connections = connections;
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap.clone());
+
+        // Without local-terminal-available, '+' opens Launchpad/Home instead of dead-clicking.
+        ui.set_local_terminal_available(false);
+        ui.set_launchpad_open(false);
+        ui.invoke_new_tab();
+        assert!(ui.get_launchpad_open());
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        // With local-terminal-available + Capability::GatewayTerminal, '+' spawns GatewayTerminal.
+        bootstrap
+            .capabilities
+            .push(cm_core::application::Capability::GatewayTerminal);
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        ui.set_local_terminal_available(true);
+        ui.invoke_new_tab();
+        let (local_req, local_cmd) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("GatewayTerminal open");
+        assert!(matches!(
+            local_cmd,
+            AppCommand::OpenSession {
+                target: SessionTarget::GatewayTerminal,
+                ..
+            }
+        ));
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            local_req,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(970),
+                generation: 1,
+                kind: ConnectionKind::LocalTerminal,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+        assert!(!ui.get_launchpad_open());
+
+        // Opening Home shows Launchpad; re-clicking the already-active tab clears Launchpad.
+        ui.invoke_open_home_tab();
+        assert!(ui.get_launchpad_open());
+        ui.invoke_request_tab_select(0);
+        assert!(!ui.get_launchpad_open());
+
+        // Record 6 saved connection opens -> launchpad-recents holds 6, new-tab-recents caps at top 5.
+        for idx in 1..=6i64 {
+            open_saved_connection(
+                &ui,
+                &shared,
+                ConnectionId::new(1000 + idx),
+                OpenPlacement::NewTab,
+            );
+            let _ = app.0.borrow_mut().take_command();
+        }
+        assert_eq!(ui.get_launchpad_recents().row_count(), 6);
+        assert_eq!(ui.get_new_tab_recents().row_count(), 5);
+        assert_eq!(
+            ui.get_new_tab_recents().row_data(0).unwrap().name.as_str(),
+            "Server 6"
+        );
+        assert_eq!(
+            ui.get_new_tab_recents().row_data(4).unwrap().name.as_str(),
+            "Server 2"
+        );
+
+        // Activating a recent from the '+' context menu opens that exact saved connection.
+        ui.invoke_open_new_tab_recent("1003".into());
+        let (_, recent_cmd) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("open new-tab recent");
+        assert!(matches!(
+            recent_cmd,
+            AppCommand::OpenSession {
+                target: SessionTarget::Saved(id),
+                ..
+            } if id == ConnectionId::new(1003)
+        ));
+        assert_eq!(
+            ui.get_new_tab_recents().row_data(0).unwrap().name.as_str(),
+            "Server 3"
+        );
     }
 }

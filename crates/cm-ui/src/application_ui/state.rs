@@ -1,5 +1,9 @@
 use slint::VecModel;
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+};
 
 use super::PendingUiAction;
 use crate::palette::{PaletteMode, PalettePayload};
@@ -152,6 +156,8 @@ pub(crate) struct UiState {
     pub palette_model: Rc<VecModel<PaletteAction>>,
     pub palette_payloads: Rc<RefCell<Vec<PalettePayload>>>,
     pub launchpad_recents_model: Rc<VecModel<RecentItem>>,
+    pub new_tab_recents_model: Rc<VecModel<RecentItem>>,
+    pub session_recents: VecDeque<(ConnectionId, i64)>,
     pub sessions: super::sessions::SessionUiState,
 }
 
@@ -207,6 +213,8 @@ impl UiState {
             palette_model: Rc::new(VecModel::default()),
             palette_payloads: Rc::new(RefCell::new(Vec::new())),
             launchpad_recents_model: Rc::new(VecModel::default()),
+            new_tab_recents_model: Rc::new(VecModel::default()),
+            session_recents: VecDeque::new(),
             sessions: super::sessions::SessionUiState::new(),
         }
     }
@@ -273,5 +281,12 @@ impl UiState {
             EditorKind::Credential => self.credential_editor,
             EditorKind::CredentialFolder => self.credential_folder_editor,
         }
+    }
+
+    pub(super) fn record_session_recent(&mut self, id: ConnectionId, opened_at: i64) {
+        const MAX_SESSION_RECENTS: usize = 20;
+        self.session_recents.retain(|(existing, _)| *existing != id);
+        self.session_recents.push_front((id, opened_at));
+        self.session_recents.truncate(MAX_SESSION_RECENTS);
     }
 }

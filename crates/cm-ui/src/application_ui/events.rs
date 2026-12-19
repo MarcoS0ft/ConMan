@@ -634,6 +634,7 @@ fn install_bootstrap(
         super::sessions::resample_rdp_surface(ui);
     }
     super::workspace::install_workspace_models(ui, &workspace);
+    super::sessions::refresh_recents(ui, shared);
     super::preferences::install_preferences(ui, &preferences, shared);
     if let Some(observer) = preferences_observer {
         observer(&preferences);
@@ -715,6 +716,7 @@ fn install_workspace(
     }
     super::workspace::install_workspace_models(ui, &value);
     super::sessions::refresh_session_colors(ui, shared);
+    super::sessions::refresh_recents(ui, shared);
     reconcile_committed_editor(ui, shared);
     ui.set_workspace_loading(false);
     ui.set_workspace_refresh_required(false);

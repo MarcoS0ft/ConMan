@@ -16,7 +16,6 @@ use crate::tree::conn_host_kind;
 /// Maximum Launchpad recents / search results displayed at once.
 pub(crate) const MAX_LAUNCHPAD_RESULTS: usize = 10;
 /// Maximum recent connections listed in the "+" button's context menu.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const NEW_TAB_MAX_RECENTS: usize = 5;
 
 /// Default SSH TCP port when omitted from a quick-connect query.
@@ -140,7 +139,6 @@ pub(crate) fn prefill_quick_connect_ssh(ui: &crate::AppWindow, target: &ParsedSs
 /// Format elapsed seconds between two Unix timestamps as `"just now"`,
 /// `"Nm ago"`, `"Nh ago"`, or `"Nd ago"`.
 #[must_use]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn relative_time_secs(now: i64, then: i64) -> String {
     let delta = (now - then).max(0);
     match delta {
@@ -223,7 +221,6 @@ pub(crate) fn search_launchpad_connections(
 /// Resolve `(ConnectionId, opened_at)` recents against the live connection
 /// slice, formatting relative timestamps via [`relative_time_secs`].
 #[must_use]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn build_recent_items(
     recents: &[(ConnectionId, i64)],
     connections: &[Connection],

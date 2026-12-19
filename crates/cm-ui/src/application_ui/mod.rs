@@ -349,6 +349,7 @@ pub fn attach_application_ui(
     window.set_launchpad_recents(ModelRc::from(
         state.borrow().launchpad_recents_model.clone(),
     ));
+    window.set_new_tab_recents(ModelRc::from(state.borrow().new_tab_recents_model.clone()));
     window.set_launchpad_shortcuts(ModelRc::from(Rc::new(VecModel::from(
         crate::shortcuts::home_shortcut_items(),
     ))));
