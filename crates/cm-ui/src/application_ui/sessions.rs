@@ -399,6 +399,13 @@ pub(crate) struct SessionUiState {
     /// their key-down so the matching key-up never leaks to RDP after close.
     suppressed_rdp_shortcut_keys: HashSet<(u8, bool)>,
     terminal_search: TerminalSearchUiState,
+    pane_cells_model: Rc<VecModel<crate::PaneCell>>,
+    pane_dividers_model: Rc<VecModel<crate::PaneDivider>>,
+    pane_models_bound: bool,
+    #[cfg(test)]
+    pane_cells_set_vec_count: usize,
+    #[cfg(test)]
+    pane_cells_set_row_data_count: usize,
 }
 
 impl SessionUiState {
@@ -421,6 +428,13 @@ impl SessionUiState {
             pressed_rdp_keys: HashMap::new(),
             suppressed_rdp_shortcut_keys: HashSet::new(),
             terminal_search: TerminalSearchUiState::default(),
+            pane_cells_model: Rc::new(VecModel::default()),
+            pane_dividers_model: Rc::new(VecModel::default()),
+            pane_models_bound: false,
+            #[cfg(test)]
+            pane_cells_set_vec_count: 0,
+            #[cfg(test)]
+            pane_cells_set_row_data_count: 0,
         }
     }
 }
@@ -487,9 +501,7 @@ pub(super) fn suspend_for_reconnect(ui: &slint::Weak<AppWindow>, shared: &Shared
         // presentation snapshots below. Rebuild from the now-empty SessionView
         // frames so the split slots, identities, and reconnecting chrome stay
         // visible while no stale surface image remains mounted.
-        ui.set_pane_cells(ModelRc::from(Rc::new(
-            VecModel::<crate::PaneCell>::default(),
-        )));
+        clear_browser_pane_cells(&ui, shared);
         rebuild_browser_pane_cells(&ui, shared);
         clear_challenge_ui(&ui);
         ui.set_terminal_search_open(false);
@@ -695,7 +707,7 @@ pub(super) fn reconcile_bootstrap_roster(
         ui.set_overlay_error(status == "error");
         set_rdp_surface_key(ui, key);
     } else if sessions.is_empty() {
-        show_no_session_presentation(ui);
+        show_no_session_presentation(ui, shared);
     } else {
         ui.set_frame(Image::default());
         ui.set_rdp_frame(Image::default());
@@ -784,14 +796,12 @@ pub(super) fn refresh_session_colors(ui: &AppWindow, shared: &SharedUiState) {
     }
 }
 
-fn show_no_session_presentation(ui: &AppWindow) {
+fn show_no_session_presentation(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_frame(Image::default());
     ui.set_rdp_frame(Image::default());
     ui.set_rdp_active(false);
     ui.set_pane_layout(0);
-    ui.set_pane_cells(ModelRc::from(Rc::new(
-        VecModel::<crate::PaneCell>::default(),
-    )));
+    clear_browser_pane_cells(ui, shared);
     ui.set_active_pane(0);
     ui.set_session_status("disconnected".into());
     ui.set_session_identity(SharedString::default());
@@ -970,27 +980,80 @@ fn connection_kind_tag(kind: ConnectionKind) -> &'static str {
     }
 }
 
+fn ensure_pane_models_bound(ui: &AppWindow, shared: &SharedUiState) {
+    let models = {
+        let mut state = shared.borrow_mut();
+        if state.sessions.pane_models_bound {
+            return;
+        }
+        state.sessions.pane_models_bound = true;
+        (
+            state.sessions.pane_cells_model.clone(),
+            state.sessions.pane_dividers_model.clone(),
+        )
+    };
+    ui.set_pane_cells(ModelRc::from(models.0));
+    ui.set_pane_dividers(ModelRc::from(models.1));
+}
+
+fn clear_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
+    ensure_pane_models_bound(ui, shared);
+    let (cells_model, dividers_model) = {
+        let state = shared.borrow();
+        (
+            state.sessions.pane_cells_model.clone(),
+            state.sessions.pane_dividers_model.clone(),
+        )
+    };
+    if cells_model.row_count() > 0 {
+        cells_model.set_vec(Vec::new());
+        #[cfg(test)]
+        {
+            shared.borrow_mut().sessions.pane_cells_set_vec_count += 1;
+        }
+    }
+    if dividers_model.row_count() > 0 {
+        dividers_model.set_vec(Vec::new());
+    }
+}
+
 fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
+    sync_browser_pane_cells(ui, shared, true);
+}
+
+fn sync_browser_pane_cells_in_place(ui: &AppWindow, shared: &SharedUiState) {
+    sync_browser_pane_cells(ui, shared, false);
+}
+
+fn sync_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState, force_rebuild: bool) {
+    ensure_pane_models_bound(ui, shared);
     let model = {
         let state = shared.borrow();
+        let cells_model = state.sessions.pane_cells_model.clone();
+        let dividers_model = state.sessions.pane_dividers_model.clone();
         let Some(group_id) = usize::try_from(ui.get_active_tab())
             .ok()
             .and_then(|index| state.sessions.tab_order.get(index))
             .copied()
         else {
-            ui.set_pane_dividers(ModelRc::from(Rc::new(
-                VecModel::<crate::PaneDivider>::default(),
-            )));
+            drop(state);
+            clear_browser_pane_cells(ui, shared);
             return;
         };
         let Some(group) = state.sessions.pane_groups.get(&group_id) else {
-            ui.set_pane_dividers(ModelRc::from(Rc::new(
-                VecModel::<crate::PaneDivider>::default(),
-            )));
+            drop(state);
+            clear_browser_pane_cells(ui, shared);
             return;
         };
         if group.panes.len() < 2 {
-            (Vec::new(), Vec::new(), 0, group.focused)
+            (
+                cells_model,
+                dividers_model,
+                Vec::new(),
+                Vec::new(),
+                0,
+                group.focused,
+            )
         } else {
             let horizontal = group.split_axis != Some(SplitAxis::Vertical);
             let ratio = group.split_ratio.clamp(0.15, 0.85);
@@ -1005,12 +1068,10 @@ fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
                     } else {
                         (ratio, 0.0, 1.0 - ratio, 1.0)
                     }
+                } else if index == 0 {
+                    (0.0, 0.0, 1.0, ratio)
                 } else {
-                    if index == 0 {
-                        (0.0, 0.0, 1.0, ratio)
-                    } else {
-                        (0.0, ratio, 1.0, 1.0 - ratio)
-                    }
+                    (0.0, ratio, 1.0, 1.0 - ratio)
                 };
                 let frame = if view.kind == ConnectionKind::Rdp {
                     view.rdp_frame
@@ -1061,6 +1122,8 @@ fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
                 ratio,
             };
             (
+                cells_model,
+                dividers_model,
                 cells,
                 vec![divider],
                 if horizontal { 1 } else { 2 },
@@ -1068,11 +1131,73 @@ fn rebuild_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState) {
             )
         }
     };
-    let (cells, dividers, layout, focused) = model;
-    ui.set_pane_layout(layout);
-    ui.set_active_pane(focused as i32);
-    ui.set_pane_cells(ModelRc::from(Rc::new(VecModel::from(cells))));
-    ui.set_pane_dividers(ModelRc::from(Rc::new(VecModel::from(dividers))));
+    let (cells_model, dividers_model, cells, dividers, layout, focused) = model;
+    let layout_changed = ui.get_pane_layout() != layout;
+    if layout_changed {
+        ui.set_pane_layout(layout);
+    }
+    let focused_i32 = focused as i32;
+    if ui.get_active_pane() != focused_i32 {
+        ui.set_active_pane(focused_i32);
+    }
+    if cells.is_empty() {
+        if cells_model.row_count() > 0 {
+            cells_model.set_vec(Vec::new());
+            #[cfg(test)]
+            {
+                shared.borrow_mut().sessions.pane_cells_set_vec_count += 1;
+            }
+        }
+        if dividers_model.row_count() > 0 {
+            dividers_model.set_vec(Vec::new());
+        }
+    } else {
+        let same_topology_and_geometry = !force_rebuild
+            && !layout_changed
+            && cells_model.row_count() == cells.len()
+            && dividers_model.row_count() == dividers.len()
+            && cells.iter().enumerate().all(|(row, cell)| {
+                cells_model.row_data(row).is_some_and(|existing| {
+                    existing.pane == cell.pane
+                        && existing.session_id == cell.session_id
+                        && existing.session_generation == cell.session_generation
+                        && existing.is_rdp == cell.is_rdp
+                        && existing.x == cell.x
+                        && existing.y == cell.y
+                        && existing.w == cell.w
+                        && existing.h == cell.h
+                })
+            })
+            && dividers.iter().enumerate().all(|(row, divider)| {
+                dividers_model.row_data(row).is_some_and(|existing| {
+                    existing.split == divider.split
+                        && existing.is_vertical == divider.is_vertical
+                        && existing.x == divider.x
+                        && existing.y == divider.y
+                        && existing.extent == divider.extent
+                        && existing.axis_extent == divider.axis_extent
+                        && existing.ratio == divider.ratio
+                })
+            });
+        if same_topology_and_geometry {
+            for (row, cell) in cells.into_iter().enumerate() {
+                if cells_model.row_data(row).as_ref() != Some(&cell) {
+                    cells_model.set_row_data(row, cell);
+                    #[cfg(test)]
+                    {
+                        shared.borrow_mut().sessions.pane_cells_set_row_data_count += 1;
+                    }
+                }
+            }
+        } else {
+            dividers_model.set_vec(dividers);
+            cells_model.set_vec(cells);
+            #[cfg(test)]
+            {
+                shared.borrow_mut().sessions.pane_cells_set_vec_count += 1;
+            }
+        }
+    }
     if layout != 0 {
         ui.set_frame(Image::default());
         ui.set_rdp_frame(Image::default());
@@ -1355,7 +1480,7 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
         activate_pending_challenge(ui, shared, next_key);
         ui.invoke_focus_active_session();
     } else if was_active {
-        show_no_session_presentation(ui);
+        show_no_session_presentation(ui, shared);
     } else if let Some(active_index) = current_key(shared).and_then(|key| tab_index(shared, key)) {
         ui.set_active_tab(active_index as i32);
     }
@@ -1583,9 +1708,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_terminal_background(TerminalTheme::dark().bg_brush());
     let tabs = Rc::new(VecModel::<TabItem>::default());
     ui.set_tabs(ModelRc::from(tabs));
-    ui.set_pane_cells(ModelRc::from(Rc::new(
-        VecModel::<crate::PaneCell>::default(),
-    )));
+    ensure_pane_models_bound(ui, shared);
     ui.set_active_tab(0);
     ui.set_qc_browser_password_only(cfg!(target_arch = "wasm32"));
     wire_quick_connect_opener(ui);
@@ -1771,7 +1894,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                     repaint_terminal_frame(&ui, &shared, incoming);
                 }
             }
-            rebuild_browser_pane_cells(&ui, &shared);
+            sync_browser_pane_cells_in_place(&ui, &shared);
         }
     });
 
@@ -4528,7 +4651,7 @@ fn publish_frame(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, frame:
     if current_key(shared) == Some(key) {
         ui.set_frame(image);
     }
-    rebuild_browser_pane_cells(ui, shared);
+    sync_browser_pane_cells_in_place(ui, shared);
     drop(previous);
 }
 
@@ -4676,7 +4799,7 @@ fn present_terminal_surface(
     if rendered.3 {
         ui.set_frame(rendered.0);
     }
-    rebuild_browser_pane_cells(ui, shared);
+    sync_browser_pane_cells_in_place(ui, shared);
     drop(rendered.1);
     if let Some(old_snapshot) = rendered.2 {
         shared.borrow().terminal_presentation_observer.retired(
@@ -4798,7 +4921,7 @@ fn present_rdp_frame(
         ui.set_rdp_frame(image);
         ui.set_rdp_active(true);
     }
-    rebuild_browser_pane_cells(ui, shared);
+    sync_browser_pane_cells_in_place(ui, shared);
     if let Some(previous) = previous {
         let RdpPresentedFrame { source, rendered } = previous;
         drop(rendered);
@@ -5565,6 +5688,7 @@ pub(super) fn handle_notification(
                 );
             }
             drop(state);
+            sync_browser_pane_cells_in_place(ui, shared);
             refresh_session_actions(ui, shared);
             true
         }
@@ -11062,5 +11186,152 @@ mod tests {
             ui.get_pane_cells().row_data(1).unwrap().color_label,
             blue_idx
         );
+    }
+
+    #[test]
+    fn browser_split_frame_updates_use_set_row_data_without_replacing_model() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+        let first = open_test_ssh_session(&ui, &app, &shared, SessionId(911), 1);
+
+        let cells_ptr = |model: &ModelRc<crate::PaneCell>| -> *const VecModel<crate::PaneCell> {
+            model
+                .as_any()
+                .downcast_ref::<VecModel<crate::PaneCell>>()
+                .expect("pane-cells backed by VecModel") as *const _
+        };
+        let dividers_ptr =
+            |model: &ModelRc<crate::PaneDivider>| -> *const VecModel<crate::PaneDivider> {
+                model
+                    .as_any()
+                    .downcast_ref::<VecModel<crate::PaneDivider>>()
+                    .expect("pane-dividers backed by VecModel") as *const _
+            };
+
+        let initial_cells_ptr = cells_ptr(&ui.get_pane_cells());
+        let initial_dividers_ptr = dividers_ptr(&ui.get_pane_dividers());
+
+        ui.invoke_connect_in_split_row("421".into());
+        let (open_request, _) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("split open request");
+        let second = SessionKey {
+            id: SessionId(912),
+            generation: 2,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            open_request,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: second.id,
+                generation: second.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connecting,
+                saved_connection_id: None,
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+        assert_eq!(ui.get_pane_cells().row_count(), 2);
+        assert_eq!(
+            cells_ptr(&ui.get_pane_cells()),
+            initial_cells_ptr,
+            "pane-cells ModelRc must stay bound to the persistent VecModel across split open"
+        );
+        assert_eq!(
+            dividers_ptr(&ui.get_pane_dividers()),
+            initial_dividers_ptr,
+            "pane-dividers ModelRc must stay bound to the persistent VecModel across split open"
+        );
+
+        let set_vec_after_open = shared.borrow().sessions.pane_cells_set_vec_count;
+        let set_row_before_ticks = shared.borrow().sessions.pane_cells_set_row_data_count;
+
+        // Frame + scrollback tick on pane 1 must use set_row_data without set_vec.
+        let mut snap = snapshot("X");
+        Arc::make_mut(&mut snap).scrollback_len = 42;
+        Arc::make_mut(&mut snap).scroll_offset = 7;
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: second.id,
+                session_generation: second.generation,
+                surface: snap,
+            },
+        );
+        assert_eq!(
+            shared.borrow().sessions.pane_cells_set_vec_count,
+            set_vec_after_open,
+            "terminal frame tick must not call set_vec"
+        );
+        assert!(
+            shared.borrow().sessions.pane_cells_set_row_data_count > set_row_before_ticks,
+            "terminal frame tick must update live PaneCell row via set_row_data"
+        );
+        let row1 = ui.get_pane_cells().row_data(1).unwrap();
+        assert_eq!(row1.scrollback_len, 42);
+        assert_eq!(row1.scroll_offset, 7);
+        assert!(row1.scroll_rev > 0);
+
+        // Status change tick on pane 1 must also use set_row_data without set_vec.
+        let set_row_before_status = shared.borrow().sessions.pane_cells_set_row_data_count;
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::SessionChanged {
+                session_id: second.id,
+                session_generation: second.generation,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+            },
+        );
+        assert_eq!(
+            shared.borrow().sessions.pane_cells_set_vec_count,
+            set_vec_after_open,
+            "status tick must not call set_vec"
+        );
+        assert!(
+            shared.borrow().sessions.pane_cells_set_row_data_count > set_row_before_status,
+            "status tick must update live PaneCell row via set_row_data"
+        );
+        assert_eq!(
+            ui.get_pane_cells().row_data(1).unwrap().status.as_str(),
+            "connected"
+        );
+
+        // Frame tick on unfocused pane 0 also uses set_row_data without set_vec.
+        let set_row_before_pane0 = shared.borrow().sessions.pane_cells_set_row_data_count;
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::TerminalSurface {
+                session_id: first.id,
+                session_generation: first.generation,
+                surface: snapshot("Y"),
+            },
+        );
+        assert_eq!(
+            shared.borrow().sessions.pane_cells_set_vec_count,
+            set_vec_after_open,
+            "unfocused pane frame tick must not call set_vec"
+        );
+        assert!(shared.borrow().sessions.pane_cells_set_row_data_count > set_row_before_pane0);
+
+        // Geometry change (divider move) calls set_vec on the same persistent VecModel.
+        ui.invoke_pane_divider_moved(0, 0.35);
+        assert!(
+            shared.borrow().sessions.pane_cells_set_vec_count > set_vec_after_open,
+            "geometry change must rebuild via set_vec"
+        );
+        assert_eq!(
+            cells_ptr(&ui.get_pane_cells()),
+            initial_cells_ptr,
+            "pane-cells ModelRc must still never be replaced after divider move"
+        );
+        assert!((ui.get_pane_cells().row_data(0).unwrap().w - 0.35).abs() < 1e-4);
     }
 }
