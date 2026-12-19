@@ -560,20 +560,9 @@ impl ClipboardSourceLease {
     }
 }
 
-/// Maximum character count accepted for a session-local custom tab title.
-pub(super) const MAX_CUSTOM_TAB_TITLE_LEN: usize = 64;
-
-/// Normalize a user-supplied custom tab title: trim surrounding whitespace,
-/// clamp to [`MAX_CUSTOM_TAB_TITLE_LEN`] Unicode scalar values, and return
-/// `None` when empty so the automatic title is restored.
-pub(super) fn normalize_custom_tab_title(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.chars().take(MAX_CUSTOM_TAB_TITLE_LEN).collect())
-    }
-}
+#[cfg(test)]
+pub(super) use crate::MAX_CUSTOM_TAB_TITLE_LEN;
+pub(super) use crate::normalize_custom_tab_title;
 
 struct Tab {
     /// Per-pane state indexed by `PaneGroup` leaf id; never empty.

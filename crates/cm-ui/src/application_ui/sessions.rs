@@ -119,6 +119,7 @@ struct SessionPaneGroup {
     panes: Vec<SessionKey>,
     pane_group: PaneGroup,
     zoomed_pane: Option<usize>,
+    custom_title: Option<String>,
 }
 
 impl SessionPaneGroup {
@@ -128,7 +129,18 @@ impl SessionPaneGroup {
             panes: vec![key],
             pane_group: PaneGroup::single(),
             zoomed_pane: None,
+            custom_title: None,
         }
+    }
+
+    fn effective_title(&self, sessions: &SessionUiState) -> String {
+        if let Some(custom) = self.custom_title.as_deref() {
+            return custom.to_owned();
+        }
+        self.focused_key()
+            .and_then(|key| sessions.view(key))
+            .map(|view| view.title.clone())
+            .unwrap_or_default()
     }
 
     fn focused(&self) -> usize {
@@ -437,6 +449,19 @@ struct TerminalSearchUiState {
     retry_enabled: bool,
 }
 
+const CLOSE_MODAL_KEY_ESCAPE: i32 = 1;
+const CLOSE_MODAL_KEY_TAB_FORWARD: i32 = 2;
+const CLOSE_MODAL_KEY_TAB_BACKWARD: i32 = 3;
+const CLOSE_MODAL_KEY_ACTIVATE: i32 = 4;
+const CLOSE_MODAL_CONTROL_COUNT: i32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BrowserCloseIntent {
+    Tab(TabGroupId),
+    Tabs(Vec<TabGroupId>),
+    Pane { group: TabGroupId, key: SessionKey },
+}
+
 pub(crate) struct SessionUiState {
     /// The active view stays in `current` so the input/render paths have one
     /// explicit authority. Inactive views are retained by exact generation.
@@ -445,6 +470,10 @@ pub(crate) struct SessionUiState {
     tab_order: Vec<TabGroupId>,
     pane_groups: HashMap<TabGroupId, SessionPaneGroup>,
     next_group_id: u64,
+    pending_rename_group: Option<TabGroupId>,
+    pending_close: Option<BrowserCloseIntent>,
+    close_modal_global_keys: HashSet<String>,
+    close_modal_rdp_keys: HashSet<(String, i32)>,
     challenge: Option<ChallengeState>,
     pending_challenges: HashMap<SessionKey, ChallengeState>,
     early_status: HashMap<SessionKey, cm_core::application::ApplicationSessionStatus>,
@@ -478,6 +507,10 @@ impl SessionUiState {
             tab_order: Vec::new(),
             pane_groups: HashMap::new(),
             next_group_id: 0,
+            pending_rename_group: None,
+            pending_close: None,
+            close_modal_global_keys: HashSet::new(),
+            close_modal_rdp_keys: HashSet::new(),
             challenge: None,
             pending_challenges: HashMap::new(),
             early_status: HashMap::new(),
@@ -725,7 +758,7 @@ pub(super) fn reconcile_bootstrap_roster(
                 let key = group.focused_key()?;
                 let view = state.sessions.view(key)?;
                 Some(TabItem {
-                    title: view.title.clone().into(),
+                    title: group.effective_title(&state.sessions).into(),
                     id: group.row_id,
                     status: view.status.clone().into(),
                     image: Image::default(),
@@ -1595,16 +1628,20 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
             if let Some(row) = rows.iter_mut().find(|row| row.id == row_id) {
                 row.pane_count = count as i32;
                 let state = shared.borrow();
-                if let Some(color) = state
+                if let Some(group) = state
                     .sessions
                     .pane_groups
                     .values()
                     .find(|g| g.row_id == row_id)
-                    .and_then(|g| g.focused_key())
-                    .and_then(|key| state.sessions.view(key))
-                    .map(|view| session_color_label(&state, view))
                 {
-                    row.color_label = color;
+                    row.title = group.effective_title(&state.sessions).into();
+                    if let Some(color) = group
+                        .focused_key()
+                        .and_then(|key| state.sessions.view(key))
+                        .map(|view| session_color_label(&state, view))
+                    {
+                        row.color_label = color;
+                    }
                 }
             }
             ui.set_active_pane(focused as i32);
@@ -1874,10 +1911,13 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_tabs(ModelRc::from(tabs));
     ensure_pane_models_bound(ui, shared);
     ui.set_active_tab(0);
+    ui.set_tab_management_available(true);
     ui.set_qc_browser_password_only(cfg!(target_arch = "wasm32"));
     wire_quick_connect_opener(ui);
     wire_launchpad_submitted(ui);
     wire_launchpad_search(ui, shared);
+    wire_tab_management(ui, shared);
+    wire_close_confirmation(ui, shared);
     #[cfg(target_arch = "wasm32")]
     wire_browser_quick_connect(ui, shared);
     #[cfg(target_arch = "wasm32")]
@@ -1989,24 +2029,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             let Some(index) = usize::try_from(index).ok() else {
                 return;
             };
-            if ui.get_tabs().row_data(index).is_none() {
-                return;
-            }
-            let keys = {
-                let state = shared.borrow();
-                let Some(group_id) = state.sessions.tab_order.get(index) else {
-                    return;
-                };
-                state
-                    .sessions
-                    .pane_groups
-                    .get(group_id)
-                    .map(|group| group.panes.clone())
-                    .unwrap_or_default()
-            };
-            for key in keys {
-                request_close_session(&ui, &shared, key);
-            }
+            request_browser_tab_close(&ui, &shared, index);
         }
     });
 
@@ -2057,6 +2080,24 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 }
             }
             refresh_session_colors(&ui, &shared);
+            if let Some(tab_index) = index {
+                let title = {
+                    let state = shared.borrow();
+                    state
+                        .sessions
+                        .tab_order
+                        .get(tab_index)
+                        .and_then(|group_id| state.sessions.pane_groups.get(group_id))
+                        .map(|group| group.effective_title(&state.sessions))
+                };
+                if let Some(title) = title
+                    && let Some(mut row) = ui.get_tabs().row_data(tab_index)
+                    && row.title.as_str() != title
+                {
+                    row.title = title.into();
+                    ui.get_tabs().set_row_data(tab_index, row);
+                }
+            }
             if previous_key != final_key {
                 if let Some(outgoing) = previous_key {
                     repaint_terminal_frame(&ui, &shared, outgoing);
@@ -2130,18 +2171,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             let Ok(pane) = usize::try_from(pane) else {
                 return;
             };
-            let key = {
-                let state = shared.borrow();
-                usize::try_from(ui.get_active_tab())
-                    .ok()
-                    .and_then(|index| state.sessions.tab_order.get(index))
-                    .and_then(|group_id| state.sessions.pane_groups.get(group_id))
-                    .and_then(|group| group.panes.get(pane))
-                    .copied()
-            };
-            if let Some(key) = key {
-                request_close_session(&ui, &shared, key);
-            }
+            request_browser_pane_close(&ui, &shared, pane);
         }
     });
 
@@ -2241,6 +2271,12 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 if special == 4 {
                     ui.set_session_actions_open(false);
                     ui.set_tab_list_open(false);
+                }
+                return;
+            }
+            if ui.get_close_confirm_open() {
+                if special == 4 {
+                    ui.invoke_close_confirm_cancel();
                 }
                 return;
             }
@@ -2595,6 +2631,547 @@ fn wire_launchpad_search(ui: &AppWindow, shared: &SharedUiState) {
             };
             let Some(conn_id) = conn_id else { return };
             open_saved_connection(&ui, &shared, conn_id, OpenPlacement::NewTab);
+        }
+    });
+}
+
+fn defer_focus_active_session(ui: &AppWindow) {
+    let weak = ui.as_weak();
+    slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+        if let Some(ui) = weak.upgrade()
+            && !ui.get_settings_page_open()
+            && !ui.get_launchpad_open()
+            && !ui.get_blocking_modal_open()
+        {
+            ui.invoke_focus_active_session();
+        }
+    });
+}
+
+fn wire_tab_management(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_defer_tab_select({
+        let weak = ui.as_weak();
+        move |idx| {
+            let weak = weak.clone();
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.invoke_request_tab_select(idx);
+                }
+            });
+        }
+    });
+
+    ui.on_move_tab({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |from, to| {
+            let Some(ui) = weak.upgrade() else { return };
+            let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+                return;
+            };
+            if from == to {
+                return;
+            }
+            let tabs_model = ui.get_tabs();
+            let row_count = tabs_model.row_count();
+            if from >= row_count || to >= row_count {
+                return;
+            }
+            let new_active = {
+                let mut state = shared.borrow_mut();
+                if state.sessions.tab_order.len() != row_count {
+                    return;
+                }
+                let active_group = usize::try_from(ui.get_active_tab())
+                    .ok()
+                    .and_then(|idx| state.sessions.tab_order.get(idx))
+                    .copied();
+                let moved = state.sessions.tab_order.remove(from);
+                state.sessions.tab_order.insert(to, moved);
+                active_group.and_then(|gid| {
+                    state
+                        .sessions
+                        .tab_order
+                        .iter()
+                        .position(|candidate| *candidate == gid)
+                })
+            };
+            let mut rows: Vec<_> = tabs_model.iter().collect();
+            let row = rows.remove(from);
+            rows.insert(to, row);
+            ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(rows))));
+            if let Some(active) = new_active {
+                ui.set_active_tab(active as i32);
+            }
+        }
+    });
+
+    ui.on_open_tab_rename({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(idx) = usize::try_from(idx) else {
+                return;
+            };
+            let initial = {
+                let mut state = shared.borrow_mut();
+                let Some(group_id) = state.sessions.tab_order.get(idx).copied() else {
+                    return;
+                };
+                let Some(group) = state.sessions.pane_groups.get(&group_id) else {
+                    return;
+                };
+                let title = group.effective_title(&state.sessions);
+                state.sessions.pending_rename_group = Some(group_id);
+                title
+            };
+            ui.set_tab_list_open(false);
+            ui.set_session_actions_open(false);
+            ui.set_tab_rename_text(SharedString::from(initial));
+            ui.set_tab_rename_open(true);
+            ui.set_tab_rename_open_revision(ui.get_tab_rename_open_revision().wrapping_add(1));
+        }
+    });
+
+    ui.on_commit_tab_rename({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |raw| {
+            let Some(ui) = weak.upgrade() else { return };
+            let updated = {
+                let mut state = shared.borrow_mut();
+                let Some(group_id) = state.sessions.pending_rename_group.take() else {
+                    ui.set_tab_rename_open(false);
+                    return;
+                };
+                let tab_idx = state
+                    .sessions
+                    .tab_order
+                    .iter()
+                    .position(|candidate| *candidate == group_id);
+                let normalized = crate::normalize_custom_tab_title(raw.as_str());
+                if let Some(group) = state.sessions.pane_groups.get_mut(&group_id) {
+                    group.custom_title = normalized;
+                }
+                tab_idx.and_then(|idx| {
+                    state
+                        .sessions
+                        .pane_groups
+                        .get(&group_id)
+                        .map(|group| (idx, group.effective_title(&state.sessions)))
+                })
+            };
+            ui.set_tab_rename_open(false);
+            if let Some((idx, title)) = updated
+                && let Some(mut row) = ui.get_tabs().row_data(idx)
+            {
+                row.title = SharedString::from(title);
+                ui.get_tabs().set_row_data(idx, row);
+            }
+            defer_focus_active_session(&ui);
+        }
+    });
+
+    ui.on_cancel_tab_rename({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move || {
+            shared.borrow_mut().sessions.pending_rename_group = None;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_tab_rename_open(false);
+                defer_focus_active_session(&ui);
+            }
+        }
+    });
+
+    ui.on_tab_close_others({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |anchor_idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(anchor_idx) = usize::try_from(anchor_idx) else {
+                return;
+            };
+            let targets: Vec<TabGroupId> = {
+                let state = shared.borrow();
+                if anchor_idx >= state.sessions.tab_order.len() {
+                    return;
+                }
+                state
+                    .sessions
+                    .tab_order
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| *idx != anchor_idx)
+                    .map(|(_, &group_id)| group_id)
+                    .collect()
+            };
+            request_browser_close_groups(&ui, &shared, targets);
+        }
+    });
+
+    ui.on_tab_close_right({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |anchor_idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(anchor_idx) = usize::try_from(anchor_idx) else {
+                return;
+            };
+            let targets: Vec<TabGroupId> = {
+                let state = shared.borrow();
+                if anchor_idx >= state.sessions.tab_order.len() {
+                    return;
+                }
+                state
+                    .sessions
+                    .tab_order
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| *idx > anchor_idx)
+                    .map(|(_, &group_id)| group_id)
+                    .collect()
+            };
+            request_browser_close_groups(&ui, &shared, targets);
+        }
+    });
+}
+
+fn is_session_active_for_close(view: &SessionView) -> bool {
+    matches!(
+        view.status.as_str(),
+        "connecting" | "connected" | "reconnecting"
+    )
+}
+
+fn plural_connections(count: usize) -> &'static str {
+    if count == 1 {
+        "connection"
+    } else {
+        "connections"
+    }
+}
+
+fn plural_shells(count: usize) -> &'static str {
+    if count == 1 { "shell" } else { "shells" }
+}
+
+fn refresh_close_confirm_key_guard(sessions: &SessionUiState, ui: &AppWindow) {
+    ui.set_close_confirm_key_guard_active(
+        !sessions.close_modal_global_keys.is_empty() || !sessions.close_modal_rdp_keys.is_empty(),
+    );
+}
+
+fn show_browser_close_confirmation(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    intent: BrowserCloseIntent,
+    title: &str,
+    message: String,
+    action_label: &str,
+) {
+    {
+        let mut state = shared.borrow_mut();
+        if state.sessions.pending_close.is_some() {
+            return;
+        }
+        state.sessions.pending_close = Some(intent);
+    }
+    ui.set_close_confirm_title(title.into());
+    ui.set_close_confirm_message(message.into());
+    ui.set_close_confirm_action_label(action_label.into());
+    ui.set_close_confirm_dont_ask(false);
+    ui.set_close_confirm_allow_dont_ask(true);
+    ui.invoke_rdp_release_keys();
+    ui.set_close_confirm_focus_index(-1);
+    ui.set_close_confirm_open(true);
+    ui.set_close_confirm_focus_index(1);
+}
+
+fn close_group_sessions_now(ui: &AppWindow, shared: &SharedUiState, group_ids: &[TabGroupId]) {
+    let keys: Vec<SessionKey> = {
+        let state = shared.borrow();
+        group_ids
+            .iter()
+            .filter_map(|group_id| state.sessions.pane_groups.get(group_id))
+            .flat_map(|group| group.panes.iter().copied())
+            .collect()
+    };
+    for key in keys {
+        request_close_session(ui, shared, key);
+    }
+}
+
+fn request_browser_tab_close(ui: &AppWindow, shared: &SharedUiState, index: usize) {
+    if ui.get_tabs().row_data(index).is_none() {
+        return;
+    }
+    let info = {
+        let state = shared.borrow();
+        let Some(&group_id) = state.sessions.tab_order.get(index) else {
+            return;
+        };
+        let Some(group) = state.sessions.pane_groups.get(&group_id) else {
+            return;
+        };
+        let active_count = group
+            .panes
+            .iter()
+            .filter_map(|&key| state.sessions.view(key))
+            .filter(|view| is_session_active_for_close(view))
+            .count();
+        let all_local = !group.panes.is_empty()
+            && group.panes.iter().all(|&key| {
+                state
+                    .sessions
+                    .view(key)
+                    .is_some_and(|view| view.kind == ConnectionKind::LocalTerminal)
+            });
+        (group_id, active_count, all_local)
+    };
+    let (group_id, active_count, all_local) = info;
+    if active_count == 0 || !ui.get_settings_confirm_close_active_tab() {
+        close_group_sessions_now(ui, shared, &[group_id]);
+        return;
+    }
+    let label = ui
+        .get_tabs()
+        .row_data(index)
+        .map(|row| row.title.to_string())
+        .unwrap_or_else(|| "this tab".to_owned());
+    let message = if all_local {
+        format!(
+            "\"{label}\" has {active_count} running {}. Closing the tab will terminate {}.",
+            plural_shells(active_count),
+            if active_count == 1 { "it" } else { "them" }
+        )
+    } else {
+        format!(
+            "\"{label}\" has {active_count} active {}. Closing the tab will disconnect {}.",
+            plural_connections(active_count),
+            if active_count == 1 { "it" } else { "them" }
+        )
+    };
+    show_browser_close_confirmation(
+        ui,
+        shared,
+        BrowserCloseIntent::Tab(group_id),
+        "Close active connection?",
+        message,
+        "Close tab",
+    );
+}
+
+fn request_browser_close_groups(ui: &AppWindow, shared: &SharedUiState, targets: Vec<TabGroupId>) {
+    if targets.is_empty() {
+        return;
+    }
+    let (tab_count, active_count) = {
+        let state = shared.borrow();
+        let mut tabs = 0usize;
+        let mut active = 0usize;
+        for group_id in &targets {
+            if let Some(group) = state.sessions.pane_groups.get(group_id) {
+                tabs += 1;
+                active += group
+                    .panes
+                    .iter()
+                    .filter_map(|&key| state.sessions.view(key))
+                    .filter(|view| is_session_active_for_close(view))
+                    .count();
+            }
+        }
+        (tabs, active)
+    };
+    if tab_count == 0 {
+        return;
+    }
+    if active_count == 0 || !ui.get_settings_confirm_close_active_tab() {
+        close_group_sessions_now(ui, shared, &targets);
+        return;
+    }
+    let title = if tab_count == 1 {
+        "Close 1 tab?".to_owned()
+    } else {
+        format!("Close {tab_count} tabs?")
+    };
+    let message = format!(
+        "{active_count} active {} will be disconnected.",
+        plural_connections(active_count)
+    );
+    let action_label = if tab_count == 1 {
+        "Close tab"
+    } else {
+        "Close tabs"
+    };
+    show_browser_close_confirmation(
+        ui,
+        shared,
+        BrowserCloseIntent::Tabs(targets),
+        &title,
+        message,
+        action_label,
+    );
+}
+
+fn request_browser_pane_close(ui: &AppWindow, shared: &SharedUiState, pane: usize) {
+    let info = {
+        let state = shared.borrow();
+        let Some(tab_idx) = usize::try_from(ui.get_active_tab()).ok() else {
+            return;
+        };
+        let Some(&group_id) = state.sessions.tab_order.get(tab_idx) else {
+            return;
+        };
+        let Some(group) = state.sessions.pane_groups.get(&group_id) else {
+            return;
+        };
+        if group.panes.len() <= 1 {
+            drop(state);
+            request_browser_tab_close(ui, shared, tab_idx);
+            return;
+        }
+        let Some(&key) = group.panes.get(pane) else {
+            return;
+        };
+        let Some(view) = state.sessions.view(key) else {
+            return;
+        };
+        (
+            group_id,
+            key,
+            is_session_active_for_close(view),
+            view.kind == ConnectionKind::LocalTerminal,
+            view.title.clone(),
+        )
+    };
+    let (group_id, key, active, is_local, pane_title) = info;
+    if !active || !ui.get_settings_confirm_close_active_tab() {
+        request_close_session(ui, shared, key);
+        return;
+    }
+    let message = if is_local {
+        format!("The shell in \"{pane_title}\" will be terminated.")
+    } else {
+        format!("\"{pane_title}\" will be disconnected.")
+    };
+    show_browser_close_confirmation(
+        ui,
+        shared,
+        BrowserCloseIntent::Pane {
+            group: group_id,
+            key,
+        },
+        "Close this pane?",
+        message,
+        "Close pane",
+    );
+}
+
+fn wire_close_confirmation(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_close_confirm_key_down({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |text, command| {
+            let Some(ui) = weak.upgrade() else { return };
+            let modal_open = ui.get_close_confirm_open();
+            {
+                let mut state = shared.borrow_mut();
+                state
+                    .sessions
+                    .close_modal_global_keys
+                    .insert(text.to_string());
+                refresh_close_confirm_key_guard(&state.sessions, &ui);
+            }
+            if !modal_open {
+                return;
+            }
+            match command {
+                CLOSE_MODAL_KEY_ESCAPE => ui.invoke_close_confirm_cancel(),
+                CLOSE_MODAL_KEY_TAB_FORWARD | CLOSE_MODAL_KEY_TAB_BACKWARD => {
+                    let current = ui.get_close_confirm_focus_index();
+                    let next = if ui.get_close_confirm_allow_dont_ask() {
+                        let delta = if command == CLOSE_MODAL_KEY_TAB_FORWARD {
+                            1
+                        } else {
+                            -1
+                        };
+                        (current + delta).rem_euclid(CLOSE_MODAL_CONTROL_COUNT)
+                    } else if current == 1 {
+                        2
+                    } else {
+                        1
+                    };
+                    ui.set_close_confirm_focus_index(next);
+                }
+                CLOSE_MODAL_KEY_ACTIVATE => match ui.get_close_confirm_focus_index() {
+                    0 if ui.get_close_confirm_allow_dont_ask() => {
+                        ui.set_close_confirm_dont_ask(!ui.get_close_confirm_dont_ask());
+                    }
+                    1 => ui.invoke_close_confirm_cancel(),
+                    2 => ui.invoke_close_confirm_accept(),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    });
+
+    ui.on_close_confirm_key_up({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |text| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = shared.borrow_mut();
+            state.sessions.close_modal_global_keys.remove(text.as_str());
+            refresh_close_confirm_key_guard(&state.sessions, &ui);
+        }
+    });
+
+    ui.on_close_confirm_cancel({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move || {
+            shared.borrow_mut().sessions.pending_close = None;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_close_confirm_dont_ask(false);
+                ui.set_close_confirm_open(false);
+            }
+        }
+    });
+
+    ui.on_close_confirm_accept({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let intent = shared.borrow_mut().sessions.pending_close.take();
+            ui.set_close_confirm_open(false);
+            let Some(intent) = intent else { return };
+            if ui.get_close_confirm_allow_dont_ask() && ui.get_close_confirm_dont_ask() {
+                ui.set_settings_confirm_close_active_tab(false);
+                super::preferences::queue_preferences(&ui, &shared);
+            }
+            match intent {
+                BrowserCloseIntent::Tab(group_id) => {
+                    close_group_sessions_now(&ui, &shared, &[group_id]);
+                }
+                BrowserCloseIntent::Tabs(group_ids) => {
+                    close_group_sessions_now(&ui, &shared, &group_ids);
+                }
+                BrowserCloseIntent::Pane { group, key } => {
+                    let still_present = shared
+                        .borrow()
+                        .sessions
+                        .pane_groups
+                        .get(&group)
+                        .is_some_and(|g| g.panes.contains(&key));
+                    if still_present {
+                        request_close_session(&ui, &shared, key);
+                    }
+                }
+            }
         }
     });
 }
@@ -4330,6 +4907,25 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
             if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 return;
             }
+            if ui.get_close_confirm_open() {
+                {
+                    let mut state = shared.borrow_mut();
+                    state
+                        .sessions
+                        .close_modal_rdp_keys
+                        .insert((text.to_string(), special));
+                    if let Some(scancode) =
+                        crate::input::rdp_scancode_for_key(text.as_str(), special)
+                    {
+                        state.sessions.suppressed_rdp_shortcut_keys.insert(scancode);
+                    }
+                    refresh_close_confirm_key_guard(&state.sessions, &ui);
+                }
+                if special == 4 {
+                    ui.invoke_close_confirm_cancel();
+                }
+                return;
+            }
             if ui.get_blocking_modal_open() {
                 if let Some(scancode) = crate::input::rdp_scancode_for_key(text.as_str(), special) {
                     shared
@@ -4380,6 +4976,25 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |text, special, mods| {
             let Some(ui) = weak.upgrade() else { return };
+            {
+                let mut state = shared.borrow_mut();
+                let paired_close_modal = state
+                    .sessions
+                    .close_modal_rdp_keys
+                    .remove(&(text.to_string(), special));
+                refresh_close_confirm_key_guard(&state.sessions, &ui);
+                if paired_close_modal || ui.get_close_confirm_open() {
+                    if let Some(scancode) =
+                        crate::input::rdp_scancode_for_key(text.as_str(), special)
+                    {
+                        state
+                            .sessions
+                            .suppressed_rdp_shortcut_keys
+                            .remove(&scancode);
+                    }
+                    return;
+                }
+            }
             if let Some(scancode) = crate::input::rdp_scancode_for_key(text.as_str(), special)
                 && shared
                     .borrow_mut()
@@ -6717,6 +7332,7 @@ mod tests {
         let ui = AppWindow::new().expect("AppWindow");
         *observer.window.borrow_mut() = Some(ui.as_weak());
         wire(&ui, &shared);
+        ui.set_settings_confirm_close_active_tab(false);
         (ui, app, shared)
     }
 
@@ -11176,6 +11792,7 @@ mod tests {
             app.0.borrow_mut().take_command().unwrap().1,
             AppCommand::SetViewport { .. }
         ));
+        ui.set_settings_confirm_close_active_tab(false);
         ui.invoke_close_tab(0);
         assert!(
             matches!(app.0.borrow_mut().take_command().unwrap().1, AppCommand::CloseSession { session_id, session_generation } if session_id == key.id && session_generation == key.generation)
@@ -11705,5 +12322,215 @@ mod tests {
         assert_eq!(group.panes.len(), 3);
         assert_eq!(group.pane_group.count(), 3);
         assert_eq!(group.panes, vec![first, third, fourth]);
+    }
+
+    #[test]
+    fn browser_tab_rename_persists_across_bootstrap_and_pane_focus_and_clears_on_empty() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        assert!(ui.get_tab_management_available());
+        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+
+        let first = open_test_ssh_session(&ui, &app, &shared, SessionId(941), 1);
+        ui.invoke_connect_in_split_row("421".into());
+        let (req2, _) = app.0.borrow_mut().take_command().expect("split open");
+        let second = SessionKey {
+            id: SessionId(942),
+            generation: 2,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req2,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: second.id,
+                generation: second.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+
+        ui.invoke_open_tab_rename(0);
+        assert!(ui.get_tab_rename_open());
+        ui.invoke_commit_tab_rename("  Ops Deck  ".into());
+        assert!(!ui.get_tab_rename_open());
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().title.as_str(),
+            "Ops Deck"
+        );
+
+        // Preserved across pane focus switches.
+        ui.invoke_pane_focused(0);
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().title.as_str(),
+            "Ops Deck"
+        );
+        ui.invoke_pane_focused(1);
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().title.as_str(),
+            "Ops Deck"
+        );
+
+        // Preserved across reconcile_bootstrap_roster.
+        reconcile_bootstrap_roster(
+            &ui,
+            &shared,
+            &[
+                cm_core::application::SessionDto {
+                    id: first.id,
+                    generation: first.generation,
+                    kind: ConnectionKind::Ssh,
+                    status: cm_core::application::ApplicationSessionStatus::Connected,
+                    saved_connection_id: None,
+                    rdp_resize_ready: false,
+                },
+                cm_core::application::SessionDto {
+                    id: second.id,
+                    generation: second.generation,
+                    kind: ConnectionKind::Ssh,
+                    status: cm_core::application::ApplicationSessionStatus::Connected,
+                    saved_connection_id: None,
+                    rdp_resize_ready: false,
+                },
+            ],
+        );
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().title.as_str(),
+            "Ops Deck"
+        );
+
+        // Cancel leaves title untouched.
+        ui.invoke_open_tab_rename(0);
+        assert_eq!(ui.get_tab_rename_text().as_str(), "Ops Deck");
+        ui.invoke_cancel_tab_rename();
+        assert!(!ui.get_tab_rename_open());
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().title.as_str(),
+            "Ops Deck"
+        );
+
+        // Empty commit restores automatic title.
+        ui.invoke_open_tab_rename(0);
+        ui.invoke_commit_tab_rename("   ".into());
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().title.as_str(),
+            "Qualification SSH"
+        );
+    }
+
+    #[test]
+    fn browser_tab_close_confirmation_close_many_and_dont_ask_again() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        crate::application_ui::preferences::wire_preferences(&ui, &shared);
+        let bootstrap = test_bootstrap_limits(8, 2);
+        {
+            let mut state = shared.borrow_mut();
+            state.revision = Some(bootstrap.workspace_revision);
+            state.control = Some(bootstrap.control);
+            state.bootstrap = Some(bootstrap.clone());
+        }
+        crate::application_ui::preferences::install_preferences(
+            &ui,
+            &bootstrap.preferences,
+            &shared,
+        );
+        assert!(ui.get_settings_confirm_close_active_tab());
+
+        let k1 = open_test_ssh_session(&ui, &app, &shared, SessionId(951), 1);
+        let k2 = open_test_ssh_session(&ui, &app, &shared, SessionId(952), 1);
+        let k3 = open_test_ssh_session(&ui, &app, &shared, SessionId(953), 1);
+        while app.0.borrow_mut().take_command().is_some() {}
+        assert_eq!(ui.get_tabs().row_count(), 3);
+
+        // Single active tab close prompts and cancel aborts without CloseSession.
+        ui.invoke_close_tab(1);
+        assert!(ui.get_close_confirm_open());
+        assert_eq!(ui.get_close_confirm_focus_index(), 1);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        ui.invoke_close_confirm_cancel();
+        assert!(!ui.get_close_confirm_open());
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        // Close tabs to the right prompts for 2 tabs and closes k2 & k3 on accept.
+        ui.invoke_tab_close_right(0);
+        assert!(ui.get_close_confirm_open());
+        assert_eq!(ui.get_close_confirm_title().as_str(), "Close 2 tabs?");
+        ui.invoke_close_confirm_accept();
+        assert!(!ui.get_close_confirm_open());
+        let mut closed_ids = Vec::new();
+        while let Some((_, cmd)) = app.0.borrow_mut().take_command() {
+            if let AppCommand::CloseSession { session_id, .. } = cmd {
+                closed_ids.push(session_id);
+            }
+        }
+        assert_eq!(closed_ids, vec![k2.id, k3.id]);
+
+        // Close others with "Don't ask again" persists confirm_close_active_tab = false.
+        ui.invoke_tab_close_others(1);
+        assert!(ui.get_close_confirm_open());
+        ui.set_close_confirm_dont_ask(true);
+        ui.invoke_close_confirm_accept();
+        assert!(!ui.get_settings_confirm_close_active_tab());
+        let mut saw_pref = false;
+        let mut saw_k1_close = false;
+        while let Some((_, cmd)) = app.0.borrow_mut().take_command() {
+            match cmd {
+                AppCommand::Mutate {
+                    operation: cm_core::application::WorkspaceMutation::SetPreferences { value },
+                    ..
+                } if !value.confirm_close_active_tab => saw_pref = true,
+                AppCommand::CloseSession { session_id, .. } if session_id == k1.id => {
+                    saw_k1_close = true
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_pref, "Don't ask again must persist SetPreferences");
+        assert!(saw_k1_close);
+
+        // Next close on a fresh active tab proceeds immediately with no dialog.
+        let k4 = open_test_ssh_session(&ui, &app, &shared, SessionId(954), 1);
+        while app.0.borrow_mut().take_command().is_some() {}
+        let k4_idx = tab_index(&shared, k4).expect("k4 tab index");
+        ui.invoke_close_tab(k4_idx as i32);
+        assert!(!ui.get_close_confirm_open());
+        assert!(matches!(
+            app.0.borrow_mut().take_command().map(|(_, c)| c),
+            Some(AppCommand::CloseSession { session_id, .. }) if session_id == k4.id
+        ));
+    }
+
+    #[test]
+    fn browser_move_tab_reorders_tab_order_and_tracks_active_tab() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+
+        let k1 = open_test_ssh_session(&ui, &app, &shared, SessionId(961), 1);
+        let k2 = open_test_ssh_session(&ui, &app, &shared, SessionId(962), 1);
+        let k3 = open_test_ssh_session(&ui, &app, &shared, SessionId(963), 1);
+        ui.invoke_open_tab_rename(0);
+        ui.invoke_commit_tab_rename("Tab A".into());
+        ui.invoke_open_tab_rename(1);
+        ui.invoke_commit_tab_rename("Tab B".into());
+        ui.invoke_open_tab_rename(2);
+        ui.invoke_commit_tab_rename("Tab C".into());
+
+        ui.invoke_request_tab_select(1);
+        assert_eq!(ui.get_active_tab(), 1);
+        assert_eq!(current_key(&shared), Some(k2));
+
+        ui.invoke_move_tab(1, 0);
+        assert_eq!(ui.get_active_tab(), 0);
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().title.as_str(), "Tab B");
+        assert_eq!(ui.get_tabs().row_data(1).unwrap().title.as_str(), "Tab A");
+        assert_eq!(ui.get_tabs().row_data(2).unwrap().title.as_str(), "Tab C");
+        assert_eq!(shared.borrow().sessions.key_at(0), Some(k2));
+        assert_eq!(shared.borrow().sessions.key_at(1), Some(k1));
+        assert_eq!(shared.borrow().sessions.key_at(2), Some(k3));
     }
 }
