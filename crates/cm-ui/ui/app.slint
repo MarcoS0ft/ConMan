@@ -3569,6 +3569,14 @@ export component AppWindow inherits Window {
 
     // ── Command palette ───────────────────────────────────────────────
     in-out property <bool>           palette-open: false;
+    changed palette-open => {
+        if (self.palette-open) {
+            root.palette-escape-swallowed = false;
+            root.palette-enter-swallowed = false;
+        }
+    }
+    property <bool>                  palette-escape-swallowed: false;
+    property <bool>                  palette-enter-swallowed: false;
     in-out property <string>         palette-query: "";
     in-out property <string>         palette-placeholder: "Type a host, action, or setting…";
     in-out property <string>         palette-hint: "";
@@ -4486,6 +4494,12 @@ export component AppWindow inherits Window {
                 accept
             } else if (root.tab-rename-enter-swallowed && e.text == Key.Return) {
                 root.tab-rename-enter-swallowed = false;
+                accept
+            } else if (root.palette-escape-swallowed && e.text == Key.Escape) {
+                root.palette-escape-swallowed = false;
+                accept
+            } else if (root.palette-enter-swallowed && e.text == Key.Return) {
+                root.palette-enter-swallowed = false;
                 accept
             } else if (root.layout-name-escape-swallowed && e.text == Key.Escape) {
                 root.layout-name-escape-swallowed = false;
@@ -6809,14 +6823,22 @@ export component AppWindow inherits Window {
             actions: root.palette-actions;
             selected-index <=> root.palette-selected;
             edited(q) => { root.palette-edited(q); }
-            dismissed => { palette-modal.dismissed(); }
+            dismissed(from-escape) => {
+                if (from-escape) {
+                    root.palette-escape-swallowed = true;
+                }
+                palette-modal.dismissed();
+            }
             open-settings => {
                 root.settings-comma-release-swallowed = true;
                 root.settings-ctrl-release-swallowed = true;
                 root.close-palette();
                 root.open-settings-page();
             }
-            activated(idx) => {
+            activated(idx, from-enter) => {
+                if (from-enter) {
+                    root.palette-enter-swallowed = true;
+                }
                 root.close-palette();
                 root.palette-activated(idx);
             }

@@ -297,6 +297,7 @@ pub(crate) fn initial_palette_entries() -> (Vec<PaletteAction>, Vec<PalettePaylo
     candidates.extend(settings_palette_candidates(
         caps.native_settings_available,
         false,
+        caps.workspace_writable,
     ));
     candidates
         .into_iter()
@@ -553,6 +554,7 @@ fn initial_palette_candidates(caps: PaletteCapabilities) -> Vec<PaletteCandidate
 fn settings_palette_candidates(
     native_settings_available: bool,
     agent_mode_available: bool,
+    workspace_writable: bool,
 ) -> Vec<PaletteCandidate> {
     let entry = |first_in_group: bool,
                  label: &'static str,
@@ -692,48 +694,50 @@ fn settings_palette_candidates(
         ));
     }
 
-    out.extend([
-        entry(
-            false,
-            "Theme: Dark",
-            "Switch application chrome to dark mode",
-            "",
-            PalettePayload::ApplyTheme(ThemeMode::Dark),
-            &["appearance", "night", "color scheme"],
-        ),
-        entry(
-            false,
-            "Theme: Light",
-            "Switch application chrome to light mode",
-            "",
-            PalettePayload::ApplyTheme(ThemeMode::Light),
-            &["appearance", "day", "color scheme"],
-        ),
-        entry(
-            false,
-            "Theme: Follow system",
-            "Match the operating system dark or light appearance",
-            "",
-            PalettePayload::ApplyTheme(ThemeMode::System),
-            &["appearance", "os", "auto", "default"],
-        ),
-        entry(
-            false,
-            "Terminal theme: Dark",
-            "Use the dark terminal palette across all terminals",
-            "",
-            PalettePayload::ApplyTerminalTheme(TerminalTheme::Dark),
-            &["color scheme", "console", "background"],
-        ),
-        entry(
-            false,
-            "Terminal theme: Light",
-            "Use the light terminal palette across all terminals",
-            "",
-            PalettePayload::ApplyTerminalTheme(TerminalTheme::Light),
-            &["color scheme", "console", "background"],
-        ),
-    ]);
+    if workspace_writable {
+        out.extend([
+            entry(
+                false,
+                "Theme: Dark",
+                "Switch application chrome to dark mode",
+                "",
+                PalettePayload::ApplyTheme(ThemeMode::Dark),
+                &["appearance", "night", "color scheme"],
+            ),
+            entry(
+                false,
+                "Theme: Light",
+                "Switch application chrome to light mode",
+                "",
+                PalettePayload::ApplyTheme(ThemeMode::Light),
+                &["appearance", "day", "color scheme"],
+            ),
+            entry(
+                false,
+                "Theme: Follow system",
+                "Match the operating system dark or light appearance",
+                "",
+                PalettePayload::ApplyTheme(ThemeMode::System),
+                &["appearance", "os", "auto", "default"],
+            ),
+            entry(
+                false,
+                "Terminal theme: Dark",
+                "Use the dark terminal palette across all terminals",
+                "",
+                PalettePayload::ApplyTerminalTheme(TerminalTheme::Dark),
+                &["color scheme", "console", "background"],
+            ),
+            entry(
+                false,
+                "Terminal theme: Light",
+                "Use the light terminal palette across all terminals",
+                "",
+                PalettePayload::ApplyTerminalTheme(TerminalTheme::Light),
+                &["color scheme", "console", "background"],
+            ),
+        ]);
+    }
 
     out
 }
@@ -1075,6 +1079,7 @@ pub(crate) fn filter_palette_entries_for(
     all.extend(settings_palette_candidates(
         active_ctx.capabilities.native_settings_available,
         active_ctx.agent_mode_available,
+        active_ctx.capabilities.workspace_writable,
     ));
     if active_ctx.can_manipulate_split_panes() {
         let (zoom_label, zoom_detail) = if active_ctx.active_is_zoomed {

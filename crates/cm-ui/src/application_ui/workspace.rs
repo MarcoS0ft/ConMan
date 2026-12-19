@@ -3826,4 +3826,139 @@ mod tests {
             "intervening edit must suppress post-save OpenSession launch"
         );
     }
+
+    #[test]
+    fn browser_profile_save_and_connect_suppresses_launch_on_control_loss() {
+        use cm_core::application::ApplicationControl;
+        i_slint_backend_testing::init_no_event_loop();
+        let application = Rc::new(TestApplication::default());
+        let ui = crate::AppWindow::new().expect("AppWindow");
+        let mut controller = crate::application_ui::attach_application_ui(
+            &ui,
+            crate::application_ui::CommonApplicationUiConfig {
+                application: application.clone(),
+                native_local_terminal_available: false,
+                terminal_presentation_observer: Rc::new(
+                    crate::application_ui::state::NoopTerminalPresentationObserver,
+                ),
+                rdp_presentation_observer: Rc::new(
+                    crate::application_ui::NoopRdpPresentationObserver,
+                ),
+                rdp_geometry_observer: None,
+                browser_clipboard: None,
+                browser_import_export: None,
+                stream_staging_budget: cm_core::StreamStagingBudget::browser(),
+                build_identity: crate::BuildIdentity::default(),
+            },
+        )
+        .expect("attach");
+        let _ = application.0.borrow_mut().take_command();
+        let workspace = WorkspaceDto {
+            recovery_required: Box::new([]),
+            revision: cm_core::application::WorkspaceRevision(1),
+            groups: Vec::new(),
+            connections: Vec::new(),
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+        };
+        {
+            let mut state = controller.state.borrow_mut();
+            state.revision = Some(workspace.revision);
+            state.workspace = Some(workspace.clone());
+            state.control = Some(ApplicationControl::ControlledByThisApplication);
+            state.authority_observed = true;
+        }
+        install_workspace_models(&ui, &workspace);
+        ui.set_workspace_writable(true);
+
+        ui.invoke_new_connection("".into());
+        let mut form = ui.get_profile_form();
+        form.name = "Lost Control Host".into();
+        form.host = "lost.example.com".into();
+        form.port = "22".into();
+        form.username = "ops".into();
+        form.cred_mode = 2;
+        ui.set_profile_form(form);
+        ui.invoke_profile_form_edited();
+        ui.invoke_profile_save_and_connect();
+
+        let (save_req, _) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("UpsertConnection");
+        let saved_id = ConnectionId::new(79);
+        let saved_conn = Connection::new(
+            saved_id,
+            None,
+            "Lost Control Host".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings::new(
+                "lost.example.com",
+                22,
+                "ops",
+                SshAuthMethod::Password,
+            )),
+            Some(CredentialSource::Prompt),
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+
+        application
+            .0
+            .borrow_mut()
+            .enqueue_completion(
+                save_req,
+                Ok(cm_core::application::AppResult::MutationOutcome(
+                    cm_core::application::MutationOutcome::Committed {
+                        revision: cm_core::application::WorkspaceRevision(2),
+                        result: cm_core::application::MutationResult::ConnectionId(saved_id),
+                    },
+                )),
+            )
+            .unwrap();
+        controller.poll();
+
+        let (refresh_req, _) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("ListWorkspace");
+
+        // Control is lost while post-save ListWorkspace reconciliation is in flight.
+        application
+            .0
+            .borrow_mut()
+            .enqueue_notification(cm_core::application::AppNotification::ControlChanged {
+                control: ApplicationControl::ReadOnlyOtherApplication,
+            })
+            .unwrap();
+        controller.poll();
+        assert!(!ui.get_workspace_writable());
+
+        application
+            .0
+            .borrow_mut()
+            .enqueue_completion(
+                refresh_req,
+                Ok(cm_core::application::AppResult::Workspace(WorkspaceDto {
+                    recovery_required: Box::new([]),
+                    revision: cm_core::application::WorkspaceRevision(2),
+                    groups: Vec::new(),
+                    connections: vec![saved_conn],
+                    credentials: Vec::new(),
+                    credential_folders: Vec::new(),
+                })),
+            )
+            .unwrap();
+        controller.poll();
+
+        assert!(!ui.get_profile_editor_open());
+        assert!(
+            application.0.borrow_mut().take_command().is_none(),
+            "control loss mid-refresh must suppress post-save OpenSession launch"
+        );
+    }
 }

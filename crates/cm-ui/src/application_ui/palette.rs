@@ -161,10 +161,18 @@ fn wire_palette_closed(ui: &AppWindow, shared: &SharedUiState) {
     let shared = shared.clone();
     ui.on_palette_closed(move || {
         shared.borrow_mut().palette_mode = PaletteMode::Normal;
+        let Some(ui) = weak.upgrade() else { return };
+        let editable_rev = ui.get_editable_focus_revision();
         let weak = weak.clone();
         slint::Timer::single_shot(std::time::Duration::ZERO, move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_palette_open() || ui.get_blocking_modal_open() {
+            if ui.get_palette_open()
+                || ui.get_close_confirm_open()
+                || ui.get_tab_rename_open()
+                || ui.get_blocking_modal_open()
+                || (ui.get_editable_focus_active()
+                    && ui.get_editable_focus_revision() != editable_rev)
+            {
                 return;
             }
             if ui.get_settings_page_open() {
@@ -240,7 +248,7 @@ fn dispatch_palette_payload(ui: &AppWindow, shared: &SharedUiState, payload: Pal
         }
         PalettePayload::Command(PaletteCommand::NewLocalTab) => {
             if ui.get_local_terminal_available() {
-                ui.set_settings_page_open(false);
+                ui.invoke_dismiss_settings_page();
                 ui.invoke_new_tab();
             }
         }
@@ -280,15 +288,21 @@ fn dispatch_palette_payload(ui: &AppWindow, shared: &SharedUiState, payload: Pal
             ui.invoke_open_settings_page_section(section as i32);
         }
         PalettePayload::ApplyTheme(mode) => {
+            if !ui.get_workspace_writable() {
+                return;
+            }
             super::preferences::apply_theme_mode(ui, shared, mode);
             if !ui.get_settings_page_open() && !ui.get_launchpad_open() {
-                ui.invoke_focus_active_session();
+                super::sessions::defer_focus_active_session(ui);
             }
         }
         PalettePayload::ApplyTerminalTheme(theme) => {
+            if !ui.get_workspace_writable() {
+                return;
+            }
             super::preferences::apply_terminal_theme(ui, shared, theme);
             if !ui.get_settings_page_open() && !ui.get_launchpad_open() {
-                ui.invoke_focus_active_session();
+                super::sessions::defer_focus_active_session(ui);
             }
         }
         PalettePayload::Command(PaletteCommand::ExportConnections) => {
@@ -329,11 +343,11 @@ fn dispatch_palette_payload(ui: &AppWindow, shared: &SharedUiState, payload: Pal
             ui.invoke_session_rdp_release_modifiers();
         }
         PalettePayload::ConnectSaved(conn_id) => {
-            ui.set_settings_page_open(false);
+            ui.invoke_dismiss_settings_page();
             super::sessions::open_saved_connection_new_tab(ui, shared, conn_id);
         }
         PalettePayload::SelectTab(tab_idx) => {
-            ui.set_settings_page_open(false);
+            ui.invoke_dismiss_settings_page();
             if tab_idx < ui.get_tabs().row_count() {
                 ui.invoke_request_tab_select(tab_idx as i32);
             }
@@ -754,5 +768,94 @@ mod tests {
                 .as_str(),
             "Staging DB"
         );
+    }
+
+    #[test]
+    fn browser_read_only_hides_theme_toggles_blocks_preferences_and_blocks_launches() {
+        let (app, ui, mut controller) = setup_bootstrapped_browser();
+        // Also advertise GatewayTerminal so '+' would normally try to open a local shell.
+        {
+            let mut state = controller.state.borrow_mut();
+            if let Some(bs) = state.bootstrap.as_mut() {
+                bs.capabilities
+                    .push(cm_core::application::Capability::GatewayTerminal);
+            }
+        }
+        ui.set_local_terminal_available(true);
+
+        // Transition browser to read-only via ControlChanged notification.
+        app.0
+            .borrow_mut()
+            .enqueue_notification(cm_core::application::AppNotification::ControlChanged {
+                control: ApplicationControl::ReadOnlyOtherApplication,
+            })
+            .unwrap();
+        controller.poll();
+        assert!(!ui.get_workspace_writable());
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        // 1. Palette omits Theme:* and Terminal theme:* toggles when read-only.
+        ui.invoke_open_palette();
+        let labels: Vec<String> = (0..ui.get_palette_actions().row_count())
+            .filter_map(|i| ui.get_palette_actions().row_data(i))
+            .map(|row| row.label.to_string())
+            .collect();
+        for forbidden in [
+            "Theme: Dark",
+            "Theme: Light",
+            "Theme: Follow system",
+            "Terminal theme: Dark",
+            "Terminal theme: Light",
+        ] {
+            assert!(
+                !labels.iter().any(|l| l == forbidden),
+                "read-only palette must hide theme toggle: {forbidden}"
+            );
+        }
+
+        // Direct ApplyTheme / ApplyTerminalTheme / queue_preferences never mutate
+        // UI state or latch desired_preferences when read-only.
+        let before_theme = ui.get_theme_mode();
+        let before_term_theme = ui.get_settings_terminal_theme();
+        dispatch_palette_payload(
+            &ui,
+            &controller.state,
+            PalettePayload::ApplyTheme(ThemeMode::Light),
+        );
+        dispatch_palette_payload(
+            &ui,
+            &controller.state,
+            PalettePayload::ApplyTerminalTheme(TerminalTheme::Light),
+        );
+        crate::application_ui::preferences::queue_preferences(&ui, &controller.state);
+        assert_eq!(ui.get_theme_mode(), before_theme);
+        assert_eq!(ui.get_settings_terminal_theme(), before_term_theme);
+        assert!(controller.state.borrow().desired_preferences.is_none());
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        // 2. Launching a saved connection via Palette or Launchpad in read-only
+        // mode submits no OpenSession, sets no ErrorOverlay, and never mutates
+        // session_recents.
+        let recents_before = controller.state.borrow().session_recents.clone();
+        ui.invoke_palette_edited("production web".into());
+        assert_eq!(ui.get_palette_actions().row_count(), 1);
+        ui.invoke_palette_activated(0);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert!(!ui.get_overlay_error());
+        assert_eq!(controller.state.borrow().session_recents, recents_before);
+
+        ui.invoke_launchpad_edited("staging".into());
+        assert_eq!(ui.get_launchpad_recents().row_count(), 1);
+        ui.invoke_open_recent(0);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert!(!ui.get_overlay_error());
+        assert_eq!(controller.state.borrow().session_recents, recents_before);
+
+        // 3. Clicking '+' in read-only mode falls back to Home/Launchpad instead
+        // of submitting GatewayTerminal.
+        ui.set_launchpad_open(false);
+        ui.invoke_new_tab();
+        assert!(ui.get_launchpad_open());
+        assert!(app.0.borrow_mut().take_command().is_none());
     }
 }

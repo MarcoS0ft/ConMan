@@ -128,7 +128,16 @@ pub(super) fn wire_preferences(ui: &crate::AppWindow, shared: &SharedUiState) {
     changed!(on_settings_confirm_close_active_tab_changed);
 }
 
+fn can_persist_preferences(state: &super::state::UiState) -> bool {
+    !state.authority_latched_closed
+        && state.control
+            == Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
+}
+
 pub(super) fn apply_theme_mode(ui: &crate::AppWindow, shared: &SharedUiState, mode: ThemeMode) {
+    if !can_persist_preferences(&shared.borrow()) {
+        return;
+    }
     let idx = match mode {
         ThemeMode::Dark => 0,
         ThemeMode::Light => 1,
@@ -143,6 +152,9 @@ pub(super) fn apply_terminal_theme(
     shared: &SharedUiState,
     theme: TerminalTheme,
 ) {
+    if !can_persist_preferences(&shared.borrow()) {
+        return;
+    }
     ui.set_settings_terminal_theme(i32::from(theme == TerminalTheme::Light));
     super::sessions::apply_terminal_theme(ui, shared, theme);
     queue_preferences(ui, shared);
@@ -151,6 +163,9 @@ pub(super) fn apply_terminal_theme(
 pub(super) fn queue_preferences(ui: &crate::AppWindow, shared: &SharedUiState) {
     let desired = {
         let mut state = shared.borrow_mut();
+        if !can_persist_preferences(&state) {
+            return;
+        }
         let Some(current) = state.preferences.clone() else {
             return;
         };

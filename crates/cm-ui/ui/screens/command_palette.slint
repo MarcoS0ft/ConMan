@@ -39,10 +39,10 @@ export component CommandPalette inherits Rectangle {
     // FocusScope and reset on open and on each query change.
     in-out property <int>             selected-index: 0;
     callback edited(string);
-    callback dismissed();
+    callback dismissed(bool /* from-escape */);
     callback open-settings();
-    // activated(idx): dispatches the action at `idx` in the current filtered list.
-    callback activated(int);
+    // activated(idx, from-enter): dispatches the action at `idx` in the current filtered list.
+    callback activated(int, bool /* from-enter */);
 
     // no dialog role in Slint 1.17 — groupbox + "<Title> dialog" (static
     // title here; the palette's own content, not its chrome, is dynamic).
@@ -79,7 +79,7 @@ export component CommandPalette inherits Rectangle {
         height: 100%;
         capture-key-pressed(e) => {
             if (e.text == Key.Escape) {
-                root.dismissed();
+                root.dismissed(true);
                 accept
             } else if (e.modifiers.control && !e.modifiers.shift && !e.modifiers.alt && !e.modifiers.meta && e.text == ",") {
                 root.open-settings();
@@ -97,7 +97,7 @@ export component CommandPalette inherits Rectangle {
             } else if (e.text == Key.Return) {
                 if (root.selected-index >= 0
                         && root.selected-index < root.actions.length) {
-                    root.activated(root.selected-index);
+                    root.activated(root.selected-index, true);
                 }
                 accept
             } else {
@@ -226,7 +226,7 @@ export component CommandPalette inherits Rectangle {
                     accessible-item-index: idx;
                     accessible-item-count: root.actions.length;
                     accessible-item-selected: idx == root.selected-index;
-                    accessible-action-default => { root.activated(idx); }
+                    accessible-action-default => { root.activated(idx, false); }
                     HorizontalLayout {
                         padding-left: Theme.space-3; padding-right: Theme.space-3;
                         spacing: Theme.space-3;
@@ -254,7 +254,7 @@ export component CommandPalette inherits Rectangle {
                                 font-size: Theme.font-xs; font-family: Theme.font-family-mono;
                                 font-weight: 700; } }
                     }
-                    row-touch := TouchArea { clicked => { root.activated(idx); } }
+                    row-touch := TouchArea { clicked => { root.activated(idx, false); } }
                 }
                 }
             }

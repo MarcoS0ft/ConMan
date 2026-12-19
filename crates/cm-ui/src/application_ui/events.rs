@@ -616,6 +616,11 @@ fn install_bootstrap(
             && state.control == Some(ApplicationControl::ControlledByThisApplication);
         state.revision = Some(workspace.revision);
         state.workspace = Some(workspace.clone());
+        let live_ids: std::collections::HashSet<cm_core::ConnectionId> =
+            workspace.connections.iter().map(|c| c.id).collect();
+        state
+            .session_recents
+            .retain(|(id, _)| live_ids.contains(id));
         state.preferences = Some(value.preferences.clone());
         if !state.authority_observed && !state.authority_latched_closed {
             state.control = Some(value.control);
@@ -703,7 +708,7 @@ fn settle_preferences(
     }
 }
 
-fn install_workspace(
+pub(super) fn install_workspace(
     ui: &crate::AppWindow,
     shared: &super::state::SharedUiState,
     value: WorkspaceDto,
@@ -712,6 +717,11 @@ fn install_workspace(
         let mut state = shared.borrow_mut();
         state.revision = Some(value.revision);
         state.workspace = Some(value.clone());
+        let live_ids: std::collections::HashSet<cm_core::ConnectionId> =
+            value.connections.iter().map(|c| c.id).collect();
+        state
+            .session_recents
+            .retain(|(id, _)| live_ids.contains(id));
         state.refresh_required = false;
     }
     super::workspace::install_workspace_models(ui, &value);
@@ -754,8 +764,12 @@ fn reconcile_one_committed_editor(
     super::set_editor_pending(ui, ticket.kind, false);
     let identity_matches = apply_committed_identity(ui, ticket.kind, &committed.result);
     if identity_matches && active.edit_generation == ticket.edit_generation {
-        let connect_id = if committed.connect_after_save
-            && active.connect_after_save
+        let active_connect_after_save = active.connect_after_save;
+        let can_connect = !state.authority_latched_closed
+            && state.control == Some(ApplicationControl::ControlledByThisApplication);
+        let connect_id = if can_connect
+            && committed.connect_after_save
+            && active_connect_after_save
             && ticket.kind == super::state::EditorKind::Profile
         {
             match committed.result {
@@ -872,6 +886,15 @@ pub(super) fn require_refresh(ui: &crate::AppWindow, shared: &super::state::Shar
     update_control_request_availability(ui, shared);
 }
 
+fn clear_profile_connect_after_save(state: &mut super::state::UiState) {
+    if let Some(editor) = state.profile_editor.as_mut() {
+        editor.connect_after_save = false;
+    }
+    for committed in state.committed_editors.values_mut() {
+        committed.connect_after_save = false;
+    }
+}
+
 pub(super) fn revoke_control_for_error(
     ui: &crate::AppWindow,
     shared: &super::state::SharedUiState,
@@ -884,6 +907,7 @@ pub(super) fn revoke_control_for_error(
             if !state.authority_latched_closed {
                 state.control = Some(ApplicationControl::ReadOnlyOtherApplication);
             }
+            clear_profile_connect_after_save(&mut state);
             state.sessions.clear_rdp_input();
             ui.set_workspace_writable(false);
             drop(state);
@@ -895,6 +919,7 @@ pub(super) fn revoke_control_for_error(
             state.authority_observed = true;
             state.authority_latched_closed = true;
             state.control = None;
+            clear_profile_connect_after_save(&mut state);
             state.sessions.clear_rdp_input();
             ui.set_workspace_writable(false);
             drop(state);
@@ -973,6 +998,7 @@ fn handle_notification(
                     state.control = Some(control);
                 }
                 if control != ApplicationControl::ControlledByThisApplication {
+                    clear_profile_connect_after_save(&mut state);
                     state.sessions.clear_rdp_input();
                 }
                 (
@@ -1011,6 +1037,7 @@ fn handle_notification(
                 state.authority_latched_closed = true;
                 state.control = None;
                 state.control_request = None;
+                clear_profile_connect_after_save(&mut state);
                 state.sessions.clear_rdp_input();
             }
             super::sessions::invalidate_rdp_geometry(shared);

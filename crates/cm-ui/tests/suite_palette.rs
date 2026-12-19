@@ -19,6 +19,8 @@ fn command_palette_keeps_groups_and_selection_visible() {
     split_picker_dispatches_duplicate_named_connections_by_id();
     connections_group_filters_by_name_group_host_and_dispatches_by_id();
     palette_connect_in_split_respects_agent_mode_execute_gate();
+    palette_escape_and_enter_close_swallow_matching_keyup_over_rdp();
+    browser_palette_closed_respects_editable_focus_and_reopened_palette();
 }
 
 fn groups_and_selection_stay_visible() {
@@ -441,6 +443,153 @@ fn palette_connect_in_split_respects_agent_mode_execute_gate() {
             .unwrap()
             .message
             .contains("execute scope not granted")
+    );
+}
+
+fn palette_escape_and_enter_close_swallow_matching_keyup_over_rdp() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+    h.ui.set_launchpad_open(false);
+    h.ui.set_rdp_active(true);
+
+    let leaked_key_ups = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, i32)>::new()));
+    {
+        let leaked = leaked_key_ups.clone();
+        h.ui.on_rdp_key_up(move |text, special, _mods| {
+            leaked.borrow_mut().push((text.to_string(), special));
+        });
+    }
+
+    // Open palette and dismiss with Escape: matching KeyReleased(Escape) must be swallowed.
+    h.ui.invoke_open_palette();
+    assert!(h.ui.get_palette_open());
+    pump_ticks(1);
+    dispatch_key_pair(&h.ui, Key::Escape);
+    assert!(!h.ui.get_palette_open());
+    assert!(
+        leaked_key_ups.borrow().is_empty(),
+        "Escape close must not leak KeyUp to RdpSurface: {:?}",
+        leaked_key_ups.borrow()
+    );
+
+    // Open palette and activate an item with Return: matching KeyReleased(Return) must be swallowed.
+    h.ui.invoke_open_palette();
+    assert!(h.ui.get_palette_open());
+    pump_ticks(1);
+    dispatch_text(&h.ui, "toggle sidebar");
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(!h.ui.get_palette_open());
+    assert!(
+        leaked_key_ups.borrow().is_empty(),
+        "Return activation must not leak KeyUp to RdpSurface: {:?}",
+        leaked_key_ups.borrow()
+    );
+}
+
+fn browser_palette_closed_respects_editable_focus_and_reopened_palette() {
+    #[derive(Default)]
+    struct TestApp(std::cell::RefCell<cm_core::application::ApplicationMailbox>);
+    impl cm_core::application::Application for TestApp {
+        fn submit(
+            &self,
+            command: cm_core::application::AppCommand,
+        ) -> Result<cm_core::application::RequestId, cm_core::application::SubmitError> {
+            let class = if matches!(command, cm_core::application::AppCommand::Bootstrap) {
+                cm_core::application::ResultClass::Workspace
+            } else {
+                cm_core::application::ResultClass::Standard
+            };
+            let mut mailbox = self.0.borrow_mut();
+            let id = mailbox.accept(command)?;
+            mailbox.reserve_result(id, class)?;
+            Ok(id)
+        }
+        fn try_recv(&self) -> Option<cm_core::application::AppEvent> {
+            self.0.borrow_mut().try_recv()
+        }
+    }
+    #[derive(Default)]
+    struct NoopTermObserver;
+    impl cm_ui::TerminalPresentationObserver for NoopTermObserver {
+        fn presented(
+            &self,
+            _: cm_core::application::SessionId,
+            _: u64,
+            _: &std::sync::Arc<cm_core::terminal::GridSnapshot>,
+        ) {
+        }
+        fn retired(
+            &self,
+            _: cm_core::application::SessionId,
+            _: u64,
+            _: std::sync::Arc<cm_core::terminal::GridSnapshot>,
+        ) {
+        }
+    }
+
+    let app = std::rc::Rc::new(TestApp::default());
+    let ui = cm_ui::AppWindow::new().expect("AppWindow");
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    let _controller = cm_ui::attach_application_ui(
+        &ui,
+        cm_ui::CommonApplicationUiConfig {
+            application: app,
+            terminal_presentation_observer: std::rc::Rc::new(NoopTermObserver),
+            rdp_presentation_observer: std::rc::Rc::new(cm_ui::NoopRdpPresentationObserver),
+            rdp_geometry_observer: None,
+            browser_clipboard: None,
+            browser_import_export: None,
+            native_local_terminal_available: false,
+            stream_staging_budget: cm_core::StreamStagingBudget::browser(),
+            build_identity: cm_ui::BuildIdentity::default(),
+        },
+    )
+    .expect("attach");
+
+    ui.set_launchpad_open(false);
+    let focus_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    {
+        let calls = focus_calls.clone();
+        ui.on_focus_active_session(move || {
+            calls.set(calls.get() + 1);
+        });
+    }
+
+    // 1. Real EditableFocus changing (clicking sidebar filter field) after
+    // palette-closed suppresses session focus theft.
+    ui.invoke_open_palette();
+    ui.invoke_close_palette();
+    find_by_id(&ui, "AppWindow::conn-filter-field").mock_single_click(PointerEventButton::Left);
+    assert!(
+        ui.get_editable_focus_active(),
+        "clicking sidebar filter input must activate EditableFocus"
+    );
+    pump_ticks(2);
+    assert_eq!(
+        focus_calls.get(),
+        0,
+        "deferred focus must yield when an editable field gained focus"
+    );
+
+    // 2. Re-opening the palette before the timer fires suppresses session focus theft.
+    ui.invoke_open_palette();
+    ui.invoke_close_palette();
+    ui.set_palette_open(true);
+    pump_ticks(2);
+    assert_eq!(
+        focus_calls.get(),
+        0,
+        "deferred focus must yield when palette re-opened"
+    );
+
+    // 3. Normal palette close over an active session restores session focus.
+    ui.invoke_close_palette();
+    pump_ticks(2);
+    assert_eq!(
+        focus_calls.get(),
+        1,
+        "normal palette close must restore focus to the active session"
     );
 }
 

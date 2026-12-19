@@ -1870,17 +1870,23 @@ fn request_session_tab_select(ui: &AppWindow, shared: &SharedUiState, index: i32
     ui.invoke_dismiss_settings_page();
     select_session_tab(ui, shared, index);
     let weak = ui.as_weak();
+    let editable_rev = ui.get_editable_focus_revision();
     // The selected session surface is conditional. Focus it only after its
     // bindings have mounted the destination surface; resolve the active one
     // when the timer fires so rapid tab changes focus the latest selection.
     slint::Timer::single_shot(std::time::Duration::from_millis(1), move || {
-        if let Some(ui) = weak.upgrade()
-            && !ui.get_settings_page_open()
-            && !ui.get_launchpad_open()
-            && !ui.get_blocking_modal_open()
+        let Some(ui) = weak.upgrade() else { return };
+        if ui.get_close_confirm_open()
+            || ui.get_palette_open()
+            || ui.get_tab_rename_open()
+            || ui.get_settings_page_open()
+            || ui.get_blocking_modal_open()
+            || ui.get_launchpad_open()
+            || (ui.get_editable_focus_active() && ui.get_editable_focus_revision() != editable_rev)
         {
-            ui.invoke_focus_active_session();
+            return;
         }
+        ui.invoke_focus_active_session();
     });
 }
 
@@ -2686,16 +2692,22 @@ fn open_home_view(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_launchpad_open(true);
 }
 
-fn defer_focus_active_session(ui: &AppWindow) {
+pub(super) fn defer_focus_active_session(ui: &AppWindow) {
     let weak = ui.as_weak();
+    let editable_rev = ui.get_editable_focus_revision();
     slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-        if let Some(ui) = weak.upgrade()
-            && !ui.get_settings_page_open()
-            && !ui.get_launchpad_open()
-            && !ui.get_blocking_modal_open()
+        let Some(ui) = weak.upgrade() else { return };
+        if ui.get_close_confirm_open()
+            || ui.get_palette_open()
+            || ui.get_tab_rename_open()
+            || ui.get_settings_page_open()
+            || ui.get_blocking_modal_open()
+            || ui.get_launchpad_open()
+            || (ui.get_editable_focus_active() && ui.get_editable_focus_revision() != editable_rev)
         {
-            ui.invoke_focus_active_session();
+            return;
         }
+        ui.invoke_focus_active_session();
     });
 }
 
@@ -2933,7 +2945,7 @@ fn show_browser_close_confirmation(
     ui.set_close_confirm_message(message.into());
     ui.set_close_confirm_action_label(action_label.into());
     ui.set_close_confirm_dont_ask(false);
-    ui.set_close_confirm_allow_dont_ask(true);
+    ui.set_close_confirm_allow_dont_ask(ui.get_workspace_writable());
     ui.invoke_rdp_release_keys();
     ui.set_close_confirm_focus_index(-1);
     ui.set_close_confirm_open(true);
@@ -3200,7 +3212,10 @@ fn wire_close_confirmation(ui: &AppWindow, shared: &SharedUiState) {
             let intent = shared.borrow_mut().sessions.pending_close.take();
             ui.set_close_confirm_open(false);
             let Some(intent) = intent else { return };
-            if ui.get_close_confirm_allow_dont_ask() && ui.get_close_confirm_dont_ask() {
+            if ui.get_workspace_writable()
+                && ui.get_close_confirm_allow_dont_ask()
+                && ui.get_close_confirm_dont_ask()
+            {
                 ui.set_settings_confirm_close_active_tab(false);
                 super::preferences::queue_preferences(&ui, &shared);
             }
@@ -3227,6 +3242,13 @@ fn wire_close_confirmation(ui: &AppWindow, shared: &SharedUiState) {
     });
 }
 
+fn is_browser_session_launch_blocked(state: &super::state::UiState) -> bool {
+    state.authority_latched_closed
+        || state.control.is_some_and(|c| {
+            c != cm_core::application::ApplicationControl::ControlledByThisApplication
+        })
+}
+
 fn wire_new_tab_and_home(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_new_tab_available(true);
 
@@ -3239,13 +3261,18 @@ fn wire_new_tab_and_home(ui: &AppWindow, shared: &SharedUiState) {
                 return;
             }
             let local_available = ui.get_local_terminal_available();
-            let gateway_terminal_available =
-                shared.borrow().bootstrap.as_ref().is_some_and(|bootstrap| {
-                    bootstrap
-                        .capabilities
-                        .contains(&cm_core::application::Capability::GatewayTerminal)
-                });
-            if local_available && gateway_terminal_available {
+            let (launch_blocked, gateway_terminal_available) = {
+                let state = shared.borrow();
+                (
+                    is_browser_session_launch_blocked(&state),
+                    state.bootstrap.as_ref().is_some_and(|bootstrap| {
+                        bootstrap
+                            .capabilities
+                            .contains(&cm_core::application::Capability::GatewayTerminal)
+                    }),
+                )
+            };
+            if !launch_blocked && local_available && gateway_terminal_available {
                 open_quick_connect_session(
                     &ui,
                     &shared,
@@ -5344,6 +5371,14 @@ fn open_saved_connection(
     placement: OpenPlacement,
 ) {
     ui.invoke_dismiss_settings_page();
+    if is_browser_session_launch_blocked(&shared.borrow()) {
+        super::push_toast(
+            ui,
+            shared,
+            "This workspace is read-only in the current browser.",
+        );
+        return;
+    }
     let connection = shared
         .borrow()
         .workspace
@@ -6274,20 +6309,28 @@ pub(super) fn handle_completion(
                 );
                 return true;
             };
-            let color_label = {
+            let (color_label, effective_title) = {
                 let state = shared.borrow();
-                state.workspace.as_ref().map_or(0, |ws| {
+                let color = state.workspace.as_ref().map_or(0, |ws| {
                     crate::tree::effective_connection_color_idx(
                         saved_connection_id,
                         &ws.connections,
                         &ws.groups,
                     )
-                })
+                });
+                let title = state
+                    .sessions
+                    .tab_order
+                    .get(tab_index)
+                    .and_then(|gid| state.sessions.pane_groups.get(gid))
+                    .map(|group| group.effective_title(&state.sessions))
+                    .unwrap_or_else(|| title_text.clone());
+                (color, title)
             };
             let mut rows: Vec<_> = ui.get_tabs().iter().collect();
             if pane_count == 1 {
                 rows.push(TabItem {
-                    title: title_text.clone().into(),
+                    title: effective_title.into(),
                     id: tab_id,
                     status: status_text(initial_status).into(),
                     image: Image::default(),
@@ -6300,6 +6343,7 @@ pub(super) fn handle_completion(
             } else if let Some(row) = rows.iter_mut().find(|row| row.id == tab_id) {
                 row.pane_count = pane_count;
                 if focused {
+                    row.title = effective_title.into();
                     row.color_label = color_label;
                 }
             }
@@ -12515,6 +12559,7 @@ mod tests {
             &bootstrap.preferences,
             &shared,
         );
+        ui.set_workspace_writable(true);
         assert!(ui.get_settings_confirm_close_active_tab());
 
         let k1 = open_test_ssh_session(&ui, &app, &shared, SessionId(951), 1);
@@ -12742,6 +12787,180 @@ mod tests {
         assert_eq!(
             ui.get_new_tab_recents().row_data(0).unwrap().name.as_str(),
             "Server 3"
+        );
+
+        // Deleting Server 3 (1003) and Server 6 (1006) via authoritative workspace
+        // install prunes them from UiState::session_recents and both UI models.
+        let mut pruned_ws = shared.borrow().workspace.clone().expect("workspace");
+        pruned_ws.revision = cm_core::application::WorkspaceRevision(2);
+        pruned_ws
+            .connections
+            .retain(|c| c.id != ConnectionId::new(1003) && c.id != ConnectionId::new(1006));
+        crate::application_ui::events::install_workspace(&ui, &shared, pruned_ws);
+        assert!(
+            !shared
+                .borrow()
+                .session_recents
+                .iter()
+                .any(|(id, _)| *id == ConnectionId::new(1003) || *id == ConnectionId::new(1006)),
+            "deleted ConnectionIds must be pruned from session_recents"
+        );
+        assert_eq!(ui.get_launchpad_recents().row_count(), 4);
+        assert_eq!(ui.get_new_tab_recents().row_count(), 4);
+        assert_eq!(
+            ui.get_new_tab_recents().row_data(0).unwrap().name.as_str(),
+            "Server 5"
+        );
+    }
+
+    #[test]
+    fn browser_read_only_close_confirm_hides_dont_ask_and_skips_preferences() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        crate::application_ui::preferences::wire_preferences(&ui, &shared);
+        let bootstrap = test_bootstrap_limits(8, 2);
+        {
+            let mut state = shared.borrow_mut();
+            state.revision = Some(bootstrap.workspace_revision);
+            state.control = Some(bootstrap.control);
+            state.bootstrap = Some(bootstrap.clone());
+        }
+        crate::application_ui::preferences::install_preferences(
+            &ui,
+            &bootstrap.preferences,
+            &shared,
+        );
+        ui.set_workspace_writable(true);
+
+        let _k1 = open_test_ssh_session(&ui, &app, &shared, SessionId(981), 1);
+        while app.0.borrow_mut().take_command().is_some() {}
+        // Transition to read-only before invoking close confirmation.
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ReadOnlyOtherApplication);
+        ui.set_workspace_writable(false);
+
+        ui.invoke_close_tab(0);
+        assert!(ui.get_close_confirm_open());
+        assert!(
+            !ui.get_close_confirm_allow_dont_ask(),
+            "read-only browser must hide Don't ask again in CloseConfirmationDialog"
+        );
+
+        // Even if forced true before accepting, confirm_close_active_tab stays true
+        // and desired_preferences is never latched.
+        ui.set_close_confirm_dont_ask(true);
+        ui.invoke_close_confirm_accept();
+        assert!(ui.get_settings_confirm_close_active_tab());
+        assert!(shared.borrow().desired_preferences.is_none());
+        while let Some((_, cmd)) = app.0.borrow_mut().take_command() {
+            assert!(
+                !matches!(
+                    cmd,
+                    AppCommand::Mutate {
+                        operation: cm_core::application::WorkspaceMutation::SetPreferences { .. },
+                        ..
+                    }
+                ),
+                "read-only close accept must never submit SetPreferences"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_split_open_refreshes_auto_tab_title_and_preserves_custom_title() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+
+        let _first = open_test_ssh_session(&ui, &app, &shared, SessionId(991), 1);
+        let beta = cm_core::Connection::new(
+            ConnectionId::new(992),
+            None,
+            "Host Beta".into(),
+            ConnectionKind::Ssh,
+            cm_core::ConnectionSettings::Ssh(cm_core::SshSettings::new(
+                "beta.example.com",
+                22,
+                "ops",
+                cm_core::SshAuthMethod::Password,
+            )),
+            None,
+            1,
+            0,
+            0,
+        )
+        .unwrap();
+        let gamma = cm_core::Connection::new(
+            ConnectionId::new(993),
+            None,
+            "Host Gamma".into(),
+            ConnectionKind::Ssh,
+            cm_core::ConnectionSettings::Ssh(cm_core::SshSettings::new(
+                "gamma.example.com",
+                22,
+                "ops",
+                cm_core::SshAuthMethod::Password,
+            )),
+            None,
+            2,
+            0,
+            0,
+        )
+        .unwrap();
+        if let Some(ws) = shared.borrow_mut().workspace.as_mut() {
+            ws.connections.push(beta);
+            ws.connections.push(gamma);
+        }
+
+        // Auto title updates to newly focused split pane's title ("Host Beta").
+        ui.invoke_connect_in_split_row("992".into());
+        let (req2, _) = app.0.borrow_mut().take_command().expect("split beta");
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req2,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(992),
+                generation: 1,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(992)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().title.as_str(),
+            "Host Beta"
+        );
+
+        // Custom title is preserved when another focused split pane opens ("Host Gamma").
+        ui.invoke_open_tab_rename(0);
+        ui.invoke_commit_tab_rename("Pinned Deck".into());
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().title.as_str(),
+            "Pinned Deck"
+        );
+
+        ui.invoke_connect_in_split_row("993".into());
+        let (req3, _) = app.0.borrow_mut().take_command().expect("split gamma");
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req3,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(993),
+                generation: 1,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(993)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().title.as_str(),
+            "Pinned Deck"
         );
     }
 }
