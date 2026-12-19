@@ -113,6 +113,19 @@ pub(crate) struct SshServerConfig {
     /// When true, the shell request handler closes the channel immediately
     /// without granting a shell (simulates a channel close on `request_shell`).
     pub close_channel_on_shell: bool,
+    /// When true, the shell request handler rejects the shell with
+    /// `SSH_MSG_CHANNEL_FAILURE` (`ChannelMsg::Failure`).
+    pub fail_shell_request: bool,
+    /// When true, the shell request handler neither replies nor closes,
+    /// simulating a stalled peer that never confirms shell readiness.
+    pub stall_shell_request: bool,
+    /// Optional banner/MOTD bytes sent via `session.data` BEFORE
+    /// `session.channel_success` during `shell_request`.
+    pub pre_shell_success_data: Option<Vec<u8>>,
+    /// When `Some((output, exit_code))`, the first `Handler::data` callback
+    /// writes `output`, sends `ExitStatus(exit_code)`, `Eof`, and `Close`
+    /// immediately (simulates a fast-exiting startup command).
+    pub fast_exit_on_data: Option<(Vec<u8>, u32)>,
     /// Optional server inactivity timeout (`russh::server::Config::inactivity_timeout`).
     /// Defaults to `Some(Duration::from_secs(30))`.
     pub inactivity_timeout: Option<Duration>,
@@ -133,6 +146,10 @@ impl SshServerConfig {
             observed_publickey_usernames: None,
             abrupt_close: false,
             close_channel_on_shell: false,
+            fail_shell_request: false,
+            stall_shell_request: false,
+            pre_shell_success_data: None,
+            fast_exit_on_data: None,
             inactivity_timeout: Some(Duration::from_secs(30)),
             observed_channel_data: None,
             kbd_interactive: None,
@@ -352,6 +369,16 @@ impl Handler for TestHandler {
             session.close(channel)?;
             return Ok(());
         }
+        if self.cfg.fail_shell_request {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
+        if self.cfg.stall_shell_request {
+            return Ok(());
+        }
+        if let Some(motd) = &self.cfg.pre_shell_success_data {
+            session.data(channel, motd.clone())?;
+        }
         session.channel_success(channel)?;
         Ok(())
     }
@@ -367,6 +394,13 @@ impl Handler for TestHandler {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(data.to_vec());
+        }
+        if let Some((output, exit_code)) = &self.cfg.fast_exit_on_data {
+            session.data(channel, output.clone())?;
+            session.exit_status_request(channel, *exit_code)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
         }
         // Echo probe: bounce received bytes straight back. Proves bytes made
         // a real round trip through the transport and back into the client's

@@ -1779,6 +1779,242 @@ fn ssh_keepalive_survives_server_inactivity_timeout_while_disabled_drops() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn ssh_startup_command_preserves_pre_success_motd_ahead_of_command_output() {
+    let dir = scratch_dir("startup-cmd-motd");
+    let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
+
+    let mut cfg = SshServerConfig::new(host_key);
+    cfg.accept_password = Some("pw".to_owned());
+    cfg.pre_shell_success_data = Some(b"MOTD_BANNER_FIRST\r\n".to_vec());
+    let server = LoopbackSshServer::spawn(cfg);
+
+    let settings = ssh_settings(server.port, "tester")
+        .with_startup_command(Some("STARTUP_AFTER_MOTD".to_owned()));
+    let session = SshTerminalSession::connect(
+        &settings,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn ssh session");
+
+    wait_for_connected(&session, Duration::from_secs(5));
+
+    // Wait until both the pre-Success MOTD banner and startup command echo are
+    // rendered in the terminal grid, and confirm the MOTD precedes the command.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found_order = false;
+    while Instant::now() < deadline {
+        if let Some(snap) = recv_latest_timeout(session.snapshots(), Duration::from_millis(50)) {
+            let motd_row =
+                (0..snap.size.rows).find(|&r| row_text(&snap, r).contains("MOTD_BANNER_FIRST"));
+            let cmd_row =
+                (0..snap.size.rows).find(|&r| row_text(&snap, r).contains("STARTUP_AFTER_MOTD"));
+            if let (Some(m), Some(c)) = (motd_row, cmd_row) {
+                assert!(
+                    m < c,
+                    "pre-Success MOTD row ({m}) must precede startup command row ({c})"
+                );
+                found_order = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        found_order,
+        "expected both MOTD_BANNER_FIRST and STARTUP_AFTER_MOTD in terminal grid"
+    );
+
+    session.shutdown();
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ssh_startup_command_channel_failure_transitions_to_failed_without_leaking_command() {
+    let dir = scratch_dir("startup-cmd-channel-failure");
+    let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
+
+    let mut cfg = SshServerConfig::new(host_key);
+    cfg.accept_password = Some("pw".to_owned());
+    cfg.fail_shell_request = true;
+    let server = LoopbackSshServer::spawn(cfg);
+
+    let settings = ssh_settings(server.port, "tester")
+        .with_startup_command(Some("PRIVATE_STARTUP_CMD_999".to_owned()));
+    let session = SshTerminalSession::connect(
+        &settings,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn ssh session");
+
+    match wait_for_terminal_status(&session, Duration::from_secs(5)) {
+        SessionStatus::Failed(reason) => {
+            assert!(
+                reason.to_lowercase().contains("shell request rejected"),
+                "expected shell rejection reason, got: {reason}"
+            );
+            assert!(
+                !reason.contains("PRIVATE_STARTUP_CMD_999"),
+                "failure reason must not echo raw startup command: {reason}"
+            );
+        }
+        other => panic!("expected Failed on ChannelMsg::Failure, got {other:?}"),
+    }
+
+    session.shutdown();
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ssh_startup_command_fast_exit_preserves_output_and_exit_status() {
+    let dir = scratch_dir("startup-cmd-fast-exit");
+    let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
+
+    let mut cfg = SshServerConfig::new(host_key);
+    cfg.accept_password = Some("pw".to_owned());
+    cfg.fast_exit_on_data = Some((b"FAST_EXIT_OUTPUT_OK\r\n".to_vec(), 0));
+    let server = LoopbackSshServer::spawn(cfg);
+
+    let settings = ssh_settings(server.port, "tester")
+        .with_startup_command(Some("echo FAST_EXIT_OUTPUT_OK; exit 0".to_owned()));
+    let session = SshTerminalSession::connect(
+        &settings,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        test_staging(),
+    )
+    .expect("spawn ssh session");
+
+    assert!(
+        wait_for_text(&session, "FAST_EXIT_OUTPUT_OK", Duration::from_secs(5)),
+        "expected fast-exiting startup command output to render in terminal grid"
+    );
+    match wait_for_terminal_status(&session, Duration::from_secs(5)) {
+        SessionStatus::Exited(exit) => {
+            assert_eq!(exit.code, 0, "expected exit code 0, got {exit:?}");
+            assert!(exit.success, "expected success == true, got {exit:?}");
+        }
+        other => panic!("expected SessionStatus::Exited(0), got {other:?}"),
+    }
+
+    session.shutdown();
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ssh_startup_command_stalled_shell_times_out_and_shutdown_returns_promptly() {
+    let dir = scratch_dir("startup-cmd-stalled-shell");
+    let (_hk_path, host_key, _hk_pub) = gen_keypair(&dir, "hostkey");
+
+    let mut cfg = SshServerConfig::new(host_key);
+    cfg.accept_password = Some("pw".to_owned());
+    cfg.stall_shell_request = true;
+    let server = LoopbackSshServer::spawn(cfg);
+
+    let settings = ssh_settings(server.port, "tester")
+        .with_startup_command(Some("SENSITIVE_STALL_CMD".to_owned()));
+
+    // 1. Stalled shell with short test override times out cleanly -> Failed.
+    let timed_out_session = RealSshTerminalSession::connect_with_shell_ready_timeout_for_test(
+        &settings,
+        SessionNetworkTarget::NativeResolution,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        TerminalOptions::default(),
+        test_staging(),
+        Duration::from_millis(200),
+    )
+    .expect("spawn ssh session");
+
+    match wait_for_terminal_status(&timed_out_session, Duration::from_secs(3)) {
+        SessionStatus::Failed(reason) => {
+            assert!(
+                reason.to_lowercase().contains("timed out"),
+                "expected timeout reason, got: {reason}"
+            );
+            assert!(
+                !reason.contains("SENSITIVE_STALL_CMD"),
+                "timeout reason must not echo raw startup command: {reason}"
+            );
+        }
+        other => panic!("expected Failed on stalled shell timeout, got {other:?}"),
+    }
+    timed_out_session.shutdown();
+
+    // 2. Cancelling while stalled transitions cleanly to Disconnected (never
+    //    stranded in Connecting) and shutdown() returns promptly without deadlocking.
+    let cancelled_session = RealSshTerminalSession::connect_with_shell_ready_timeout_for_test(
+        &settings,
+        SessionNetworkTarget::NativeResolution,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        TerminalOptions::default(),
+        test_staging(),
+        Duration::from_secs(10),
+    )
+    .expect("spawn ssh session");
+
+    // Let handshake + auth + shell_request reach the stalled wait.
+    std::thread::sleep(Duration::from_millis(80));
+    cancelled_session.cancel_handle().cancel();
+    let cancelled_status = wait_for_terminal_status(&cancelled_session, Duration::from_secs(2));
+    assert_eq!(
+        cancelled_status,
+        SessionStatus::Disconnected,
+        "cancelled shell-ready wait must transition to Disconnected, not stay Connecting"
+    );
+    let shutdown_started = Instant::now();
+    cancelled_session.shutdown();
+    assert!(
+        shutdown_started.elapsed() < Duration::from_millis(500),
+        "shutdown() after cancel took too long: {:?}",
+        shutdown_started.elapsed()
+    );
+
+    // 3. Direct shutdown() while stalled in shell-ready wait returns promptly.
+    let shutdown_session = RealSshTerminalSession::connect_with_shell_ready_timeout_for_test(
+        &settings,
+        SessionNetworkTarget::NativeResolution,
+        SshAuthInput::Password(Secret::from_string("pw".to_owned())),
+        Arc::new(AcceptAll),
+        known_hosts_in(&dir),
+        default_size(),
+        TerminalOptions::default(),
+        test_staging(),
+        Duration::from_secs(10),
+    )
+    .expect("spawn ssh session");
+
+    std::thread::sleep(Duration::from_millis(80));
+    let shutdown_started = Instant::now();
+    shutdown_session.shutdown();
+    assert!(
+        shutdown_started.elapsed() < Duration::from_millis(500),
+        "direct shutdown() during stalled shell wait deadlocked or exceeded budget: {:?}",
+        shutdown_started.elapsed()
+    );
+    assert_eq!(shutdown_session.status(), SessionStatus::Disconnected);
+
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Real-host integration test — needs a local `sshd`.
 // ---------------------------------------------------------------------------
