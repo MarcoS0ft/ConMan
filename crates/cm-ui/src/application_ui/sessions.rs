@@ -210,6 +210,17 @@ enum OpenPlacement {
         layout: PaneLayout,
         side: Side,
     },
+    Replace {
+        group: TabGroupId,
+        tab_row_id: i32,
+        replacing: SessionKey,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowserReconnectTarget {
+    Saved(ConnectionId),
+    GatewayTerminal,
 }
 
 #[derive(Debug)]
@@ -382,6 +393,7 @@ enum SessionAction {
         placement: OpenPlacement,
     },
     Close(SessionKey),
+    CloseForReconnect(SessionKey),
     Input(SessionKey),
     Resize(SessionKey, TerminalSize),
     Viewport(SessionKey, u32),
@@ -501,6 +513,7 @@ pub(crate) struct SessionUiState {
     next_tab_row_id: i32,
     pending: HashMap<RequestId, SessionAction>,
     quick_connect_pending: Option<RequestId>,
+    last_failed_open_target: Option<BrowserReconnectTarget>,
     pub(super) batch_rdp_inputs: bool,
     rdp_pointer_capture: Option<RdpPointerCapture>,
     rdp_input_batches: HashMap<SessionKey, RdpInputBatch>,
@@ -546,6 +559,7 @@ impl SessionUiState {
             next_tab_row_id: 0,
             pending: HashMap::new(),
             quick_connect_pending: None,
+            last_failed_open_target: None,
             batch_rdp_inputs: cfg!(target_arch = "wasm32"),
             rdp_pointer_capture: None,
             rdp_input_batches: HashMap::new(),
@@ -825,7 +839,7 @@ pub(super) fn reconcile_bootstrap_roster(
                     image: Image::default(),
                     pane_count: group.panes.len() as i32,
                     is_home: false,
-                    can_duplicate: false,
+                    can_duplicate: can_duplicate_view(ui, &state, view),
                     move_targets: Default::default(),
                     color_label: session_color_label(&state, view),
                 })
@@ -841,13 +855,17 @@ pub(super) fn reconcile_bootstrap_roster(
     refresh_browser_pane_move_targets(ui, shared);
     let current = {
         let state = shared.borrow();
-        state
-            .sessions
-            .current
-            .as_ref()
-            .map(|view| (view.kind, view.title.clone(), view.status.clone(), view.key))
+        state.sessions.current.as_ref().map(|view| {
+            (
+                view.kind,
+                view.title.clone(),
+                view.status.clone(),
+                view.key,
+                view.latest.clone(),
+            )
+        })
     };
-    if let Some((kind, title, status, key)) = current {
+    if let Some((kind, title, status, key, snap)) = current {
         ui.set_frame(Image::default());
         ui.set_rdp_frame(Image::default());
         ui.set_rdp_active(kind == ConnectionKind::Rdp);
@@ -856,12 +874,20 @@ pub(super) fn reconcile_bootstrap_roster(
         ui.set_overlay_connecting(status == "connecting");
         ui.set_overlay_error(status == "error");
         set_rdp_surface_key(ui, key);
+        publish_single_pane_scroll_state(
+            ui,
+            (kind != ConnectionKind::Rdp)
+                .then_some(snap.as_deref())
+                .flatten(),
+            true,
+        );
     } else if sessions.is_empty() {
         show_no_session_presentation(ui, shared);
     } else {
         ui.set_frame(Image::default());
         ui.set_rdp_frame(Image::default());
         ui.set_rdp_active(false);
+        publish_single_pane_scroll_state(ui, None, false);
     }
     rebuild_browser_pane_cells(ui, shared);
     refresh_session_actions(ui, shared);
@@ -948,9 +974,11 @@ pub(super) fn refresh_session_colors(ui: &AppWindow, shared: &SharedUiState) {
 }
 
 fn show_no_session_presentation(ui: &AppWindow, shared: &SharedUiState) {
+    shared.borrow_mut().sessions.last_failed_open_target = None;
     ui.set_frame(Image::default());
     ui.set_rdp_frame(Image::default());
     ui.set_rdp_active(false);
+    publish_single_pane_scroll_state(ui, None, false);
     ui.set_pane_layout(0);
     clear_browser_drop_overlay(ui, shared);
     ui.invoke_cancel_active_drags();
@@ -1484,7 +1512,7 @@ fn sync_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState, force_rebuild
         ui.set_frame(Image::default());
         ui.set_rdp_frame(Image::default());
         ui.set_rdp_active(false);
-    } else if let Some((key, kind, frame, rdp_frame)) = {
+    } else if let Some((key, kind, frame, rdp_frame, snap)) = {
         let state = shared.borrow();
         state.sessions.current.as_ref().map(|view| {
             (
@@ -1496,6 +1524,7 @@ fn sync_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState, force_rebuild
                 view.rdp_frame
                     .as_ref()
                     .map_or_else(Image::default, |frame| frame.rendered.image.clone()),
+                view.latest.clone(),
             )
         })
     } {
@@ -1503,6 +1532,61 @@ fn sync_browser_pane_cells(ui: &AppWindow, shared: &SharedUiState, force_rebuild
         ui.set_rdp_frame(rdp_frame);
         ui.set_rdp_active(kind == ConnectionKind::Rdp);
         set_rdp_surface_key(ui, key);
+        publish_single_pane_scroll_state(
+            ui,
+            (kind != ConnectionKind::Rdp)
+                .then_some(snap.as_deref())
+                .flatten(),
+            false,
+        );
+    }
+}
+
+fn publish_single_pane_scroll_state(ui: &AppWindow, snap: Option<&GridSnapshot>, bump_rev: bool) {
+    match snap {
+        Some(snap) => {
+            ui.set_term_scrollback_len(snap.scrollback_len.min(i32::MAX as u32) as i32);
+            ui.set_term_scroll_offset(snap.scroll_offset.min(i32::MAX as u32) as i32);
+            ui.set_term_view_rows(snap.size.rows as i32);
+        }
+        None => {
+            ui.set_term_scrollback_len(0);
+            ui.set_term_scroll_offset(0);
+            ui.set_term_view_rows(0);
+        }
+    }
+    if bump_rev {
+        ui.set_term_scroll_rev(ui.get_term_scroll_rev().wrapping_add(1));
+    }
+}
+
+fn scrub_ratio_to_offset(scrollback_len: u32, ratio: f32) -> Option<u32> {
+    if !ratio.is_finite() {
+        return None;
+    }
+    if scrollback_len == 0 {
+        return Some(0);
+    }
+    let travel = f64::from(ratio.clamp(0.0, 1.0));
+    Some((f64::from(scrollback_len) * (1.0 - travel)).round() as u32)
+}
+
+fn scrub_terminal_key(ui: &AppWindow, shared: &SharedUiState, key: SessionKey, ratio: f32) {
+    let target = {
+        let state = shared.borrow();
+        state
+            .sessions
+            .view(key)
+            .filter(|view| view.kind != ConnectionKind::Rdp && view.status != "error")
+            .and_then(|view| {
+                let snapshot = view.latest.as_ref()?;
+                let offset = scrub_ratio_to_offset(snapshot.scrollback_len, ratio)?;
+                let force = snapshot.scroll_offset != offset;
+                Some((offset, force))
+            })
+    };
+    if let Some((offset, force)) = target {
+        submit_viewport(ui, shared, key, offset, force);
     }
 }
 
@@ -1797,6 +1881,7 @@ fn retire_view(ui: &AppWindow, shared: &SharedUiState, mut view: SessionView, ac
         ui.set_frame(Image::default());
         ui.set_rdp_frame(Image::default());
         ui.set_rdp_active(false);
+        publish_single_pane_scroll_state(ui, None, false);
     }
     drop(view.frame.take());
     if let Some(source) = deferred_rdp {
@@ -1936,6 +2021,13 @@ fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
     ui.set_overlay_connecting(view.status == "connecting");
     ui.set_overlay_error(view.status == "error");
     set_rdp_surface_key(ui, key);
+    publish_single_pane_scroll_state(
+        ui,
+        (view.kind != ConnectionKind::Rdp)
+            .then_some(view.latest.as_deref())
+            .flatten(),
+        true,
+    );
     ui.set_launchpad_open(false);
     drop(current);
     if let Some(old_key) = old_key {
@@ -2044,6 +2136,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     wire_pane_manipulation(ui, shared);
     wire_pane_move(ui, shared);
     wire_session_drag(ui, shared);
+    wire_session_lifecycle_actions(ui, shared);
     wire_global_ctrl_shift_key(ui, shared);
     #[cfg(target_arch = "wasm32")]
     wire_browser_quick_connect(ui, shared);
@@ -2226,6 +2319,32 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             };
             if let Some((key, offset)) = data {
                 set_viewport(&ui, &shared, key, offset);
+            }
+        }
+    });
+
+    ui.on_pane_scroll_scrub({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |pane, ratio| {
+            if !ratio.is_finite() {
+                return;
+            }
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(pane) = usize::try_from(pane) else {
+                return;
+            };
+            let key = {
+                let state = shared.borrow();
+                usize::try_from(ui.get_active_tab())
+                    .ok()
+                    .and_then(|index| state.sessions.tab_order.get(index))
+                    .and_then(|group_id| state.sessions.pane_groups.get(group_id))
+                    .and_then(|group| group.panes.get(pane))
+                    .copied()
+            };
+            if let Some(key) = key {
+                scrub_terminal_key(&ui, &shared, key, ratio);
             }
         }
     });
@@ -2595,6 +2714,20 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             };
             if let Some((key, offset)) = data {
                 set_viewport(&ui, &shared, key, offset);
+            }
+        }
+    });
+
+    ui.on_scroll_scrub({
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        move |ratio| {
+            if !ratio.is_finite() {
+                return;
+            }
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(key) = current_key(&shared) {
+                scrub_terminal_key(&ui, &shared, key, ratio);
             }
         }
     });
@@ -3292,6 +3425,653 @@ pub(super) fn is_browser_session_launch_blocked(state: &super::state::UiState) -
         })
 }
 
+fn has_live_control(state: &super::state::UiState) -> bool {
+    !state.authority_latched_closed
+        && state.control
+            == Some(cm_core::application::ApplicationControl::ControlledByThisApplication)
+}
+
+fn can_duplicate_view(ui: &AppWindow, state: &super::state::UiState, view: &SessionView) -> bool {
+    if !has_live_control(state) {
+        return false;
+    }
+    if let Some(conn_id) = view.saved_connection_id {
+        return state
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| ws.connections.iter().any(|c| c.id == conn_id));
+    }
+    view.kind == ConnectionKind::LocalTerminal && can_open_gateway_terminal(ui, state)
+}
+
+pub(super) fn refresh_tab_can_duplicate(ui: &AppWindow, shared: &SharedUiState) {
+    let flags: Vec<(i32, bool)> = {
+        let state = shared.borrow();
+        state
+            .sessions
+            .tab_order
+            .iter()
+            .filter_map(|id| {
+                let group = state.sessions.pane_groups.get(id)?;
+                let key = group.focused_key()?;
+                let view = state.sessions.view(key)?;
+                Some((group.row_id, can_duplicate_view(ui, &state, view)))
+            })
+            .collect()
+    };
+    let tabs_model = ui.get_tabs();
+    for row_idx in 0..tabs_model.row_count() {
+        if let Some(mut row) = tabs_model.row_data(row_idx)
+            && let Some((_, can_dup)) = flags.iter().find(|(id, _)| *id == row.id)
+            && row.can_duplicate != *can_dup
+        {
+            row.can_duplicate = *can_dup;
+            tabs_model.set_row_data(row_idx, row);
+        }
+    }
+}
+
+fn open_gateway_terminal_new_tab(ui: &AppWindow, shared: &SharedUiState) {
+    ui.invoke_dismiss_settings_page();
+    let (live_control, local_allowed) = {
+        let state = shared.borrow();
+        (
+            has_live_control(&state),
+            can_open_gateway_terminal(ui, &state),
+        )
+    };
+    if !live_control {
+        super::push_toast(
+            ui,
+            shared,
+            "This workspace is read-only in the current browser.",
+        );
+        return;
+    }
+    if !local_allowed {
+        super::push_toast(ui, shared, "Local shell is not available in this browser.");
+        return;
+    }
+    let (count, limits) = {
+        let state = shared.borrow();
+        let live = state.sessions.current.iter().count() + state.sessions.background.len();
+        let pending = state
+            .sessions
+            .pending
+            .values()
+            .filter(|action| matches!(action, SessionAction::Open { .. }))
+            .count();
+        (
+            live + pending,
+            state
+                .bootstrap
+                .as_ref()
+                .map(|bootstrap| bootstrap.limits.max_sessions),
+        )
+    };
+    let max_sessions = limits.unwrap_or(1).min(8) as usize;
+    if count >= max_sessions {
+        super::push_toast(ui, shared, "The session limit has been reached.");
+        return;
+    }
+    let has_active = current_key(shared).is_some();
+    if !has_active {
+        ui.set_overlay_error(false);
+        ui.set_overlay_connecting(true);
+        ui.set_launchpad_open(false);
+        ui.set_session_identity("Local shell".into());
+        ui.set_connecting_kind("localterminal".into());
+        ui.set_session_status("connecting".into());
+    }
+    if submit_session(
+        ui,
+        shared,
+        AppCommand::OpenSession {
+            target: SessionTarget::GatewayTerminal,
+            size: INITIAL_SIZE,
+        },
+        SessionAction::Open {
+            title: "Local shell".into(),
+            kind: ConnectionKind::LocalTerminal,
+            saved_connection_id: None,
+            placement: OpenPlacement::NewTab,
+        },
+    )
+    .is_none()
+        && !has_active
+    {
+        shared.borrow_mut().sessions.last_failed_open_target =
+            Some(BrowserReconnectTarget::GatewayTerminal);
+        ui.set_session_status("error".into());
+        ui.set_overlay_connecting(false);
+        ui.set_overlay_error(true);
+        ui.set_error_reason("Session request was not accepted".into());
+        ui.set_error_detail("The application could not queue the session request.".into());
+    }
+}
+
+fn reconnect_browser_tab(ui: &AppWindow, shared: &SharedUiState, tab_idx: Option<usize>) {
+    struct ReconnectReplacePlan {
+        group_id: TabGroupId,
+        tab_row_id: i32,
+        tab_index: usize,
+        old_key: SessionKey,
+        old_kind: ConnectionKind,
+        old_status: String,
+        target: SessionTarget,
+        title: String,
+        kind: ConnectionKind,
+        saved_connection_id: Option<ConnectionId>,
+    }
+
+    enum ReconnectCheck {
+        ReadOnly,
+        AlreadyReconnecting,
+        DeletedConnection,
+        LocalUnavailable,
+        UnsavedQuickConnect,
+        LimitReached,
+        NoTarget,
+        OpenFresh(BrowserReconnectTarget),
+        Replace(Box<ReconnectReplacePlan>),
+    }
+
+    let check = {
+        let state = shared.borrow();
+        if !has_live_control(&state) {
+            ReconnectCheck::ReadOnly
+        } else {
+            let resolved_idx = tab_idx.or_else(|| {
+                state
+                    .sessions
+                    .current
+                    .as_ref()
+                    .and_then(|view| state.sessions.tab_index_for_key(view.key))
+            });
+            match resolved_idx {
+                None => match state.sessions.last_failed_open_target {
+                    Some(target) if tab_idx.is_none() => ReconnectCheck::OpenFresh(target),
+                    _ => ReconnectCheck::NoTarget,
+                },
+                Some(resolved_idx) => {
+                    if let Some(&group_id) = state.sessions.tab_order.get(resolved_idx)
+                        && let Some(group) = state.sessions.pane_groups.get(&group_id)
+                        && let Some(old_key) = group.focused_key()
+                        && let Some(view) = state.sessions.view(old_key)
+                    {
+                        let already_reconnecting = state.sessions.pending.values().any(|action| {
+                            matches!(
+                                action,
+                                SessionAction::Open {
+                                    placement: OpenPlacement::Replace { replacing, .. },
+                                    ..
+                                } if *replacing == old_key
+                            )
+                        });
+                        if already_reconnecting {
+                            ReconnectCheck::AlreadyReconnecting
+                        } else {
+                            let target_info =
+                                if let Some(conn_id) = view.saved_connection_id {
+                                    match state.workspace.as_ref().and_then(|ws| {
+                                        ws.connections.iter().find(|c| c.id == conn_id)
+                                    }) {
+                                        Some(conn) => Ok((
+                                            SessionTarget::Saved(conn_id),
+                                            conn.name.clone(),
+                                            conn.kind,
+                                            Some(conn_id),
+                                        )),
+                                        None => Err(ReconnectCheck::DeletedConnection),
+                                    }
+                                } else if view.kind == ConnectionKind::LocalTerminal {
+                                    if can_open_gateway_terminal(ui, &state) {
+                                        Ok((
+                                            SessionTarget::GatewayTerminal,
+                                            "Local shell".to_owned(),
+                                            ConnectionKind::LocalTerminal,
+                                            None,
+                                        ))
+                                    } else {
+                                        Err(ReconnectCheck::LocalUnavailable)
+                                    }
+                                } else {
+                                    Err(ReconnectCheck::UnsavedQuickConnect)
+                                };
+                            match target_info {
+                                Err(reason) => reason,
+                                Ok((target, title, kind, saved_connection_id)) => {
+                                    let live: Vec<_> = state
+                                        .sessions
+                                        .current
+                                        .iter()
+                                        .chain(state.sessions.background.values())
+                                        .filter(|candidate| candidate.key != old_key)
+                                        .collect();
+                                    let pending: Vec<_> = state
+                                        .sessions
+                                        .pending
+                                        .values()
+                                        .filter_map(|action| match action {
+                                            SessionAction::Open { kind, .. } => Some(*kind),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    let (max_sessions, max_rdp) = state
+                                        .bootstrap
+                                        .as_ref()
+                                        .map(|b| (b.limits.max_sessions, b.limits.max_rdp_sessions))
+                                        .unwrap_or((1, 1));
+                                    let total_count = live.len() + pending.len();
+                                    let rdp_count = live
+                                        .iter()
+                                        .filter(|v| v.kind == ConnectionKind::Rdp)
+                                        .count()
+                                        + pending
+                                            .iter()
+                                            .filter(|k| **k == ConnectionKind::Rdp)
+                                            .count();
+                                    if total_count >= max_sessions.min(8) as usize
+                                        || (kind == ConnectionKind::Rdp
+                                            && rdp_count >= max_rdp.min(2) as usize)
+                                    {
+                                        ReconnectCheck::LimitReached
+                                    } else {
+                                        ReconnectCheck::Replace(Box::new(ReconnectReplacePlan {
+                                            group_id,
+                                            tab_row_id: group.row_id,
+                                            tab_index: resolved_idx,
+                                            old_key,
+                                            old_kind: view.kind,
+                                            old_status: view.status.clone(),
+                                            target,
+                                            title,
+                                            kind,
+                                            saved_connection_id,
+                                        }))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        ReconnectCheck::NoTarget
+                    }
+                }
+            }
+        }
+    };
+
+    match check {
+        ReconnectCheck::ReadOnly => {
+            super::push_toast(
+                ui,
+                shared,
+                "This workspace is read-only in the current browser.",
+            );
+        }
+        ReconnectCheck::AlreadyReconnecting => {
+            super::push_toast(ui, shared, "This connection is already reconnecting.");
+        }
+        ReconnectCheck::DeletedConnection => {
+            super::push_toast(ui, shared, "This connection is no longer in the workspace.");
+        }
+        ReconnectCheck::LocalUnavailable => {
+            super::push_toast(ui, shared, "Local shell is not available in this browser.");
+        }
+        ReconnectCheck::UnsavedQuickConnect => {
+            super::push_toast(
+                ui,
+                shared,
+                "Unsaved quick-connect sessions cannot reconnect without re-entering the password.",
+            );
+        }
+        ReconnectCheck::LimitReached => {
+            super::push_toast(ui, shared, "The session limit has been reached.");
+        }
+        ReconnectCheck::NoTarget => {}
+        ReconnectCheck::OpenFresh(BrowserReconnectTarget::Saved(conn_id)) => {
+            let exists = shared.borrow().workspace.as_ref().is_some_and(|ws| {
+                ws.connections
+                    .iter()
+                    .any(|connection| connection.id == conn_id)
+            });
+            if !exists {
+                super::push_toast(ui, shared, "This connection is no longer in the workspace.");
+                return;
+            }
+            open_saved_connection(ui, shared, conn_id, OpenPlacement::NewTab);
+        }
+        ReconnectCheck::OpenFresh(BrowserReconnectTarget::GatewayTerminal) => {
+            open_gateway_terminal_new_tab(ui, shared);
+        }
+        ReconnectCheck::Replace(plan) => {
+            let ReconnectReplacePlan {
+                group_id,
+                tab_row_id,
+                tab_index,
+                old_key,
+                old_kind,
+                old_status,
+                target,
+                title,
+                kind,
+                saved_connection_id,
+            } = *plan;
+            ui.invoke_dismiss_settings_page();
+            if shared
+                .borrow()
+                .sessions
+                .terminal_search
+                .target
+                .is_some_and(|t| t.key == old_key)
+            {
+                close_terminal_search(ui, shared);
+            }
+            if old_kind == ConnectionKind::Rdp
+                && old_status == "connected"
+                && (!release_session_inputs(ui, shared, old_key)
+                    || !flush_rdp_input_batch(ui, shared, old_key))
+            {
+                super::push_toast(
+                    ui,
+                    shared,
+                    "Release held remote input before reconnecting this session.",
+                );
+                return;
+            }
+            super::browser_clipboard::retire(
+                ui,
+                shared,
+                super::BrowserClipboardSessionKey {
+                    session_id: old_key.id,
+                    generation: old_key.generation,
+                },
+            );
+            let close_already_queued = shared.borrow().sessions.pending.values().any(|action| {
+                matches!(
+                    action,
+                    SessionAction::Close(pending) | SessionAction::CloseForReconnect(pending)
+                        if *pending == old_key
+                )
+            });
+            if !close_already_queued
+                && submit_session(
+                    ui,
+                    shared,
+                    AppCommand::CloseSession {
+                        session_id: old_key.id,
+                        session_generation: old_key.generation,
+                    },
+                    SessionAction::CloseForReconnect(old_key),
+                )
+                .is_none()
+            {
+                return;
+            }
+            let is_active = {
+                let mut state = shared.borrow_mut();
+                if let Some(view) = state.sessions.view_mut(old_key) {
+                    view.status = "connecting".to_owned();
+                }
+                state
+                    .sessions
+                    .current
+                    .as_ref()
+                    .is_some_and(|view| view.key == old_key)
+            };
+            if let Some(mut row) = ui.get_tabs().row_data(tab_index) {
+                row.status = "connecting".into();
+                ui.get_tabs().set_row_data(tab_index, row);
+            }
+            if is_active {
+                ui.set_overlay_error(false);
+                ui.set_overlay_connecting(true);
+                ui.set_launchpad_open(false);
+                ui.set_session_identity(title.clone().into());
+                ui.set_connecting_kind(format!("{kind:?}").to_lowercase().into());
+                ui.set_session_status("connecting".into());
+            }
+            sync_browser_pane_cells_in_place(ui, shared);
+            if submit_session(
+                ui,
+                shared,
+                AppCommand::OpenSession {
+                    target,
+                    size: INITIAL_SIZE,
+                },
+                SessionAction::Open {
+                    title,
+                    kind,
+                    saved_connection_id,
+                    placement: OpenPlacement::Replace {
+                        group: group_id,
+                        tab_row_id,
+                        replacing: old_key,
+                    },
+                },
+            )
+            .is_some()
+            {
+                if let Some(conn_id) = saved_connection_id {
+                    shared
+                        .borrow_mut()
+                        .record_session_recent(conn_id, crate::tree::now_secs());
+                    refresh_recents(ui, shared);
+                }
+                refresh_session_actions(ui, shared);
+            } else {
+                fail_session(
+                    ui,
+                    shared,
+                    old_key,
+                    "The application could not queue the reconnect request.",
+                );
+            }
+        }
+    }
+}
+
+fn wire_session_lifecycle_actions(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_reconnect({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            reconnect_browser_tab(&ui, &shared, None);
+        }
+    });
+
+    ui.on_tab_reconnect({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            reconnect_browser_tab(&ui, &shared, Some(index));
+        }
+    });
+
+    ui.on_edit_failed_profile({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            enum EditCheck {
+                NoSavedConnection,
+                RefreshRequired,
+                ReadOnly,
+                DeletedConnection,
+                Open(ConnectionId),
+            }
+            let check = {
+                let state = shared.borrow();
+                let saved_id = state
+                    .sessions
+                    .current
+                    .as_ref()
+                    .and_then(|view| view.saved_connection_id)
+                    .or_else(|| match state.sessions.last_failed_open_target {
+                        Some(BrowserReconnectTarget::Saved(id)) => Some(id),
+                        _ => None,
+                    });
+                match saved_id {
+                    None => EditCheck::NoSavedConnection,
+                    Some(conn_id) => {
+                        if state.refresh_required {
+                            EditCheck::RefreshRequired
+                        } else if !has_live_control(&state) || !ui.get_workspace_writable() {
+                            EditCheck::ReadOnly
+                        } else if state
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|ws| ws.connections.iter().any(|c| c.id == conn_id))
+                        {
+                            EditCheck::Open(conn_id)
+                        } else {
+                            EditCheck::DeletedConnection
+                        }
+                    }
+                }
+            };
+            match check {
+                EditCheck::NoSavedConnection => {
+                    super::push_toast(
+                        &ui,
+                        &shared,
+                        "This session is not linked to a saved connection.",
+                    );
+                }
+                EditCheck::RefreshRequired => {
+                    super::push_toast(&ui, &shared, "Workspace changed; refresh before editing.");
+                }
+                EditCheck::ReadOnly => {
+                    super::push_toast(
+                        &ui,
+                        &shared,
+                        "This workspace is read-only in the current browser.",
+                    );
+                }
+                EditCheck::DeletedConnection => {
+                    super::push_toast(
+                        &ui,
+                        &shared,
+                        "This connection is no longer in the workspace.",
+                    );
+                }
+                EditCheck::Open(conn_id) => {
+                    if !super::workspace::open_profile_editor_for_connection(&ui, &shared, conn_id)
+                    {
+                        super::push_toast(
+                            &ui,
+                            &shared,
+                            "This connection is no longer in the workspace.",
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    ui.on_tab_disconnect({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            request_browser_tab_close(&ui, &shared, index);
+        }
+    });
+
+    ui.on_tab_duplicate({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            enum DuplicateCheck {
+                ReadOnly,
+                NoTarget,
+                DeletedConnection,
+                LocalUnavailable,
+                UnsavedQuickConnect,
+                Saved(ConnectionId),
+                GatewayTerminal,
+            }
+            let check = {
+                let state = shared.borrow();
+                if !has_live_control(&state) {
+                    DuplicateCheck::ReadOnly
+                } else if let Some(&group_id) = state.sessions.tab_order.get(index)
+                    && let Some(group) = state.sessions.pane_groups.get(&group_id)
+                    && let Some(key) = group.focused_key()
+                    && let Some(view) = state.sessions.view(key)
+                {
+                    if let Some(conn_id) = view.saved_connection_id {
+                        if state
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|ws| ws.connections.iter().any(|c| c.id == conn_id))
+                        {
+                            DuplicateCheck::Saved(conn_id)
+                        } else {
+                            DuplicateCheck::DeletedConnection
+                        }
+                    } else if view.kind == ConnectionKind::LocalTerminal {
+                        if can_open_gateway_terminal(&ui, &state) {
+                            DuplicateCheck::GatewayTerminal
+                        } else {
+                            DuplicateCheck::LocalUnavailable
+                        }
+                    } else {
+                        DuplicateCheck::UnsavedQuickConnect
+                    }
+                } else {
+                    DuplicateCheck::NoTarget
+                }
+            };
+            match check {
+                DuplicateCheck::ReadOnly => {
+                    super::push_toast(
+                        &ui,
+                        &shared,
+                        "This workspace is read-only in the current browser.",
+                    );
+                }
+                DuplicateCheck::NoTarget => {}
+                DuplicateCheck::DeletedConnection => {
+                    super::push_toast(
+                        &ui,
+                        &shared,
+                        "This connection is no longer in the workspace.",
+                    );
+                }
+                DuplicateCheck::LocalUnavailable => {
+                    super::push_toast(&ui, &shared, "Local shell is not available in this browser.");
+                }
+                DuplicateCheck::UnsavedQuickConnect => {
+                    super::push_toast(
+                        &ui,
+                        &shared,
+                        "Unsaved quick-connect sessions cannot be duplicated without re-entering credentials.",
+                    );
+                }
+                DuplicateCheck::Saved(conn_id) => {
+                    open_saved_connection(&ui, &shared, conn_id, OpenPlacement::NewTab);
+                }
+                DuplicateCheck::GatewayTerminal => {
+                    open_gateway_terminal_new_tab(&ui, &shared);
+                }
+            }
+        }
+    });
+}
+
 pub(super) fn can_open_gateway_terminal(ui: &AppWindow, state: &super::state::UiState) -> bool {
     ui.get_local_terminal_available()
         && state.bootstrap.as_ref().is_some_and(|bootstrap| {
@@ -3351,6 +4131,7 @@ fn focus_browser_pane(ui: &AppWindow, shared: &SharedUiState, pane: usize) -> bo
         }
     }
     refresh_session_colors(ui, shared);
+    refresh_tab_can_duplicate(ui, shared);
     if let Some(tab_index) = index {
         let title = {
             let state = shared.borrow();
@@ -4034,7 +4815,7 @@ fn rebuild_browser_tab_rows(ui: &AppWindow, shared: &SharedUiState) {
                     image,
                     pane_count: group.panes.len() as i32,
                     is_home: false,
-                    can_duplicate: false,
+                    can_duplicate: can_duplicate_view(ui, &state, view),
                     move_targets: Default::default(),
                     color_label: session_color_label(&state, view),
                 })
@@ -7099,6 +7880,7 @@ pub(super) fn refresh_session_actions(ui: &AppWindow, shared: &SharedUiState) {
                     == Some(cm_core::application::ApplicationControl::ControlledByThisApplication),
         );
     }
+    refresh_tab_can_duplicate(ui, shared);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -7885,6 +8667,8 @@ fn open_saved_connection(
             .record_session_recent(id, crate::tree::now_secs());
         refresh_recents(ui, shared);
     } else if !has_active {
+        shared.borrow_mut().sessions.last_failed_open_target =
+            Some(BrowserReconnectTarget::Saved(id));
         ui.set_session_status("error".into());
         ui.set_overlay_connecting(false);
         ui.set_overlay_error(true);
@@ -8053,6 +8837,7 @@ fn retire_surface(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) -> Op
         ui.set_frame(Image::default());
         ui.set_rdp_frame(Image::default());
         ui.set_rdp_active(false);
+        publish_single_pane_scroll_state(ui, None, false);
     }
     drop(previous_frame);
     if let Some(source) = deferred_rdp {
@@ -8206,6 +8991,7 @@ fn present_terminal_surface(
     }
     if rendered.3 {
         ui.set_frame(rendered.0);
+        publish_single_pane_scroll_state(ui, Some(surface.as_ref()), false);
     }
     sync_browser_pane_cells_in_place(ui, shared);
     drop(rendered.1);
@@ -8729,7 +9515,7 @@ pub(super) fn handle_completion(
                             if let Some(current) = state.sessions.current.replace(view) {
                                 state.sessions.background.insert(current.key, current);
                             }
-                            Some((index, row_id, true, 1, None))
+                            Some((index, row_id, true, 1, 0i32, None, None, false))
                         } else {
                             None
                         }
@@ -8774,10 +9560,10 @@ pub(super) fn handle_completion(
                                     if !focus_new {
                                         group_state.set_focused(prev_focused);
                                     }
-                                    Some((group_state.panes.len() as i32, new_id))
+                                    Some((group_state.panes.len() as i32, new_id as i32))
                                 },
                             );
-                            if let Some((count, _new_id)) = split_result {
+                            if let Some((count, new_id)) = split_result {
                                 let unfocused_anchor = if focus_new {
                                     if let Some(current) = state.sessions.current.replace(view) {
                                         state.sessions.background.insert(current.key, current);
@@ -8787,7 +9573,87 @@ pub(super) fn handle_completion(
                                     state.sessions.background.insert(key, view);
                                     None
                                 };
-                                Some((index, tab_row_id, focus_new, count, unfocused_anchor))
+                                Some((
+                                    index,
+                                    tab_row_id,
+                                    focus_new,
+                                    count,
+                                    new_id,
+                                    unfocused_anchor,
+                                    None,
+                                    false,
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    OpenPlacement::Replace {
+                        group,
+                        tab_row_id,
+                        replacing,
+                    } => {
+                        let index = state
+                            .sessions
+                            .tab_order
+                            .iter()
+                            .position(|candidate| *candidate == group);
+                        let pane_idx = state
+                            .sessions
+                            .pane_groups
+                            .get(&group)
+                            .filter(|pane_group| pane_group.row_id == tab_row_id)
+                            .and_then(|pane_group| {
+                                pane_group.panes.iter().position(|k| *k == replacing)
+                            });
+                        let row_valid = index
+                            .and_then(|index| ui.get_tabs().row_data(index))
+                            .is_some_and(|row| row.id == tab_row_id);
+                        if let (Some(index), Some(pane_idx), true) = (index, pane_idx, row_valid) {
+                            let focus_new = state
+                                .sessions
+                                .current
+                                .as_ref()
+                                .is_some_and(|current| current.key == replacing);
+                            let count = if let Some(group_state) =
+                                state.sessions.pane_groups.get_mut(&group)
+                            {
+                                group_state.panes[pane_idx] = key;
+                                group_state.panes.len() as i32
+                            } else {
+                                0
+                            };
+                            if count > 0 {
+                                state.sessions.zoom_deferred_terminal.remove(&replacing);
+                                state.sessions.pending_challenges.remove(&replacing);
+                                state.sessions.pressed_rdp_keys.remove(&replacing);
+                                state.sessions.rdp_input_batches.remove(&replacing);
+                                if state
+                                    .sessions
+                                    .rdp_pointer_capture
+                                    .is_some_and(|capture| capture.key == replacing)
+                                {
+                                    state.sessions.rdp_pointer_capture = None;
+                                }
+                                let replaced = if focus_new {
+                                    state.sessions.current.replace(view)
+                                } else {
+                                    let old = state.sessions.background.remove(&replacing);
+                                    state.sessions.background.insert(key, view);
+                                    old
+                                };
+                                Some((
+                                    index,
+                                    tab_row_id,
+                                    focus_new,
+                                    count,
+                                    pane_idx as i32,
+                                    None,
+                                    replaced,
+                                    true,
+                                ))
                             } else {
                                 None
                             }
@@ -8797,7 +9663,16 @@ pub(super) fn handle_completion(
                     }
                 }
             };
-            let Some((tab_index, tab_id, focused, pane_count, unfocused_anchor)) = attachment
+            let Some((
+                tab_index,
+                tab_id,
+                focused,
+                pane_count,
+                attached_pane,
+                unfocused_anchor,
+                replaced_view,
+                is_replace,
+            )) = attachment
             else {
                 let _ = submit_session(
                     ui,
@@ -8815,7 +9690,32 @@ pub(super) fn handle_completion(
                 );
                 return true;
             };
-            let (color_label, effective_title) = {
+            shared.borrow_mut().sessions.last_failed_open_target = None;
+            if let Some(old_view) = replaced_view {
+                let old_key = old_view.key;
+                let deferred_rdp = shared
+                    .borrow_mut()
+                    .sessions
+                    .zoom_deferred_rdp
+                    .remove(&old_key);
+                if let Some(source) = deferred_rdp {
+                    shared.borrow().rdp_presentation_observer.retired(
+                        old_key.id,
+                        old_key.generation,
+                        source,
+                    );
+                }
+                super::browser_clipboard::retire(
+                    ui,
+                    shared,
+                    super::BrowserClipboardSessionKey {
+                        session_id: old_key.id,
+                        generation: old_key.generation,
+                    },
+                );
+                retire_view(ui, shared, old_view, false);
+            }
+            let (color_label, effective_title, can_duplicate) = {
                 let state = shared.borrow();
                 let color = state.workspace.as_ref().map_or(0, |ws| {
                     crate::tree::effective_connection_color_idx(
@@ -8831,10 +9731,14 @@ pub(super) fn handle_completion(
                     .and_then(|gid| state.sessions.pane_groups.get(gid))
                     .map(|group| group.effective_title(&state.sessions))
                     .unwrap_or_else(|| title_text.clone());
-                (color, title)
+                let can_dup = state
+                    .sessions
+                    .view(key)
+                    .is_some_and(|view| can_duplicate_view(ui, &state, view));
+                (color, title, can_dup)
             };
             let mut rows: Vec<_> = ui.get_tabs().iter().collect();
-            if pane_count == 1 {
+            if !is_replace && pane_count == 1 {
                 rows.push(TabItem {
                     title: effective_title.into(),
                     id: tab_id,
@@ -8842,15 +9746,22 @@ pub(super) fn handle_completion(
                     image: Image::default(),
                     pane_count,
                     is_home: false,
-                    can_duplicate: false,
+                    can_duplicate,
                     move_targets: Default::default(),
                     color_label,
                 });
             } else if let Some(row) = rows.iter_mut().find(|row| row.id == tab_id) {
                 row.pane_count = pane_count;
-                if focused {
+                if is_replace && (focused || pane_count == 1) {
+                    row.title = effective_title.into();
+                    row.status = status_text(initial_status).into();
+                    row.image = Image::default();
+                    row.color_label = color_label;
+                    row.can_duplicate = can_duplicate;
+                } else if focused {
                     row.title = effective_title.into();
                     row.color_label = color_label;
+                    row.can_duplicate = can_duplicate;
                 }
             }
             ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(rows))));
@@ -8863,7 +9774,7 @@ pub(super) fn handle_completion(
             if focused {
                 invalidate_rdp_geometry(shared);
                 ui.set_active_tab(tab_index as i32);
-                ui.set_active_pane(pane_count - 1);
+                ui.set_active_pane(attached_pane);
                 ui.set_session_identity(title_text.into());
                 ui.set_session_status(status_text(initial_status).into());
                 ui.set_overlay_connecting(
@@ -8876,6 +9787,7 @@ pub(super) fn handle_completion(
                 ui.set_launchpad_open(false);
                 ui.set_frame(Image::default());
                 ui.set_rdp_frame(Image::default());
+                publish_single_pane_scroll_state(ui, None, true);
                 set_rdp_surface_key(ui, key);
                 ui.set_rdp_active(session.kind == ConnectionKind::Rdp);
                 if let Some(outgoing) = unfocused_anchor {
@@ -8949,7 +9861,15 @@ pub(super) fn handle_completion(
                 .into(),
             );
         }
-        (SessionAction::Open { .. }, Err(error)) => {
+        (
+            SessionAction::Open {
+                kind,
+                saved_connection_id,
+                placement,
+                ..
+            },
+            Err(error),
+        ) => {
             let another_open_pending = shared
                 .borrow()
                 .sessions
@@ -8961,7 +9881,28 @@ pub(super) fn handle_completion(
                 state.sessions.pending_challenges.clear();
                 state.sessions.early_status.clear();
             }
-            if current_key(shared).is_none() && !another_open_pending {
+            if let OpenPlacement::Replace { replacing, .. } = placement {
+                if shared.borrow().sessions.view(replacing).is_some() {
+                    fail_session(
+                        ui,
+                        shared,
+                        replacing,
+                        &format!("Session could not be opened: {error:?}"),
+                    );
+                } else {
+                    super::push_toast(
+                        ui,
+                        shared,
+                        &format!("Session could not be opened: {error:?}"),
+                    );
+                }
+            } else if current_key(shared).is_none() && !another_open_pending {
+                shared.borrow_mut().sessions.last_failed_open_target = saved_connection_id
+                    .map(BrowserReconnectTarget::Saved)
+                    .or_else(|| {
+                        (kind == ConnectionKind::LocalTerminal)
+                            .then_some(BrowserReconnectTarget::GatewayTerminal)
+                    });
                 ui.set_overlay_connecting(false);
                 ui.set_overlay_error(true);
                 ui.set_session_status("error".into());
@@ -8975,6 +9916,21 @@ pub(super) fn handle_completion(
                 );
             }
         }
+        (SessionAction::CloseForReconnect(key), Ok(AppResult::SessionClosed))
+        | (SessionAction::CloseForReconnect(key), Err(AppError::StaleSession))
+            if shared.borrow().sessions.view(key).is_some() =>
+        {
+            super::browser_clipboard::retire(
+                ui,
+                shared,
+                super::BrowserClipboardSessionKey {
+                    session_id: key.id,
+                    generation: key.generation,
+                },
+            );
+            let _ = retire_surface(ui, shared, key);
+        }
+        (SessionAction::CloseForReconnect(_), _) => {}
         (SessionAction::Close(key), Ok(AppResult::SessionClosed))
             if shared.borrow().sessions.view(key).is_some() =>
         {
@@ -17317,6 +18273,551 @@ mod tests {
         assert!(
             rev4 > rev3,
             "reconcile_bootstrap_roster must cancel active drags"
+        );
+    }
+
+    #[test]
+    fn browser_terminal_scrollbar_scrub_single_and_unfocused_split_pane() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap.workspace.connections =
+            vec![test_ssh_conn(3201, "Alpha"), test_ssh_conn(3202, "Beta")];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+
+        // 1. Open single-pane terminal session and deliver a scrollback snapshot.
+        open_saved_connection(&ui, &shared, ConnectionId::new(3201), OpenPlacement::NewTab);
+        let (req0, _) = app.0.borrow_mut().take_command().expect("open pane 0");
+        let k0 = SessionKey {
+            id: SessionId(3201),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req0,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k0.id,
+                generation: k0.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3201)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        present_terminal_surface(&ui, &shared, k0, &terminal_search_surface(100, 0));
+        assert_eq!(ui.get_term_scrollback_len(), 100);
+        assert_eq!(ui.get_term_scroll_offset(), 0);
+        assert!(ui.get_term_view_rows() > 0);
+
+        // Non-finite ratios are ignored without submitting SetViewport.
+        ui.invoke_scroll_scrub(f32::NAN);
+        ui.invoke_scroll_scrub(f32::INFINITY);
+        ui.invoke_scroll_scrub(f32::NEG_INFINITY);
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        // Midpoint, underflow (-1.0 -> top/oldest), overflow (2.0 -> live tail).
+        ui.invoke_scroll_scrub(0.5);
+        assert!(matches!(
+            app.0.borrow_mut().take_command(),
+            Some((_, AppCommand::SetViewport { session_id, session_generation, offset: 50 }))
+                if session_id == k0.id && session_generation == k0.generation
+        ));
+        ui.invoke_scroll_scrub(-1.0);
+        assert!(matches!(
+            app.0.borrow_mut().take_command(),
+            Some((_, AppCommand::SetViewport { session_id, session_generation, offset: 100 }))
+                if session_id == k0.id && session_generation == k0.generation
+        ));
+        ui.invoke_scroll_scrub(2.0);
+        assert!(matches!(
+            app.0.borrow_mut().take_command(),
+            Some((_, AppCommand::SetViewport { session_id, session_generation, offset: 0 }))
+                if session_id == k0.id && session_generation == k0.generation
+        ));
+
+        // Presenting updated snapshot refreshes single-pane scrollbar offset.
+        present_terminal_surface(&ui, &shared, k0, &terminal_search_surface(100, 50));
+        assert_eq!(ui.get_term_scroll_offset(), 50);
+
+        // 2. Split tab with a second terminal pane (pane 1 becomes focused; pane 0 unfocused).
+        open_saved_connection_in_split(
+            &ui,
+            &shared,
+            ConnectionId::new(3202),
+            PaneLayout::HSplit,
+            Side::After,
+        );
+        let (req1, _) = app.0.borrow_mut().take_command().expect("open pane 1");
+        let k1 = SessionKey {
+            id: SessionId(3202),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req1,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k1.id,
+                generation: k1.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3202)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        present_terminal_surface(&ui, &shared, k0, &terminal_search_surface(80, 0));
+        present_terminal_surface(&ui, &shared, k1, &terminal_search_surface(80, 0));
+        assert_eq!(ui.get_active_pane(), 1);
+        assert_eq!(current_key(&shared), Some(k1));
+
+        // Non-finite and out-of-bounds pane scrubs do nothing and do not steal focus.
+        ui.invoke_pane_scroll_scrub(0, f32::NAN);
+        ui.invoke_pane_scroll_scrub(0, f32::INFINITY);
+        ui.invoke_pane_scroll_scrub(0, f32::NEG_INFINITY);
+        ui.invoke_pane_scroll_scrub(-1, 0.5);
+        ui.invoke_pane_scroll_scrub(9, 0.5);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert_eq!(ui.get_active_pane(), 1);
+        assert_eq!(current_key(&shared), Some(k1));
+
+        // Scrubbing unfocused pane 0 updates its viewport without stealing focus from pane 1.
+        ui.invoke_pane_scroll_scrub(0, 0.25);
+        assert!(matches!(
+            app.0.borrow_mut().take_command(),
+            Some((_, AppCommand::SetViewport { session_id, session_generation, offset: 60 }))
+                if session_id == k0.id && session_generation == k0.generation
+        ));
+        assert_eq!(ui.get_active_pane(), 1);
+        assert_eq!(current_key(&shared), Some(k1));
+
+        ui.invoke_pane_scroll_scrub(0, -1.0);
+        assert!(matches!(
+            app.0.borrow_mut().take_command(),
+            Some((_, AppCommand::SetViewport { session_id, session_generation, offset: 80 }))
+                if session_id == k0.id && session_generation == k0.generation
+        ));
+        ui.invoke_pane_scroll_scrub(0, 2.0);
+        assert!(matches!(
+            app.0.borrow_mut().take_command(),
+            Some((_, AppCommand::SetViewport { session_id, session_generation, offset: 0 }))
+                if session_id == k0.id && session_generation == k0.generation
+        ));
+        assert_eq!(ui.get_active_pane(), 1);
+        assert_eq!(current_key(&shared), Some(k1));
+
+        // Snapshot update on unfocused pane 0 repaints in place via set_row_data (no set_vec).
+        let set_vec_before = shared.borrow().sessions.pane_cells_set_vec_count;
+        let set_row_before = shared.borrow().sessions.pane_cells_set_row_data_count;
+        present_terminal_surface(&ui, &shared, k0, &terminal_search_surface(80, 60));
+        assert_eq!(
+            shared.borrow().sessions.pane_cells_set_vec_count,
+            set_vec_before,
+            "unfocused split-pane scroll update must not call set_vec"
+        );
+        assert!(
+            shared.borrow().sessions.pane_cells_set_row_data_count > set_row_before,
+            "unfocused split-pane scroll update must use set_row_data"
+        );
+        assert_eq!(ui.get_pane_cells().row_data(0).unwrap().scroll_offset, 60);
+        assert_eq!(ui.get_active_pane(), 1);
+        assert_eq!(current_key(&shared), Some(k1));
+    }
+
+    #[test]
+    fn browser_error_overlay_and_tab_context_menu_session_lifecycle() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+
+        let mut bootstrap = test_bootstrap_limits(4, 2);
+        bootstrap
+            .capabilities
+            .push(cm_core::application::Capability::GatewayTerminal);
+        bootstrap.workspace.connections = vec![
+            test_ssh_conn(3301, "Prod SSH"),
+            test_ssh_conn(3302, "Stage SSH"),
+        ];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap.clone());
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        ui.set_local_terminal_available(true);
+        ui.set_workspace_writable(true);
+
+        // Helper to pop latest toast text.
+        let latest_toast = || {
+            let model = shared.borrow().toast_model.clone();
+            let count = model.row_count();
+            (count > 0).then(|| model.row_data(count - 1).unwrap().message.to_string())
+        };
+
+        // 1. Open saved SSH tab -> can_duplicate must be true while controlled.
+        open_saved_connection(&ui, &shared, ConnectionId::new(3301), OpenPlacement::NewTab);
+        let (req0, _) = app.0.borrow_mut().take_command().expect("open saved");
+        let k0 = SessionKey {
+            id: SessionId(3301),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req0,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k0.id,
+                generation: k0.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3301)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        assert_eq!(ui.get_tabs().row_count(), 1);
+        let initial_tab_row_id = ui.get_tabs().row_data(0).unwrap().id;
+        assert!(ui.get_tabs().row_data(0).unwrap().can_duplicate);
+
+        // Losing controller authority flips can_duplicate to false and blocks duplicate/reconnect/edit.
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ReadOnlyOtherApplication);
+        ui.set_workspace_writable(false);
+        refresh_session_actions(&ui, &shared);
+        assert!(!ui.get_tabs().row_data(0).unwrap().can_duplicate);
+
+        ui.invoke_tab_duplicate(0);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert!(latest_toast().unwrap().contains("read-only"));
+
+        // Fail k0 -> ErrorOverlay appears.
+        handle_notification(
+            &ui,
+            &shared,
+            &AppNotification::SessionFailed {
+                session_id: k0.id,
+                session_generation: k0.generation,
+                reason: cm_core::application::SessionFailureKind::Disconnected,
+            },
+        );
+        assert!(ui.get_overlay_error());
+
+        // Read-only guards on on_reconnect, on_tab_reconnect, and on_edit_failed_profile.
+        ui.invoke_reconnect();
+        assert!(app.0.borrow_mut().take_command().is_none());
+        ui.invoke_tab_reconnect(0);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        ui.invoke_edit_failed_profile();
+        assert!(!ui.get_profile_editor_open());
+
+        // Authority latched closed also blocks even if control is ControlledByThisApplication.
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        shared.borrow_mut().authority_latched_closed = true;
+        ui.set_workspace_writable(true);
+        refresh_session_actions(&ui, &shared);
+        assert!(!ui.get_tabs().row_data(0).unwrap().can_duplicate);
+        ui.invoke_reconnect();
+        assert!(app.0.borrow_mut().take_command().is_none());
+        ui.invoke_edit_failed_profile();
+        assert!(!ui.get_profile_editor_open());
+
+        // Restore live control.
+        shared.borrow_mut().authority_latched_closed = false;
+        refresh_session_actions(&ui, &shared);
+        assert!(ui.get_tabs().row_data(0).unwrap().can_duplicate);
+
+        // 2. ErrorOverlay "Edit connection" opens ProfileEditor for saved connection 3301.
+        ui.invoke_edit_failed_profile();
+        assert!(ui.get_profile_editor_open());
+        assert_eq!(ui.get_profile_form().id, "3301");
+        assert_eq!(ui.get_profile_form().name, "Prod SSH");
+        ui.set_profile_editor_open(false);
+
+        // 3. ErrorOverlay "Reconnect" replaces k0 in-place (even when max_sessions == 1!).
+        shared
+            .borrow_mut()
+            .bootstrap
+            .as_mut()
+            .unwrap()
+            .limits
+            .max_sessions = 1;
+        ui.invoke_reconnect();
+        let (close_req, close_cmd) = app.0.borrow_mut().take_command().expect("CloseSession");
+        assert!(matches!(
+            close_cmd,
+            AppCommand::CloseSession { session_id, session_generation }
+                if session_id == k0.id && session_generation == k0.generation
+        ));
+        let (open_req, open_cmd) = app.0.borrow_mut().take_command().expect("OpenSession");
+        assert!(matches!(
+            open_cmd,
+            AppCommand::OpenSession { target: SessionTarget::Saved(id), .. }
+                if id == ConnectionId::new(3301)
+        ));
+        assert!(ui.get_overlay_connecting());
+        assert!(!ui.get_overlay_error());
+
+        // Close completes before Open: tab stays alive (no Launchpad flash, no duplicate).
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            close_req,
+            &Ok(AppResult::SessionClosed)
+        ));
+        assert_eq!(ui.get_tabs().row_count(), 1);
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().id, initial_tab_row_id);
+
+        // Open completes with replacement session k0_v2 -> re-associated in-place!
+        let k0_v2 = SessionKey {
+            id: SessionId(3301),
+            generation: 2,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            open_req,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k0_v2.id,
+                generation: k0_v2.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3301)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        assert_eq!(
+            ui.get_tabs().row_count(),
+            1,
+            "reconnect must not duplicate tab"
+        );
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().id, initial_tab_row_id);
+        assert_eq!(current_key(&shared), Some(k0_v2));
+        assert!(!ui.get_overlay_error());
+        assert!(!ui.get_overlay_connecting());
+
+        // 4. Tab context menu "Duplicate" opens a second tab for saved connection 3301.
+        shared
+            .borrow_mut()
+            .bootstrap
+            .as_mut()
+            .unwrap()
+            .limits
+            .max_sessions = 4;
+        ui.invoke_tab_duplicate(0);
+        let (dup_req, dup_cmd) = app.0.borrow_mut().take_command().expect("duplicate open");
+        assert!(matches!(
+            dup_cmd,
+            AppCommand::OpenSession { target: SessionTarget::Saved(id), .. }
+                if id == ConnectionId::new(3301)
+        ));
+        let k_dup = SessionKey {
+            id: SessionId(3305),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            dup_req,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k_dup.id,
+                generation: k_dup.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(3301)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        assert_eq!(ui.get_tabs().row_count(), 2);
+
+        // 5. Tab context menu "Disconnect" honours CloseConfirmationDialog.
+        ui.set_settings_confirm_close_active_tab(true);
+        ui.invoke_tab_disconnect(1);
+        assert!(ui.get_close_confirm_open());
+        assert!(app.0.borrow_mut().take_command().is_none());
+        ui.invoke_close_confirm_accept();
+        let (disc_req, disc_cmd) = app.0.borrow_mut().take_command().expect("disconnect close");
+        assert!(matches!(
+            disc_cmd,
+            AppCommand::CloseSession { session_id, session_generation }
+                if session_id == k_dup.id && session_generation == k_dup.generation
+        ));
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            disc_req,
+            &Ok(AppResult::SessionClosed)
+        ));
+        assert_eq!(ui.get_tabs().row_count(), 1);
+
+        // 6. GatewayTerminal tab: can_duplicate == true when local-terminal-available,
+        //    and background tab_reconnect replaces it in place.
+        open_gateway_terminal_new_tab(&ui, &shared);
+        let (gt_req, gt_cmd) = app.0.borrow_mut().take_command().expect("open local");
+        assert!(matches!(
+            gt_cmd,
+            AppCommand::OpenSession {
+                target: SessionTarget::GatewayTerminal,
+                ..
+            }
+        ));
+        let k_local = SessionKey {
+            id: SessionId(3310),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            gt_req,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k_local.id,
+                generation: k_local.generation,
+                kind: ConnectionKind::LocalTerminal,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        assert_eq!(ui.get_tabs().row_count(), 2);
+        let local_row_id = ui.get_tabs().row_data(1).unwrap().id;
+        assert!(ui.get_tabs().row_data(1).unwrap().can_duplicate);
+
+        // Switch focus back to tab 0, then trigger tab_reconnect on background local tab (idx 1).
+        select_session_tab(&ui, &shared, 0);
+        assert_eq!(current_key(&shared), Some(k0_v2));
+        ui.invoke_tab_reconnect(1);
+        let (lc_close_req, lc_close_cmd) = app.0.borrow_mut().take_command().expect("close local");
+        assert!(matches!(
+            lc_close_cmd,
+            AppCommand::CloseSession { session_id, .. } if session_id == k_local.id
+        ));
+        let (lc_open_req, lc_open_cmd) = app.0.borrow_mut().take_command().expect("reopen local");
+        assert!(matches!(
+            lc_open_cmd,
+            AppCommand::OpenSession {
+                target: SessionTarget::GatewayTerminal,
+                ..
+            }
+        ));
+        let k_local_v2 = SessionKey {
+            id: SessionId(3310),
+            generation: 2,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            lc_close_req,
+            &Ok(AppResult::SessionClosed)
+        ));
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            lc_open_req,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k_local_v2.id,
+                generation: k_local_v2.generation,
+                kind: ConnectionKind::LocalTerminal,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        assert_eq!(ui.get_tabs().row_count(), 2);
+        assert_eq!(ui.get_tabs().row_data(1).unwrap().id, local_row_id);
+        assert_eq!(current_key(&shared), Some(k0_v2));
+
+        // 7. Unsaved quick-connect SSH tab: can_duplicate == false, reconnect/duplicate/edit toast clearly.
+        open_quick_connect_session(
+            &ui,
+            &shared,
+            SessionTarget::QuickConnect {
+                target: cm_core::application::QuickConnectSettings::Ssh {
+                    host: "qc.example".into(),
+                    port: 22,
+                    username: "alice".into(),
+                },
+                auth: cm_core::application::QuickConnectAuth::SshPassword(Secret::from_string(
+                    "pw".into(),
+                )),
+            },
+            "qc.example".into(),
+            ConnectionKind::Ssh,
+        );
+        let (qc_req, _) = app.0.borrow_mut().take_command().expect("open qc");
+        let k_qc = SessionKey {
+            id: SessionId(3320),
+            generation: 1,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            qc_req,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: k_qc.id,
+                generation: k_qc.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: None,
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        assert_eq!(ui.get_tabs().row_count(), 3);
+        assert!(!ui.get_tabs().row_data(2).unwrap().can_duplicate);
+
+        ui.invoke_tab_duplicate(2);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert!(latest_toast().unwrap().contains("cannot be duplicated"));
+
+        ui.invoke_reconnect();
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert!(
+            latest_toast()
+                .unwrap()
+                .contains("without re-entering the password")
+        );
+
+        ui.invoke_edit_failed_profile();
+        assert!(!ui.get_profile_editor_open());
+        assert!(
+            latest_toast()
+                .unwrap()
+                .contains("not linked to a saved connection")
+        );
+
+        // 8. Deleted saved connection: can_duplicate drops to false, edit & reconnect toast clearly.
+        select_session_tab(&ui, &shared, 0);
+        shared
+            .borrow_mut()
+            .workspace
+            .as_mut()
+            .unwrap()
+            .connections
+            .retain(|c| c.id != ConnectionId::new(3301));
+        refresh_tab_can_duplicate(&ui, &shared);
+        assert!(!ui.get_tabs().row_data(0).unwrap().can_duplicate);
+
+        ui.invoke_edit_failed_profile();
+        assert!(!ui.get_profile_editor_open());
+        assert!(
+            latest_toast()
+                .unwrap()
+                .contains("no longer in the workspace")
+        );
+
+        ui.invoke_reconnect();
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert!(
+            latest_toast()
+                .unwrap()
+                .contains("no longer in the workspace")
         );
     }
 }

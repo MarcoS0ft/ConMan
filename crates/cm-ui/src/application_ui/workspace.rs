@@ -37,15 +37,89 @@ fn build_group_name_list(groups: &[cm_core::Group]) -> Vec<SharedString> {
     names
 }
 
-pub(super) fn install_workspace_models(ui: &crate::AppWindow, workspace: &WorkspaceDto) {
-    let tree =
-        crate::tree::ConnectionTree::new(workspace.groups.clone(), workspace.connections.clone());
-    let keys = crate::keys::KeysPanel::new(
-        workspace.credential_folders.clone(),
-        workspace.credentials.clone(),
-    );
-    let connections = Rc::new(VecModel::from(tree.flat()));
-    let credentials = Rc::new(VecModel::from(keys.flat()));
+fn refresh_conn_model(ui: &crate::AppWindow, shared: &SharedUiState) {
+    let rows = {
+        let state = shared.borrow();
+        state
+            .conn_tree
+            .as_ref()
+            .map(|tree| tree.flat_filtered(&state.conn_filter))
+            .unwrap_or_default()
+    };
+    ui.set_connections(ModelRc::from(Rc::new(VecModel::from(rows))));
+}
+
+fn refresh_cred_model(ui: &crate::AppWindow, shared: &SharedUiState) {
+    let rows = {
+        let state = shared.borrow();
+        state
+            .keys_panel
+            .as_ref()
+            .map(|keys| keys.flat_filtered(&state.cred_filter))
+            .unwrap_or_default()
+    };
+    ui.set_credentials(ModelRc::from(Rc::new(VecModel::from(rows))));
+}
+
+pub(super) fn install_workspace_models(
+    ui: &crate::AppWindow,
+    shared: &SharedUiState,
+    workspace: &WorkspaceDto,
+) {
+    let (conn_rows, cred_rows) = {
+        let mut state = shared.borrow_mut();
+        let conn_filter = state.conn_filter.clone();
+        let cred_filter = state.cred_filter.clone();
+        let conn_rows = match state.conn_tree.as_mut() {
+            Some(tree) => {
+                tree.groups = workspace.groups.clone();
+                tree.connections = workspace.connections.clone();
+                let live_groups: HashSet<i64> = tree.groups.iter().map(|g| g.id.get()).collect();
+                tree.expanded.retain(|id| live_groups.contains(id));
+                if let Some(selected) = tree.selected_conn_id
+                    && !tree.connections.iter().any(|c| c.id.get() == selected)
+                {
+                    tree.selected_conn_id = None;
+                }
+                tree.flat_filtered(&conn_filter)
+            }
+            None => {
+                let tree = crate::tree::ConnectionTree::new(
+                    workspace.groups.clone(),
+                    workspace.connections.clone(),
+                );
+                let rows = tree.flat_filtered(&conn_filter);
+                state.conn_tree = Some(tree);
+                rows
+            }
+        };
+        let cred_rows = match state.keys_panel.as_mut() {
+            Some(keys) => {
+                keys.folders = workspace.credential_folders.clone();
+                keys.credentials = workspace.credentials.clone();
+                let live_folders: HashSet<i64> = keys.folders.iter().map(|f| f.id.get()).collect();
+                keys.expanded.retain(|id| live_folders.contains(id));
+                if let Some(selected) = keys.selected_cred_id
+                    && !keys.credentials.iter().any(|c| c.id.get() == selected)
+                {
+                    keys.selected_cred_id = None;
+                }
+                keys.flat_filtered(&cred_filter)
+            }
+            None => {
+                let keys = crate::keys::KeysPanel::new(
+                    workspace.credential_folders.clone(),
+                    workspace.credentials.clone(),
+                );
+                let rows = keys.flat_filtered(&cred_filter);
+                state.keys_panel = Some(keys);
+                rows
+            }
+        };
+        (conn_rows, cred_rows)
+    };
+    let connections = Rc::new(VecModel::from(conn_rows));
+    let credentials = Rc::new(VecModel::from(cred_rows));
     ui.set_connections(ModelRc::from(connections));
     ui.set_credentials(ModelRc::from(credentials));
     ui.set_group_name_list(ModelRc::from(Rc::new(VecModel::from(
@@ -101,6 +175,7 @@ pub(super) fn wire_workspace(ui: &crate::AppWindow, shared: &SharedUiState) {
             ui.set_sidebar_collapsed(!ui.get_sidebar_collapsed());
         }
     });
+    wire_tree_view_controls(ui, shared);
     wire_request_workspace_control(ui, shared);
     wire_editor_tracking(ui, shared);
     wire_new_connection(ui, shared);
@@ -121,6 +196,126 @@ pub(super) fn wire_workspace(ui: &crate::AppWindow, shared: &SharedUiState) {
     wire_reorder_conn_group(ui, shared);
     wire_reorder_credential_folder(ui, shared);
     wire_tree_drag(ui, shared);
+}
+
+fn wire_tree_view_controls(ui: &crate::AppWindow, shared: &SharedUiState) {
+    let weak = ui.as_weak();
+    let state = shared.clone();
+    ui.on_conn_filter_changed(move |query| {
+        let Some(ui) = weak.upgrade() else { return };
+        let has_tree = {
+            let mut current = state.borrow_mut();
+            current.conn_filter = query.to_string();
+            current.conn_tree.is_some()
+        };
+        if has_tree {
+            refresh_conn_model(&ui, &state);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = shared.clone();
+    ui.on_toggle_conn_row(move |idx| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(idx) = usize::try_from(idx) else {
+            return;
+        };
+        let toggled = {
+            let mut current = state.borrow_mut();
+            let filter = current.conn_filter.clone();
+            if let Some(tree) = current.conn_tree.as_mut() {
+                let flat = tree.flat_filtered(&filter);
+                if let Some(row) = flat.get(idx)
+                    && row.is_group
+                    && let Ok(id) = crate::domain_ui_id::parse_group_id(row.id.as_str())
+                {
+                    tree.toggle_expand(id.get());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if toggled {
+            refresh_conn_model(&ui, &state);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = shared.clone();
+    ui.on_row_selected(move |idx| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(idx) = usize::try_from(idx) else {
+            return;
+        };
+        let selected = {
+            let mut current = state.borrow_mut();
+            let filter = current.conn_filter.clone();
+            if let Some(tree) = current.conn_tree.as_mut() {
+                let flat = tree.flat_filtered(&filter);
+                if let Some(row) = flat.get(idx)
+                    && !row.is_group
+                    && let Ok(id) = crate::domain_ui_id::parse_connection_id(row.id.as_str())
+                {
+                    tree.select_conn(id.get());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if selected {
+            refresh_conn_model(&ui, &state);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = shared.clone();
+    ui.on_cred_filter_changed(move |query| {
+        let Some(ui) = weak.upgrade() else { return };
+        let has_panel = {
+            let mut current = state.borrow_mut();
+            current.cred_filter = query.to_string();
+            current.keys_panel.is_some()
+        };
+        if has_panel {
+            refresh_cred_model(&ui, &state);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = shared.clone();
+    ui.on_toggle_cred_row(move |idx| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(idx) = usize::try_from(idx) else {
+            return;
+        };
+        let toggled = {
+            let mut current = state.borrow_mut();
+            let filter = current.cred_filter.clone();
+            if let Some(keys) = current.keys_panel.as_mut() {
+                let flat = keys.flat_filtered(&filter);
+                if let Some(row) = flat.get(idx)
+                    && row.is_folder
+                    && let Ok(id) = crate::domain_ui_id::parse_credential_folder_id(row.id.as_str())
+                {
+                    keys.toggle_expand(id.get());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if toggled {
+            refresh_cred_model(&ui, &state);
+        }
+    });
 }
 
 fn wire_request_workspace_control(ui: &crate::AppWindow, shared: &SharedUiState) {
@@ -513,6 +708,97 @@ fn wire_new_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
     });
 }
 
+pub(super) fn open_profile_editor_for_connection(
+    ui: &crate::AppWindow,
+    shared: &SharedUiState,
+    id: ConnectionId,
+) -> bool {
+    let Some(workspace) = shared.borrow().workspace.clone() else {
+        return false;
+    };
+    let Some(conn) = workspace.connections.iter().find(|conn| conn.id == id) else {
+        return false;
+    };
+    let values = profile_values(conn);
+    let (mut cred_mode, direct_cred, inline_user, inline_domain, has_secret) =
+        match &conn.credential_source {
+            Some(CredentialSource::Inline {
+                username,
+                domain,
+                has_secret,
+            }) => (1, None, Some(username.clone()), domain.clone(), *has_secret),
+            Some(CredentialSource::Prompt) => (2, None, None, None, false),
+            Some(CredentialSource::Object(id)) => (0, Some(*id), None, None, false),
+            None => (0, None, None, None, false),
+        };
+    let username = inline_user.unwrap_or(values.username);
+    let domain = inline_domain.unwrap_or(values.rdp_domain);
+    let is_keyboard_interactive = values.kind == 0 && values.auth_method == 3;
+    if is_keyboard_interactive {
+        cred_mode = 2;
+    }
+    let eff = if is_keyboard_interactive {
+        None
+    } else {
+        direct_cred.or_else(|| {
+            conn.group_id
+                .and_then(|gid| inherited_credential(gid, &workspace.groups))
+        })
+    };
+    let form = ConnProfile {
+        id: crate::domain_ui_id::connection_id_text(conn.id),
+        name: conn.name.clone().into(),
+        group_id: conn
+            .group_id
+            .map(crate::domain_ui_id::group_id_text)
+            .unwrap_or_default(),
+        kind: values.kind,
+        host: values.host.into(),
+        port: values.port.into(),
+        username: username.into(),
+        auth_method: values.auth_method,
+        selected_cred_idx: if is_keyboard_interactive {
+            0
+        } else {
+            credential_index(
+                direct_cred,
+                &workspace.credentials,
+                &workspace.credential_folders,
+            )
+        },
+        effective_cred_name: eff
+            .and_then(|id| workspace.credentials.iter().find(|c| c.id == id))
+            .map(|c| c.name.clone())
+            .unwrap_or_default()
+            .into(),
+        effective_cred_username: eff
+            .and_then(|id| workspace.credentials.iter().find(|c| c.id == id))
+            .and_then(|c| c.username.clone())
+            .unwrap_or_default()
+            .into(),
+        effective_inherited: direct_cred.is_none() && eff.is_some(),
+        selected_group_idx: group_index(conn.group_id, &workspace.groups),
+        rdp_domain: domain.into(),
+        rdp_resolution: values.rdp_resolution.into(),
+        cred_mode,
+        inline_password: "".into(),
+        inline_has_secret: has_secret,
+        color: crate::tree::color_label_to_idx(conn.color),
+        inherited_color: crate::tree::effective_group_color_idx(conn.group_id, &workspace.groups),
+        ssh_keepalive_secs: values.ssh_keepalive_secs.into(),
+        ssh_startup_command: values.ssh_startup_command.into(),
+    };
+    shared.borrow_mut().profile_duplicate_settings = None;
+    ui.set_profile_save_error(SharedString::default());
+    ui.set_profile_ssh_keepalive_error(SharedString::default());
+    ui.set_profile_ssh_startup_command_error(SharedString::default());
+    ui.set_profile_ssh_advanced_expanded(false);
+    ui.set_profile_form(form);
+    begin_editor(shared, ui, super::state::EditorKind::Profile);
+    ui.set_profile_editor_open(true);
+    true
+}
+
 fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
     let weak = ui.as_weak();
     let state = shared.clone();
@@ -521,88 +807,7 @@ fn wire_edit_connection(ui: &crate::AppWindow, shared: &SharedUiState) {
         let Ok(id) = crate::domain_ui_id::parse_connection_id(raw.as_str()) else {
             return;
         };
-        let Some(workspace) = state.borrow().workspace.clone() else {
-            return;
-        };
-        let Some(conn) = workspace.connections.iter().find(|conn| conn.id == id) else {
-            return;
-        };
-        let values = profile_values(conn);
-        let (mut cred_mode, direct_cred, inline_user, inline_domain, has_secret) =
-            match &conn.credential_source {
-                Some(CredentialSource::Inline {
-                    username,
-                    domain,
-                    has_secret,
-                }) => (1, None, Some(username.clone()), domain.clone(), *has_secret),
-                Some(CredentialSource::Prompt) => (2, None, None, None, false),
-                Some(CredentialSource::Object(id)) => (0, Some(*id), None, None, false),
-                None => (0, None, None, None, false),
-            };
-        let username = inline_user.unwrap_or(values.username);
-        let domain = inline_domain.unwrap_or(values.rdp_domain);
-        let is_keyboard_interactive = values.kind == 0 && values.auth_method == 3;
-        if is_keyboard_interactive {
-            cred_mode = 2;
-        }
-        let eff = if is_keyboard_interactive {
-            None
-        } else {
-            direct_cred.or_else(|| {
-                conn.group_id
-                    .and_then(|gid| inherited_credential(gid, &workspace.groups))
-            })
-        };
-        let form = ConnProfile {
-            id: crate::domain_ui_id::connection_id_text(conn.id),
-            name: conn.name.clone().into(),
-            group_id: conn
-                .group_id
-                .map(crate::domain_ui_id::group_id_text)
-                .unwrap_or_default(),
-            kind: values.kind,
-            host: values.host.into(),
-            port: values.port.into(),
-            username: username.into(),
-            auth_method: values.auth_method,
-            selected_cred_idx: if is_keyboard_interactive {
-                0
-            } else {
-                credential_index(
-                    direct_cred,
-                    &workspace.credentials,
-                    &workspace.credential_folders,
-                )
-            },
-            effective_cred_name: eff
-                .and_then(|id| workspace.credentials.iter().find(|c| c.id == id))
-                .map(|c| c.name.clone())
-                .unwrap_or_default()
-                .into(),
-            effective_cred_username: eff
-                .and_then(|id| workspace.credentials.iter().find(|c| c.id == id))
-                .and_then(|c| c.username.clone())
-                .unwrap_or_default()
-                .into(),
-            effective_inherited: direct_cred.is_none() && eff.is_some(),
-            selected_group_idx: group_index(conn.group_id, &workspace.groups),
-            rdp_domain: domain.into(),
-            rdp_resolution: values.rdp_resolution.into(),
-            cred_mode,
-            inline_password: "".into(),
-            inline_has_secret: has_secret,
-            color: crate::tree::color_label_to_idx(conn.color),
-            inherited_color: crate::tree::effective_group_color_idx(
-                conn.group_id,
-                &workspace.groups,
-            ),
-            ssh_keepalive_secs: values.ssh_keepalive_secs.into(),
-            ssh_startup_command: values.ssh_startup_command.into(),
-        };
-        state.borrow_mut().profile_duplicate_settings = None;
-        ui.set_profile_form(form);
-        begin_editor(&state, &ui, super::state::EditorKind::Profile);
-        ui.set_profile_editor_open(true);
+        let _ = open_profile_editor_for_connection(&ui, &state, id);
     });
 }
 
@@ -1686,7 +1891,10 @@ fn wire_tree_drag(ui: &crate::AppWindow, shared: &SharedUiState) {
         };
         let workspace = {
             let current = state.borrow();
-            if current.refresh_required || current.ordering_plan.is_some() {
+            if !current.conn_filter.is_empty()
+                || current.refresh_required
+                || current.ordering_plan.is_some()
+            {
                 None
             } else {
                 current.workspace.clone()
@@ -1724,7 +1932,10 @@ fn wire_tree_drag(ui: &crate::AppWindow, shared: &SharedUiState) {
         };
         let workspace = {
             let current = state.borrow();
-            if current.refresh_required || current.ordering_plan.is_some() {
+            if !current.conn_filter.is_empty()
+                || current.refresh_required
+                || current.ordering_plan.is_some()
+            {
                 return;
             }
             current.workspace.clone()
@@ -3337,7 +3548,7 @@ mod tests {
             credentials: vec![],
             credential_folders: vec![],
         };
-        install_workspace_models(&ui, &ws);
+        install_workspace_models(&ui, &controller.state, &ws);
         {
             let mut state = controller.state.borrow_mut();
             state.revision = Some(WorkspaceRevision(3));
@@ -3479,7 +3690,7 @@ mod tests {
             state.control = Some(ApplicationControl::ControlledByThisApplication);
             state.authority_observed = true;
         }
-        install_workspace_models(&ui, &workspace);
+        install_workspace_models(&ui, &controller.state, &workspace);
         ui.set_workspace_writable(true);
 
         // Tree rows propagate group Teal (5) to both group and child connection.
@@ -3595,7 +3806,7 @@ mod tests {
             state.control = Some(ApplicationControl::ControlledByThisApplication);
             state.authority_observed = true;
         }
-        install_workspace_models(&ui, &workspace);
+        install_workspace_models(&ui, &controller.state, &workspace);
         ui.set_workspace_writable(true);
 
         ui.invoke_new_connection("".into());
@@ -3740,7 +3951,7 @@ mod tests {
             state.control = Some(ApplicationControl::ControlledByThisApplication);
             state.authority_observed = true;
         }
-        install_workspace_models(&ui, &workspace);
+        install_workspace_models(&ui, &controller.state, &workspace);
         ui.set_workspace_writable(true);
 
         ui.invoke_new_connection("".into());
@@ -3870,7 +4081,7 @@ mod tests {
             state.control = Some(ApplicationControl::ControlledByThisApplication);
             state.authority_observed = true;
         }
-        install_workspace_models(&ui, &workspace);
+        install_workspace_models(&ui, &controller.state, &workspace);
         ui.set_workspace_writable(true);
 
         ui.invoke_new_connection("".into());
@@ -3962,5 +4173,246 @@ mod tests {
             application.0.borrow_mut().take_command().is_none(),
             "control loss mid-refresh must suppress post-save OpenSession launch"
         );
+    }
+
+    #[test]
+    fn browser_tree_expand_collapse_filter_selection_and_collapsed_drag() {
+        i_slint_backend_testing::init_no_event_loop();
+        let application = Rc::new(TestApplication::default());
+        let ui = crate::AppWindow::new().expect("AppWindow");
+        let controller = crate::application_ui::attach_application_ui(
+            &ui,
+            crate::application_ui::CommonApplicationUiConfig {
+                application: application.clone(),
+                native_local_terminal_available: false,
+                terminal_presentation_observer: Rc::new(
+                    crate::application_ui::state::NoopTerminalPresentationObserver,
+                ),
+                rdp_presentation_observer: Rc::new(
+                    crate::application_ui::NoopRdpPresentationObserver,
+                ),
+                rdp_geometry_observer: None,
+                browser_clipboard: None,
+                browser_import_export: None,
+                stream_staging_budget: cm_core::StreamStagingBudget::browser(),
+                build_identity: crate::BuildIdentity::default(),
+            },
+        )
+        .expect("attach");
+        let _ = application.0.borrow_mut().take_command();
+
+        let g1 = Group {
+            id: GroupId::new(1),
+            parent_id: None,
+            name: "Prod".into(),
+            default_credential: None,
+            sort: 0,
+            color: None,
+        };
+        let g2 = Group {
+            id: GroupId::new(2),
+            parent_id: None,
+            name: "Stage".into(),
+            default_credential: None,
+            sort: 1,
+            color: None,
+        };
+        let c1 = Connection::new(
+            ConnectionId::new(10),
+            Some(GroupId::new(1)),
+            "prod-api".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings::new(
+                "api.prod.example",
+                22,
+                "ops",
+                SshAuthMethod::Password,
+            )),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        let c2 = Connection::new(
+            ConnectionId::new(11),
+            Some(GroupId::new(2)),
+            "stage-web".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings::new(
+                "web.stage.example",
+                22,
+                "ops",
+                SshAuthMethod::Password,
+            )),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        let c3 = Connection::new(
+            ConnectionId::new(12),
+            None,
+            "root-bastion".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings::new(
+                "bastion.example",
+                22,
+                "ops",
+                SshAuthMethod::Password,
+            )),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let f1 = CredentialFolder {
+            id: CredentialFolderId::new(100),
+            parent_id: None,
+            name: "Corp Keys".into(),
+            sort: 0,
+        };
+        let cred1 = Credential {
+            id: CredentialId::new(200),
+            folder_id: Some(CredentialFolderId::new(100)),
+            name: "prod-ssh-key".into(),
+            kind: CredentialKind::SshKey,
+            username: Some("deploy".into()),
+        };
+        let cred2 = Credential {
+            id: CredentialId::new(201),
+            folder_id: None,
+            name: "root-pass".into(),
+            kind: CredentialKind::Password,
+            username: Some("admin".into()),
+        };
+
+        let ws = WorkspaceDto {
+            recovery_required: Box::new([]),
+            revision: cm_core::application::WorkspaceRevision(1),
+            groups: vec![g1.clone(), g2.clone()],
+            connections: vec![c1.clone(), c2.clone(), c3.clone()],
+            credentials: vec![cred1.clone(), cred2.clone()],
+            credential_folders: vec![f1.clone()],
+        };
+        {
+            let mut state = controller.state.borrow_mut();
+            state.revision = Some(ws.revision);
+            state.workspace = Some(ws.clone());
+            state.control =
+                Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+            state.authority_observed = true;
+        }
+        install_workspace_models(&ui, &controller.state, &ws);
+        ui.set_workspace_writable(true);
+
+        // Initial rows (both root groups expanded): 0=Prod, 1=prod-api, 2=Stage, 3=stage-web, 4=root-bastion.
+        assert_eq!(ui.get_connections().row_count(), 5);
+        assert!(ui.get_connections().row_data(0).unwrap().expanded);
+        assert_eq!(ui.get_credentials().row_count(), 3);
+        assert!(ui.get_credentials().row_data(0).unwrap().expanded);
+
+        // 1) Collapse Prod (idx 0) and Corp Keys folder (idx 0).
+        ui.invoke_toggle_conn_row(0);
+        assert_eq!(ui.get_connections().row_count(), 4);
+        assert!(!ui.get_connections().row_data(0).unwrap().expanded);
+        assert_eq!(ui.get_connections().row_data(1).unwrap().label, "Stage");
+
+        ui.invoke_toggle_cred_row(0);
+        assert_eq!(ui.get_credentials().row_count(), 2);
+        assert!(!ui.get_credentials().row_data(0).unwrap().expanded);
+        assert_eq!(ui.get_credentials().row_data(1).unwrap().label, "root-pass");
+
+        // Negative / out-of-bounds / non-group toggles are harmless no-ops.
+        ui.invoke_toggle_conn_row(-1);
+        ui.invoke_toggle_conn_row(99);
+        ui.invoke_toggle_conn_row(3); // root-bastion (not a group)
+        assert_eq!(ui.get_connections().row_count(), 4);
+        ui.invoke_toggle_cred_row(-1);
+        ui.invoke_toggle_cred_row(1); // root-pass (not a folder)
+        assert_eq!(ui.get_credentials().row_count(), 2);
+
+        // 2) Row selection selects leaf connections, ignores groups, and survives refresh.
+        ui.invoke_row_selected(0); // Prod group -> ignored
+        assert!(!ui.get_connections().row_data(0).unwrap().selected);
+        ui.invoke_row_selected(2); // stage-web -> selected
+        assert!(ui.get_connections().row_data(2).unwrap().selected);
+
+        // 3) Workspace refresh preserves collapsed groups/folders AND selected connection.
+        let mut ws_v2 = ws.clone();
+        ws_v2.revision = cm_core::application::WorkspaceRevision(2);
+        controller.state.borrow_mut().workspace = Some(ws_v2.clone());
+        controller.state.borrow_mut().revision = Some(ws_v2.revision);
+        install_workspace_models(&ui, &controller.state, &ws_v2);
+        assert_eq!(ui.get_connections().row_count(), 4);
+        assert!(!ui.get_connections().row_data(0).unwrap().expanded);
+        assert!(ui.get_connections().row_data(2).unwrap().selected);
+        assert_eq!(ui.get_credentials().row_count(), 2);
+        assert!(!ui.get_credentials().row_data(0).unwrap().expanded);
+
+        // 4) Collapsed tree drag uses collapsed flat indices:
+        // rows are 0=Prod (collapsed), 1=Stage, 2=stage-web, 3=root-bastion.
+        // Dragging root-bastion (idx 3) onto collapsed Prod (idx 0) targets Prod.
+        ui.invoke_tree_drag_move(3, 13.0, 26.0);
+        assert_eq!(ui.get_tree_drop_group_index(), 0);
+        ui.invoke_tree_drag_drop(3, 13.0, 26.0);
+        let (_, cmd) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("MoveConnection on collapsed tree");
+        match cmd {
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::MoveConnection { id, group_id, sort },
+                ..
+            } => {
+                assert_eq!(id, ConnectionId::new(12));
+                assert_eq!(group_id, Some(GroupId::new(1)));
+                assert_eq!(sort, 1);
+            }
+            other => panic!("expected MoveConnection, got {other:?}"),
+        }
+        controller.state.borrow_mut().ordering_plan = None;
+
+        // 5) Live filtering for connections and credentials, preserved across refresh,
+        //    and suppresses tree-drag even if only conn_filter_changed was invoked.
+        ui.invoke_conn_filter_changed("api".into());
+        assert_eq!(ui.get_connections().row_count(), 2); // Prod + prod-api
+        assert_eq!(ui.get_connections().row_data(1).unwrap().label, "prod-api");
+        // Select filtered leaf row (idx 1 -> prod-api).
+        ui.invoke_row_selected(1);
+        assert!(ui.get_connections().row_data(1).unwrap().selected);
+        // Drag is blocked while filter is active.
+        ui.invoke_tree_drag_drop(1, 13.0, 26.0);
+        assert!(application.0.borrow_mut().take_command().is_none());
+
+        ui.invoke_cred_filter_changed("deploy".into());
+        assert_eq!(ui.get_credentials().row_count(), 2); // Corp Keys + prod-ssh-key
+        assert_eq!(
+            ui.get_credentials().row_data(1).unwrap().label,
+            "prod-ssh-key"
+        );
+
+        // Workspace refresh preserves active filters too.
+        install_workspace_models(&ui, &controller.state, &ws_v2);
+        assert_eq!(ui.get_connections().row_count(), 2);
+        assert!(ui.get_connections().row_data(1).unwrap().selected);
+        assert_eq!(ui.get_credentials().row_count(), 2);
+
+        // Clearing filters restores collapsed Prod / Corp Keys and keeps selected prod-api
+        // (then expanding Prod reveals prod-api still selected).
+        ui.invoke_conn_filter_changed("".into());
+        assert_eq!(ui.get_connections().row_count(), 4);
+        assert!(!ui.get_connections().row_data(0).unwrap().expanded);
+        ui.invoke_toggle_conn_row(0);
+        assert_eq!(ui.get_connections().row_count(), 5);
+        assert!(ui.get_connections().row_data(1).unwrap().selected);
+
+        ui.invoke_cred_filter_changed("".into());
+        assert_eq!(ui.get_credentials().row_count(), 2);
+        assert!(!ui.get_credentials().row_data(0).unwrap().expanded);
     }
 }

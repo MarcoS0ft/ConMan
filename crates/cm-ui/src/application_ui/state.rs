@@ -124,6 +124,10 @@ pub(crate) struct UiState {
     pub authority_latched_closed: bool,
     pub control_request: Option<RequestId>,
     pub workspace: Option<WorkspaceDto>,
+    pub conn_tree: Option<crate::tree::ConnectionTree>,
+    pub keys_panel: Option<crate::keys::KeysPanel>,
+    pub conn_filter: String,
+    pub cred_filter: String,
     /// Exact orphan reference and authoritative revision currently awaiting
     /// explicit deletion confirmation.
     pub recovery_confirmation: Option<(cm_core::application::SecretRefId, WorkspaceRevision)>,
@@ -190,6 +194,10 @@ impl UiState {
             authority_latched_closed: false,
             control_request: None,
             workspace: None,
+            conn_tree: None,
+            keys_panel: None,
+            conn_filter: String::new(),
+            cred_filter: String::new(),
             recovery_confirmation: None,
             revision: None,
             preferences: None,

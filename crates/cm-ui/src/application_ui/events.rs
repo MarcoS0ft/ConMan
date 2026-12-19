@@ -638,7 +638,7 @@ fn install_bootstrap(
     if writable && !was_writable {
         super::sessions::resample_rdp_surface(ui);
     }
-    super::workspace::install_workspace_models(ui, &workspace);
+    super::workspace::install_workspace_models(ui, shared, &workspace);
     super::sessions::refresh_recents(ui, shared);
     super::preferences::install_preferences(ui, &preferences, shared);
     if let Some(observer) = preferences_observer {
@@ -724,8 +724,9 @@ pub(super) fn install_workspace(
             .retain(|(id, _)| live_ids.contains(id));
         state.refresh_required = false;
     }
-    super::workspace::install_workspace_models(ui, &value);
+    super::workspace::install_workspace_models(ui, shared, &value);
     super::sessions::refresh_session_colors(ui, shared);
+    super::sessions::refresh_tab_can_duplicate(ui, shared);
     super::sessions::refresh_recents(ui, shared);
     reconcile_committed_editor(ui, shared);
     ui.set_workspace_loading(false);
