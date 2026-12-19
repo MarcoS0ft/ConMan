@@ -24,12 +24,12 @@ fn rdp_settings() -> ConnectionSettings {
 }
 
 fn ssh_settings(auth: SshAuthMethod) -> ConnectionSettings {
-    ConnectionSettings::Ssh(SshSettings {
-        host: "ssh.example".to_string(),
-        port: SshSettings::DEFAULT_PORT,
-        username: "bob".to_string(),
-        auth_method: auth,
-    })
+    ConnectionSettings::Ssh(SshSettings::new(
+        "ssh.example",
+        SshSettings::DEFAULT_PORT,
+        "bob",
+        auth,
+    ))
 }
 
 fn telnet_settings() -> ConnectionSettings {

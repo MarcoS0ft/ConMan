@@ -373,12 +373,12 @@ pub(crate) fn connection(source: ConnectionDto) -> Result<Connection, MappingErr
             height: value.height,
             color_depth: value.color_depth,
         }),
-        ConnectionSettingsDto::Ssh(value) => ConnectionSettings::Ssh(SshSettings {
-            host: value.host,
-            port: value.port,
-            username: value.username,
-            auth_method: ssh_auth(value.auth_method),
-        }),
+        ConnectionSettingsDto::Ssh(value) => ConnectionSettings::Ssh(SshSettings::new(
+            value.host,
+            value.port,
+            value.username,
+            ssh_auth(value.auth_method),
+        )),
         ConnectionSettingsDto::Telnet(value) => ConnectionSettings::Telnet(TelnetSettings {
             host: value.host,
             port: value.port,

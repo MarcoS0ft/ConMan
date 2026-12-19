@@ -372,12 +372,7 @@ fn next_router_challenge(
 }
 
 fn ssh_settings(port: u16, user: &str) -> SshSettings {
-    SshSettings {
-        host: "127.0.0.1".to_owned(),
-        port,
-        username: user.to_owned(),
-        auth_method: cm_core::SshAuthMethod::Password,
-    }
+    SshSettings::new("127.0.0.1", port, user, cm_core::SshAuthMethod::Password)
 }
 
 #[test]
@@ -1540,13 +1535,13 @@ fn start_sshd() -> TestServer {
 fn ssh_publickey_runs_mark42_over_real_sshd() {
     let server = start_sshd();
 
-    let cfg = SshSettings {
-        host: "127.0.0.1".to_owned(),
-        port: server.port,
-        username: server.user.clone(),
-        // auth_method is informational here; SshAuthInput carries the material.
-        auth_method: cm_core::SshAuthMethod::Password,
-    };
+    // auth_method is informational here; SshAuthInput carries the material.
+    let cfg = SshSettings::new(
+        "127.0.0.1",
+        server.port,
+        server.user.clone(),
+        cm_core::SshAuthMethod::Password,
+    );
 
     // Throwaway known-hosts in the temp dir; the verifier auto-accepts (TOFU).
     let known_hosts = KnownHosts::with_paths(server.dir.join("conman_known_hosts"), None);
@@ -1667,12 +1662,12 @@ fn start_sshd_rsa_sha2_only() -> TestServer {
 fn ssh_publickey_rsa_authenticates_when_server_requires_sha2() {
     let server = start_sshd_rsa_sha2_only();
 
-    let cfg = SshSettings {
-        host: "127.0.0.1".to_owned(),
-        port: server.port,
-        username: server.user.clone(),
-        auth_method: cm_core::SshAuthMethod::Password,
-    };
+    let cfg = SshSettings::new(
+        "127.0.0.1",
+        server.port,
+        server.user.clone(),
+        cm_core::SshAuthMethod::Password,
+    );
 
     let known_hosts = KnownHosts::with_paths(server.dir.join("conman_known_hosts"), None);
     let auth = SshAuthInput::Key {
@@ -1745,12 +1740,7 @@ fn ssh_publickey_rsa_live_host_requiring_sha2() {
     };
 
     let dir = scratch_dir("live-rsa-sha2");
-    let cfg = SshSettings {
-        host,
-        port: 22,
-        username: user,
-        auth_method: cm_core::SshAuthMethod::Password,
-    };
+    let cfg = SshSettings::new(host, 22, user, cm_core::SshAuthMethod::Password);
     let known_hosts = known_hosts_in(&dir);
     let auth = SshAuthInput::Key {
         path: PathBuf::from(key_path),

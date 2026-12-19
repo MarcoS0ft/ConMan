@@ -372,12 +372,7 @@ fn build_ssh_connection(node: &Value, group: Option<GroupId>, ctx: &mut ParseCtx
         SshAuthMethod::Agent
     };
 
-    let settings = ConnectionSettings::Ssh(SshSettings {
-        host,
-        port,
-        username,
-        auth_method,
-    });
+    let settings = ConnectionSettings::Ssh(SshSettings::new(host, port, username, auth_method));
 
     push_connection(
         name,

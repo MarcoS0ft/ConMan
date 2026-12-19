@@ -1998,12 +1998,7 @@ impl WorkspaceCommandBackend {
                         field: AppField::Username,
                     });
                 }
-                let settings = SshSettings {
-                    host,
-                    port,
-                    username,
-                    auth_method: SshAuthMethod::Password,
-                };
+                let settings = SshSettings::new(host, port, username, SshAuthMethod::Password);
                 let authorized = self
                     .dependencies
                     .destination_authorizer
@@ -4093,17 +4088,17 @@ mod tests {
             group_id,
             name: "SSH profile".into(),
             kind: ConnectionKind::Ssh,
-            settings: ConnectionSettings::Ssh(SshSettings {
-                host: "host.example".into(),
-                port: 22,
-                username: "operator".into(),
-                auth_method: SshAuthMethod::PublicKey {
+            settings: ConnectionSettings::Ssh(SshSettings::new(
+                "host.example",
+                22,
+                "operator",
+                SshAuthMethod::PublicKey {
                     key_ref: cm_core::CredentialRef::new(
                         CredentialId::UNSAVED,
                         CredentialPurpose::SshKey,
                     ),
                 },
-            }),
+            )),
             credential_source: source,
             color: None,
             sort: 0,
@@ -5152,12 +5147,12 @@ mod tests {
             group_id,
             name: name.to_owned(),
             kind: ConnectionKind::Ssh,
-            settings: ConnectionSettings::Ssh(SshSettings {
-                host: "example.invalid".to_owned(),
-                port: 22,
-                username: "user".to_owned(),
-                auth_method: SshAuthMethod::Password,
-            }),
+            settings: ConnectionSettings::Ssh(SshSettings::new(
+                "example.invalid",
+                22,
+                "user",
+                SshAuthMethod::Password,
+            )),
             credential_source: None,
             color: None,
             sort: 0,
@@ -5304,14 +5299,14 @@ mod tests {
                 group_id: None,
                 name: "loopback ssh".to_owned(),
                 kind: ConnectionKind::Ssh,
-                settings: ConnectionSettings::Ssh(SshSettings {
-                    host: "ssh-target.example.invalid".to_owned(),
-                    port: server.port,
-                    username: "settings-login".to_owned(),
-                    auth_method: SshAuthMethod::PublicKey {
+                settings: ConnectionSettings::Ssh(SshSettings::new(
+                    "ssh-target.example.invalid",
+                    server.port,
+                    "settings-login",
+                    SshAuthMethod::PublicKey {
                         key_ref: CredentialRef::new(credential.id, CredentialPurpose::SshKey),
                     },
-                }),
+                )),
                 credential_source: Some(CredentialSource::Object(credential.id)),
                 color: None,
                 sort: 0,
@@ -10025,12 +10020,12 @@ mod tests {
             ),
             (
                 ConnectionKind::Ssh,
-                ConnectionSettings::Ssh(SshSettings {
-                    host: "ssh.example".to_owned(),
-                    port: 22,
-                    username: "user".to_owned(),
-                    auth_method: SshAuthMethod::Password,
-                }),
+                ConnectionSettings::Ssh(SshSettings::new(
+                    "ssh.example",
+                    22,
+                    "user",
+                    SshAuthMethod::Password,
+                )),
                 None,
                 Capability::Ssh,
             ),

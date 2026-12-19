@@ -938,11 +938,11 @@ fn profile_settings(
     ssh_key_ref: Option<cm_core::CredentialRef>,
 ) -> Result<ConnectionSettings, String> {
     Ok(match kind {
-        ConnectionKind::Ssh => ConnectionSettings::Ssh(SshSettings {
-            host: form.host.to_string(),
-            port: profile_port(form)?,
-            username: form.username.to_string(),
-            auth_method: match form.auth_method {
+        ConnectionKind::Ssh => ConnectionSettings::Ssh(SshSettings::new(
+            form.host.to_string(),
+            profile_port(form)?,
+            form.username.to_string(),
+            match form.auth_method {
                 0 => SshAuthMethod::PublicKey {
                     key_ref: ssh_key_ref.ok_or_else(|| {
                         "Select a saved SSH-key credential for public-key authentication."
@@ -953,7 +953,7 @@ fn profile_settings(
                 3 => SshAuthMethod::KeyboardInteractive,
                 _ => SshAuthMethod::Password,
             },
-        }),
+        )),
         ConnectionKind::Rdp => {
             let mut pair = form.rdp_resolution.split('x');
             let width = pair
@@ -2391,12 +2391,12 @@ mod tests {
             Some(child),
             "Saved profile".into(),
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(SshSettings {
-                host: "host.example".into(),
-                port: 22,
-                username: "user".into(),
-                auth_method: SshAuthMethod::Password,
-            }),
+            ConnectionSettings::Ssh(SshSettings::new(
+                "host.example",
+                22,
+                "user",
+                SshAuthMethod::Password,
+            )),
             None,
             0,
             1,
@@ -2658,12 +2658,12 @@ mod tests {
             None,
             "SSH".into(),
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(SshSettings {
-                host: "host".into(),
-                port: 22,
-                username: "user".into(),
-                auth_method: SshAuthMethod::Password,
-            }),
+            ConnectionSettings::Ssh(SshSettings::new(
+                "host",
+                22,
+                "user",
+                SshAuthMethod::Password,
+            )),
             None,
             0,
             10,
@@ -2686,14 +2686,14 @@ mod tests {
     fn duplicate_profile_settings_preserve_hidden_ssh_and_rdp_values() {
         let key_ref =
             cm_core::CredentialRef::new(CredentialId::new(83), cm_core::CredentialPurpose::SshKey);
-        let ssh_base = ConnectionSettings::Ssh(SshSettings {
-            host: "ssh.example".into(),
-            port: 22,
-            username: "alice".into(),
-            auth_method: SshAuthMethod::PublicKey {
+        let ssh_base = ConnectionSettings::Ssh(SshSettings::new(
+            "ssh.example",
+            22,
+            "alice",
+            SshAuthMethod::PublicKey {
                 key_ref: key_ref.clone(),
             },
-        });
+        ));
         let mut ssh_form = profile_form();
         ssh_form.kind = 0;
         ssh_form.host = "ssh.example".into();
@@ -3102,12 +3102,12 @@ mod tests {
             Some(GroupId::new(1)),
             "in-g1".into(),
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(SshSettings {
-                host: "h1.example".into(),
-                port: 22,
-                username: "ops".into(),
-                auth_method: SshAuthMethod::Password,
-            }),
+            ConnectionSettings::Ssh(SshSettings::new(
+                "h1.example",
+                22,
+                "ops",
+                SshAuthMethod::Password,
+            )),
             None,
             4,
             0,
@@ -3119,12 +3119,12 @@ mod tests {
             None,
             "root-c".into(),
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(SshSettings {
-                host: "h2.example".into(),
-                port: 22,
-                username: "ops".into(),
-                auth_method: SshAuthMethod::Password,
-            }),
+            ConnectionSettings::Ssh(SshSettings::new(
+                "h2.example",
+                22,
+                "ops",
+                SshAuthMethod::Password,
+            )),
             None,
             0,
             0,
@@ -3259,12 +3259,12 @@ mod tests {
                     Some(GroupId::new(10)),
                     "prod-web".into(),
                     ConnectionKind::Ssh,
-                    ConnectionSettings::Ssh(SshSettings {
-                        host: "prod.example".into(),
-                        port: 22,
-                        username: "ops".into(),
-                        auth_method: SshAuthMethod::Password,
-                    }),
+                    ConnectionSettings::Ssh(SshSettings::new(
+                        "prod.example",
+                        22,
+                        "ops",
+                        SshAuthMethod::Password,
+                    )),
                     None,
                     0,
                     1,

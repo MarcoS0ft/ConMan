@@ -1225,11 +1225,11 @@ impl TryFrom<StrictConnection> for Connection {
                 height: s.height,
                 color_depth: s.color_depth,
             }),
-            StrictSettings::Ssh(s) => ConnectionSettings::Ssh(SshSettings {
-                host: s.host,
-                port: s.port,
-                username: s.username,
-                auth_method: match s.auth_method {
+            StrictSettings::Ssh(s) => ConnectionSettings::Ssh(SshSettings::new(
+                s.host,
+                s.port,
+                s.username,
+                match s.auth_method {
                     StrictSshAuth::Password => SshAuthMethod::Password,
                     StrictSshAuth::Agent => SshAuthMethod::Agent,
                     StrictSshAuth::PublicKey { key_ref } => {
@@ -1240,7 +1240,7 @@ impl TryFrom<StrictConnection> for Connection {
                         }
                     }
                 },
-            }),
+            )),
             StrictSettings::Telnet(s) => ConnectionSettings::Telnet(TelnetSettings {
                 host: s.host,
                 port: s.port,

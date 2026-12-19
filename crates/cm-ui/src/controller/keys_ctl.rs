@@ -578,12 +578,7 @@ mod tests {
             None,
             "c".to_owned(),
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(SshSettings {
-                host: "h".to_owned(),
-                port: 22,
-                username: String::new(),
-                auth_method: SshAuthMethod::Agent,
-            }),
+            ConnectionSettings::Ssh(SshSettings::new("h", 22, "", SshAuthMethod::Agent)),
             source,
             0,
             0,

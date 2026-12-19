@@ -742,11 +742,11 @@ fn map_connection(value: ConnectionDto) -> Result<Connection, MappingError> {
             height: value.height,
             color_depth: value.color_depth,
         }),
-        ConnectionSettingsDto::Ssh(value) => ConnectionSettings::Ssh(SshSettings {
-            host: value.host,
-            port: value.port,
-            username: value.username,
-            auth_method: match value.auth_method {
+        ConnectionSettingsDto::Ssh(value) => ConnectionSettings::Ssh(SshSettings::new(
+            value.host,
+            value.port,
+            value.username,
+            match value.auth_method {
                 SshAuthMethodDto::Password {} => SshAuthMethod::Password,
                 SshAuthMethodDto::Agent {} => SshAuthMethod::Agent,
                 SshAuthMethodDto::KeyboardInteractive {} => SshAuthMethod::KeyboardInteractive,
@@ -754,7 +754,7 @@ fn map_connection(value: ConnectionDto) -> Result<Connection, MappingError> {
                     key_ref: map_credential_ref(key_ref)?,
                 },
             },
-        }),
+        )),
         ConnectionSettingsDto::Telnet(value) => ConnectionSettings::Telnet(TelnetSettings {
             host: value.host,
             port: value.port,

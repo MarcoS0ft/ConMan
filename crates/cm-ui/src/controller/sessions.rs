@@ -1688,12 +1688,12 @@ fn qc_ssh_settings(host: &str, port: &str, username: &str) -> Option<SshSettings
     if host.is_empty() || username.is_empty() {
         return None;
     }
-    Some(SshSettings {
-        host: host.to_owned(),
-        port: port.trim().parse().unwrap_or(SshSettings::DEFAULT_PORT),
-        username: username.to_owned(),
-        auth_method: SshAuthMethod::Password,
-    })
+    Some(SshSettings::new(
+        host,
+        port.trim().parse().unwrap_or(SshSettings::DEFAULT_PORT),
+        username,
+        SshAuthMethod::Password,
+    ))
 }
 
 fn qc_connect_ssh(
@@ -6300,12 +6300,7 @@ mod tests {
     }
 
     fn ssh_settings(auth_method: SshAuthMethod) -> SshSettings {
-        SshSettings {
-            host: "10.0.0.1".to_owned(),
-            port: 22,
-            username: "ops".to_owned(),
-            auth_method,
-        }
+        SshSettings::new("10.0.0.1", 22, "ops", auth_method)
     }
 
     fn make_group(id: i64, parent_id: Option<i64>, default_credential: Option<i64>) -> Group {
@@ -6747,12 +6742,7 @@ mod tests {
     fn effective_ssh_settings_credential_username_wins_over_empty_inline_username() {
         let conn = make_ssh_conn(None, Some(1), SshAuthMethod::Password);
         let credentials = vec![make_credential(1, Some("opsuser"))];
-        let settings = SshSettings {
-            host: "10.0.0.1".to_owned(),
-            port: 22,
-            username: String::new(), // no inline username
-            auth_method: SshAuthMethod::Password,
-        };
+        let settings = SshSettings::new("10.0.0.1", 22, "", SshAuthMethod::Password);
         let effective = effective_ssh_settings(&conn, &[], &settings, &credentials);
         assert_eq!(
             effective.username, "opsuser",
@@ -6977,12 +6967,7 @@ mod tests {
     fn resolve_ssh_reconnect_credential_username_wins_over_empty_inline_username() {
         let conn = make_ssh_conn(None, Some(1), SshAuthMethod::Password);
         let ci = SshConnectInfo {
-            settings: SshSettings {
-                host: "10.0.0.1".to_owned(),
-                port: 22,
-                username: String::new(), // no inline username
-                auth_method: SshAuthMethod::Password,
-            },
+            settings: SshSettings::new("10.0.0.1", 22, "", SshAuthMethod::Password),
             auth_source: SshAuthSource::Credential(conn.id),
         };
         let store = MockCredentialStore::new().with(

@@ -1670,15 +1670,14 @@ pub(super) fn settings_from_form(form: &ConnProfile) -> ConnectionSettings {
                 .unwrap_or(TelnetSettings::DEFAULT_PORT),
         }),
         3 => ConnectionSettings::Local(LocalSettings::default()),
-        _ => ConnectionSettings::Ssh(SshSettings {
-            host: form.host.to_string(),
-            port: form
-                .port
+        _ => ConnectionSettings::Ssh(SshSettings::new(
+            form.host.to_string(),
+            form.port
                 .as_str()
                 .parse::<u16>()
                 .unwrap_or(SshSettings::DEFAULT_PORT),
-            username: form.username.to_string(),
-            auth_method: match form.auth_method {
+            form.username.to_string(),
+            match form.auth_method {
                 0 => SshAuthMethod::PublicKey {
                     key_ref: CredentialRef::new(CredentialId::UNSAVED, CredentialPurpose::SshKey),
                 },
@@ -1686,7 +1685,7 @@ pub(super) fn settings_from_form(form: &ConnProfile) -> ConnectionSettings {
                 3 => SshAuthMethod::KeyboardInteractive,
                 _ => SshAuthMethod::Password,
             },
-        }),
+        )),
     }
 }
 
@@ -1847,12 +1846,12 @@ mod tests {
             Some(GroupId::new(7)),
             "prod-web-01".to_owned(),
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(SshSettings {
-                host: "10.0.0.5".to_owned(),
-                port: 22,
-                username: "deploy".to_owned(),
-                auth_method: SshAuthMethod::Agent,
-            }),
+            ConnectionSettings::Ssh(SshSettings::new(
+                "10.0.0.5",
+                22,
+                "deploy",
+                SshAuthMethod::Agent,
+            )),
             Some(CredentialSource::Object(CredentialId::new(9))),
             3,
             1_000,
@@ -1889,12 +1888,12 @@ mod tests {
             None,
             "inline-conn".to_owned(),
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(SshSettings {
-                host: "10.0.0.9".to_owned(),
-                port: 22,
-                username: "root".to_owned(),
-                auth_method: SshAuthMethod::Password,
-            }),
+            ConnectionSettings::Ssh(SshSettings::new(
+                "10.0.0.9",
+                22,
+                "root",
+                SshAuthMethod::Password,
+            )),
             Some(CredentialSource::Inline {
                 username: "root".to_owned(),
                 domain: None,
@@ -1974,12 +1973,12 @@ mod tests {
             None,
             "inline-conn".to_owned(),
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(SshSettings {
-                host: "10.0.0.9".to_owned(),
-                port: 22,
-                username: "root".to_owned(),
-                auth_method: SshAuthMethod::Password,
-            }),
+            ConnectionSettings::Ssh(SshSettings::new(
+                "10.0.0.9",
+                22,
+                "root",
+                SshAuthMethod::Password,
+            )),
             Some(CredentialSource::Inline {
                 username: "root".to_owned(),
                 domain: None,
@@ -2040,12 +2039,12 @@ mod tests {
             None,
             "inline-conn".to_owned(),
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(SshSettings {
-                host: "10.0.0.9".to_owned(),
-                port: 22,
-                username: "root".to_owned(),
-                auth_method: SshAuthMethod::Password,
-            }),
+            ConnectionSettings::Ssh(SshSettings::new(
+                "10.0.0.9",
+                22,
+                "root",
+                SshAuthMethod::Password,
+            )),
             Some(CredentialSource::Inline {
                 username: "root".to_owned(),
                 domain: None,

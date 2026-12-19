@@ -746,12 +746,12 @@ fn seed_demo_data(
 
     // ── Connections ────────────────────────────────────────────────────────
     let ssh_settings = |host: &str, port: u16, username: &str| {
-        ConnectionSettings::Ssh(SshSettings {
-            host: host.to_owned(),
+        ConnectionSettings::Ssh(SshSettings::new(
+            host,
             port,
-            username: username.to_owned(),
-            auth_method: SshAuthMethod::Password,
-        })
+            username,
+            SshAuthMethod::Password,
+        ))
     };
 
     let web_dev = Connection::new(

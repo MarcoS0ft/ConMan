@@ -212,12 +212,7 @@ fn wire_ssh_autoinit(ctx: &Ctx) {
                 .get(3)
                 .and_then(|p| p.parse::<u16>().ok())
                 .unwrap_or(22);
-            let settings = SshSettings {
-                host,
-                port,
-                username,
-                auth_method: SshAuthMethod::Password,
-            };
+            let settings = SshSettings::new(host, port, username, SshAuthMethod::Password);
             let auth = SshAuthInput::Password(Secret::from_string(password));
             let verifier =
                 sessions::ssh_host_key_verifier(&ctx.state, &ctx.ui.as_weak(), &ctx.hk_pending);

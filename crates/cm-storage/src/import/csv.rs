@@ -591,15 +591,15 @@ fn process_row(row_num: u64, rec: &::csv::StringRecord, idx: &HeaderIndex, ctx: 
     };
 
     let settings = match kind {
-        ConnectionKind::Ssh => ConnectionSettings::Ssh(SshSettings {
-            host: host.unwrap_or_default(),
-            port: parse_or(
+        ConnectionKind::Ssh => ConnectionSettings::Ssh(SshSettings::new(
+            host.unwrap_or_default(),
+            parse_or(
                 field(idx, rec, "port").as_deref(),
                 SshSettings::DEFAULT_PORT,
             ),
-            username: username.clone().unwrap_or_default(),
-            auth_method: ssh_auth_method(&auth_method_str, row_num, ctx),
-        }),
+            username.clone().unwrap_or_default(),
+            ssh_auth_method(&auth_method_str, row_num, ctx),
+        )),
         ConnectionKind::Rdp => ConnectionSettings::Rdp(RdpSettings {
             host: host.unwrap_or_default(),
             port: parse_or(

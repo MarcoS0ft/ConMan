@@ -99,6 +99,22 @@ pub struct SshSettings {
 impl SshSettings {
     /// Default SSH port.
     pub const DEFAULT_PORT: u16 = 22;
+
+    /// Construct SSH settings with default (unset) optional fields.
+    #[must_use]
+    pub fn new(
+        host: impl Into<String>,
+        port: u16,
+        username: impl Into<String>,
+        auth_method: SshAuthMethod,
+    ) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            username: username.into(),
+            auth_method,
+        }
+    }
 }
 
 /// Telnet endpoint settings. Authentication is performed interactively by

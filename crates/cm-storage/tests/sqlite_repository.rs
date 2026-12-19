@@ -111,12 +111,12 @@ fn mk_ssh_conn(name: &str, group_id: Option<GroupId>, cred: Option<CredentialId>
         group_id,
         name.to_string(),
         ConnectionKind::Ssh,
-        ConnectionSettings::Ssh(SshSettings {
-            host: "ssh.example".to_string(),
-            port: SshSettings::DEFAULT_PORT,
-            username: "user".to_string(),
-            auth_method: SshAuthMethod::Password,
-        }),
+        ConnectionSettings::Ssh(SshSettings::new(
+            "ssh.example",
+            SshSettings::DEFAULT_PORT,
+            "user",
+            SshAuthMethod::Password,
+        )),
         cred.map(CredentialSource::Object),
         0,
         0,
@@ -359,12 +359,12 @@ fn connection_delete_also_deletes_the_inline_secret_keychain_entry() {
         None,
         "inline-conn".to_string(),
         ConnectionKind::Ssh,
-        ConnectionSettings::Ssh(SshSettings {
-            host: "ssh.example".to_string(),
-            port: SshSettings::DEFAULT_PORT,
-            username: "svc".to_string(),
-            auth_method: SshAuthMethod::Password,
-        }),
+        ConnectionSettings::Ssh(SshSettings::new(
+            "ssh.example",
+            SshSettings::DEFAULT_PORT,
+            "svc",
+            SshAuthMethod::Password,
+        )),
         Some(CredentialSource::Inline {
             username: "svc".to_string(),
             domain: None,

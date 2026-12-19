@@ -557,19 +557,19 @@ fn build_connection(
             username,
             ..RdpSettings::default()
         }),
-        ConnectionKind::Ssh => ConnectionSettings::Ssh(SshSettings {
+        ConnectionKind::Ssh => ConnectionSettings::Ssh(SshSettings::new(
             host,
-            port: port_raw
+            port_raw
                 .as_deref()
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(SshSettings::DEFAULT_PORT),
-            username: username.unwrap_or_default(),
-            auth_method: if decrypted_password.is_some() {
+            username.unwrap_or_default(),
+            if decrypted_password.is_some() {
                 SshAuthMethod::Password
             } else {
                 SshAuthMethod::Agent
             },
-        }),
+        )),
         ConnectionKind::LocalTerminal => {
             unreachable!("mremoteng does not classify local terminal nodes")
         }

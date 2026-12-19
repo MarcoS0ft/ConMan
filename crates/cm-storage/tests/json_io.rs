@@ -92,12 +92,12 @@ fn mk_ssh_conn(name: &str, group_id: Option<GroupId>, cred: Option<CredentialId>
         group_id,
         name.to_string(),
         ConnectionKind::Ssh,
-        ConnectionSettings::Ssh(SshSettings {
-            host: "ssh.example.com".to_string(),
-            port: SshSettings::DEFAULT_PORT,
-            username: "deploy".to_string(),
-            auth_method: SshAuthMethod::Password,
-        }),
+        ConnectionSettings::Ssh(SshSettings::new(
+            "ssh.example.com",
+            SshSettings::DEFAULT_PORT,
+            "deploy",
+            SshAuthMethod::Password,
+        )),
         cred.map(CredentialSource::Object),
         0,
         2_000,

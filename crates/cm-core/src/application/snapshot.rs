@@ -358,17 +358,17 @@ mod tests {
             Some(GroupId::new(2)),
             name,
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(SshSettings {
-                host: "host".into(),
-                port: 22,
-                username: "user".into(),
-                auth_method: SshAuthMethod::PublicKey {
+            ConnectionSettings::Ssh(SshSettings::new(
+                "host",
+                22,
+                "user",
+                SshAuthMethod::PublicKey {
                     key_ref: CredentialRef::new(
                         crate::CredentialId::new(3),
                         CredentialPurpose::SshKey,
                     ),
                 },
-            }),
+            )),
             Some(CredentialSource::Prompt),
             0,
             0,

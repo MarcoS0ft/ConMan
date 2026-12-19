@@ -1233,12 +1233,12 @@ mod tests {
         let mut config = SshServerConfig::new(host_key);
         config.accept_password = Some("actor-test-password".to_owned());
         let server = LoopbackSshServer::spawn(config);
-        let settings = SshSettings {
-            host: "127.0.0.1".to_owned(),
-            port: server.port,
-            username: "actor-test".to_owned(),
-            auth_method: cm_core::SshAuthMethod::Password,
-        };
+        let settings = SshSettings::new(
+            "127.0.0.1",
+            server.port,
+            "actor-test",
+            cm_core::SshAuthMethod::Password,
+        );
         let session_key = key(21, 1);
         let mut actor = actor();
         let reservation = actor.reserve(session_key).unwrap();

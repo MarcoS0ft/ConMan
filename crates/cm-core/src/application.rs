@@ -4230,12 +4230,12 @@ mod tests {
             None,
             name,
             ConnectionKind::Ssh,
-            ConnectionSettings::Ssh(crate::SshSettings {
+            ConnectionSettings::Ssh(crate::SshSettings::new(
                 host,
-                port: 22,
+                22,
                 username,
-                auth_method: crate::SshAuthMethod::PublicKey { key_ref },
-            }),
+                crate::SshAuthMethod::PublicKey { key_ref },
+            )),
             None,
             0,
             0,

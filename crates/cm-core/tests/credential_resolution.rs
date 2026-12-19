@@ -116,12 +116,12 @@ fn ssh_conn(
         group_id.map(GroupId::new),
         "ssh-conn".to_string(),
         ConnectionKind::Ssh,
-        ConnectionSettings::Ssh(SshSettings {
-            host: "host.example.test".to_string(),
-            port: SshSettings::DEFAULT_PORT,
-            username: settings_username.to_string(),
-            auth_method: SshAuthMethod::Password,
-        }),
+        ConnectionSettings::Ssh(SshSettings::new(
+            "host.example.test",
+            SshSettings::DEFAULT_PORT,
+            settings_username,
+            SshAuthMethod::Password,
+        )),
         credential_source,
         0,
         0,
