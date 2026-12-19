@@ -20,6 +20,7 @@ mod error;
 mod ids;
 mod kind;
 pub mod latest;
+pub mod pane;
 mod ports;
 pub mod rdp;
 pub mod session;
@@ -51,6 +52,10 @@ pub use credential::{
 pub use error::{AppConfigError, CredentialError, DomainError, LayoutError, RepositoryError};
 pub use ids::{ConnectionId, CredentialFolderId, CredentialId, GroupId};
 pub use kind::ConnectionKind;
+pub use pane::{
+    FocusDir, MAX_PANES, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneDivider, PaneGroup, PaneGroupShape,
+    PaneLayout, PaneRect, PaneShapeNode, Side,
+};
 pub use ports::{AppConfigStore, AppStateRepository, ConnectionRepository, CredentialStore};
 pub use session::{
     AdmissionResult, ClipboardPublishResult, ClipboardSnapshot, ExitStatus, FailedSession,
