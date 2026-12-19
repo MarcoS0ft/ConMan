@@ -461,3 +461,140 @@ fn dialogs_with_native_actions_are_labeled_with_zero_allowlist_entries() {
         );
     }
 }
+
+#[test]
+fn profile_editor_ssh_advanced_expanded_is_labeled_with_zero_allowlist_entries() {
+    use slint::ComponentHandle;
+
+    i_slint_backend_testing::init_no_event_loop();
+
+    let app = cm_ui::AppWindow::new().expect("AppWindow::new() failed");
+    app.show().expect("AppWindow::show() failed");
+    app.set_profile_save_and_connect_available(true);
+    app.set_workspace_writable(true);
+    app.set_profile_editor_open(true);
+    app.set_profile_ssh_advanced_expanded(true);
+    app.set_profile_ssh_keepalive_error(
+        "Keep-alive interval must be 10–3600 seconds, or leave blank to disable.".into(),
+    );
+    app.set_profile_ssh_startup_command_error(
+        "SSH startup command must be a single line without control characters".into(),
+    );
+
+    let must_label = roles_requiring_label();
+    let shared_interactive = known_shared_interactive_types();
+    let allowlist = allowlisted_ids();
+    assert!(
+        allowlist.is_empty(),
+        "SSH Advanced ProfileEditor must add zero a11y allowlist entries"
+    );
+
+    for (w, h, label) in [
+        (
+            1280.0_f32,
+            760.0_f32,
+            "profile-editor-ssh-advanced-1280x760",
+        ),
+        (520.0, 400.0, "profile-editor-ssh-advanced-520x400"),
+    ] {
+        app.window().set_size(slint::LogicalSize::new(w, h));
+        let _ = app.root_element().size();
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+
+        let mut violations: Vec<String> = Vec::new();
+        let mut saw_advanced_toggle = false;
+        let mut saw_keepalive_input = false;
+        let mut saw_startup_command_input = false;
+
+        // Audit across the full scroll range of ProfileEditor so every element
+        // (including the Advanced toggle and both expanded inputs/errors on a
+        // compact 520x400 viewport) is visited and checked with zero violations.
+        let scroll =
+            ElementHandle::find_by_element_id(&app, "ProfileEditor::profile-fields-scroll").next();
+        if let Some(ref s) = scroll {
+            for _ in 0..16 {
+                s.scroll(0.0, 120.0);
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+            }
+        }
+        for step in 0..=16 {
+            if step > 0
+                && let Some(ref s) = scroll
+            {
+                s.scroll(0.0, -80.0);
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+            }
+
+            app.root_element().visit_descendants(|elem: ElementHandle| {
+                let id = elem.id().map(|s| s.to_string());
+                let id_str = id.as_deref().unwrap_or("<no id>");
+                if allowlist.contains(id_str) {
+                    return ControlFlow::<()>::Continue(());
+                }
+
+                if id_str == "ProfileEditor::profile-ssh-advanced-toggle"
+                    && elem.accessible_role() == Some(AccessibleRole::Button)
+                    && elem.accessible_label().as_deref() == Some("Advanced")
+                {
+                    saw_advanced_toggle = true;
+                }
+                if elem.accessible_role() == Some(AccessibleRole::TextInput)
+                    && elem.accessible_label().as_deref() == Some("Keep-alive interval (seconds)")
+                {
+                    saw_keepalive_input = true;
+                }
+                if elem.accessible_role() == Some(AccessibleRole::TextInput)
+                    && elem.accessible_label().as_deref() == Some("Startup command")
+                {
+                    saw_startup_command_input = true;
+                }
+
+                if let Some(role) = elem.accessible_role()
+                    && must_label.contains(&role)
+                {
+                    let label_empty = elem.accessible_label().is_none_or(|l| l.is_empty());
+                    if label_empty {
+                        violations.push(format!(
+                            "[{label} step={step}] unlabeled element: id={id_str} role={role:?} type={:?}",
+                            elem.type_name().map(|t| t.to_string())
+                        ));
+                    }
+                }
+
+                let type_name = elem.type_name().map(|t| t.to_string());
+                let inherits_shared = type_name
+                    .as_deref()
+                    .is_some_and(|t| shared_interactive.contains(t))
+                    || elem
+                        .bases()
+                        .is_some_and(|mut bases| bases.any(|b| shared_interactive.contains(b.as_str())));
+                if inherits_shared && elem.accessible_role().is_none() {
+                    violations.push(format!(
+                        "[{label} step={step}] shared interactive component with no accessible-role: id={id_str} type={type_name:?}"
+                    ));
+                }
+
+                ControlFlow::Continue(())
+            });
+        }
+
+        assert!(
+            saw_advanced_toggle,
+            "[{label}] must expose labeled Advanced disclosure button"
+        );
+        assert!(
+            saw_keepalive_input,
+            "[{label}] must expose labeled Keep-alive interval (seconds) input"
+        );
+        assert!(
+            saw_startup_command_input,
+            "[{label}] must expose labeled Startup command input"
+        );
+        assert!(
+            violations.is_empty(),
+            "SSH Advanced a11y audit found {} violation(s) in {label}:\n{}",
+            violations.len(),
+            violations.join("\n")
+        );
+    }
+}

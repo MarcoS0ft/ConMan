@@ -73,6 +73,8 @@ fn dialogs_suite() {
     profile_editor_save_and_connect_new_edit_validation_and_gate();
     quick_connect_save_as_connection_gating_secrets_hygiene_and_origin();
     profile_editor_cancel_clears_the_transient_inline_password();
+    profile_editor_ssh_advanced_manifest_persistence_validation_duplicate_and_focus();
+    profile_editor_rdp_save_preserves_hidden_color_depth();
     profile_editor_fields_stay_packed_and_scroll_clear_of_footer();
     semantic_foregrounds_meet_normal_text_contrast();
     color_label_tokens_meet_graphical_contrast_in_dark_and_light();
@@ -145,6 +147,16 @@ fn quick_connect_ssh_default_manifest() {
         assert!(
             find_by_id_opt(&h.ui, absent).is_none(),
             "{absent} must not exist for SSH kind"
+        );
+    }
+    for absent_label in [
+        "Advanced",
+        "Keep-alive interval (seconds)",
+        "Startup command",
+    ] {
+        assert!(
+            find_descendant_by_label_opt(&qc, absent_label).is_none(),
+            "QuickConnectForm must not gain SSH Advanced field {absent_label:?}"
         );
     }
 }
@@ -425,6 +437,22 @@ fn profile_editor_new_ssh_default_manifest() {
 
     find_by_id(&h.ui, "ProfileEditor::profile-host-field");
     find_by_id(&h.ui, "ProfileEditor::profile-username-field");
+    assert!(
+        !h.ui.get_profile_ssh_advanced_expanded(),
+        "SSH Advanced group must start collapsed by default"
+    );
+    let scroll = find_by_id(&h.ui, "ProfileEditor::profile-fields-scroll");
+    for _ in 0..10 {
+        if find_by_id_opt(&h.ui, "ProfileEditor::profile-ssh-advanced-toggle").is_some() {
+            break;
+        }
+        scroll.scroll(0.0, -120.0);
+        pump_ticks(1);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-ssh-advanced-toggle");
+    assert!(find_by_id_opt(&h.ui, "ProfileEditor::profile-ssh-advanced-body").is_none());
+    assert!(find_by_id_opt(&h.ui, "ProfileEditor::profile-ssh-keepalive-input").is_none());
+    assert!(find_by_id_opt(&h.ui, "ProfileEditor::profile-ssh-startup-command-input").is_none());
     assert!(find_by_id_opt(&h.ui, "ProfileEditor::profile-rdp-domain-field").is_none());
     assert!(find_by_id_opt(&h.ui, "ProfileEditor::profile-rdp-resolution-field").is_none());
 }
@@ -457,6 +485,10 @@ fn profile_editor_kind_switch_updates_port_and_manifest() {
     find_by_id(&h.ui, "ProfileEditor::profile-rdp-resolution-field");
     find_by_id(&h.ui, "ProfileEditor::profile-host-field");
     find_by_id(&h.ui, "ProfileEditor::profile-username-field");
+    assert!(
+        find_by_id_opt(&h.ui, "ProfileEditor::profile-ssh-advanced-toggle").is_none(),
+        "SSH Advanced toggle must not exist for RDP kind"
+    );
     find_descendant_by_label(&editor, "Domain");
     find_descendant_by_label(&editor, "Resolution");
 }
@@ -482,6 +514,7 @@ fn profile_editor_local_manifest_and_sentence_case_titles() {
         "ProfileEditor::profile-username-field",
         "ProfileEditor::profile-rdp-domain-field",
         "ProfileEditor::profile-rdp-resolution-field",
+        "ProfileEditor::profile-ssh-advanced-toggle",
     ] {
         assert!(
             find_by_id_opt(&h.ui, absent).is_none(),
@@ -664,6 +697,7 @@ fn profile_editor_telnet_clears_credentials_and_saves_prompt() {
         "ProfileEditor::profile-inline-password-field",
         "ProfileEditor::profile-rdp-domain-field",
         "ProfileEditor::profile-rdp-resolution-field",
+        "ProfileEditor::profile-ssh-advanced-toggle",
     ] {
         assert!(
             find_by_id_opt(&h.ui, absent).is_none(),
@@ -1306,6 +1340,439 @@ fn profile_editor_cancel_clears_the_transient_inline_password() {
         "",
         "Cancel must clear the transient Inline password, not just Save/Open"
     );
+}
+
+/// P14.11 Slice (c): SSH Advanced editor section end-to-end coverage:
+/// - Collapsed by default on SSH open; expands on toggle with accessible labels
+///   and helper text.
+/// - Save & reopen preserves `keepalive_secs` and `startup_command`, while
+///   reopen still starts collapsed; clearing resets both to `None`.
+/// - Invalid keepalive (non-numeric, `5`, `4000`) and invalid startup command
+///   (`> 1024` bytes, control char) surface inline validation errors, keep the
+///   dialog open without truncating, and auto-expand Advanced if collapsed.
+/// - Duplicate preserves `keepalive_secs` and `startup_command`.
+/// - Collapsing Advanced or dismissing the dialog while an Advanced input has
+///   focus never strands `EditableFocus.owner-count > 0`.
+/// - Expanded SSH Advanced stays bounded at both `1280x760` and `520x400`.
+fn profile_editor_ssh_advanced_manifest_persistence_validation_duplicate_and_focus() {
+    use cm_core::{ConnectionSettings, SshSettings};
+    use i_slint_backend_testing::AccessibleRole;
+
+    let (h, repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    pump_ticks(1);
+
+    // 1. Collapsed by default; toggle expands and exposes both fields & helper text.
+    h.ui.invoke_new_connection("".into());
+    pump_ticks(1);
+    assert!(!h.ui.get_profile_ssh_advanced_expanded());
+    let scroll_to_id = |id: &str| {
+        let scroll = find_by_id(&h.ui, "ProfileEditor::profile-fields-scroll");
+        for _ in 0..16 {
+            if let Some(elem) = find_by_id_opt(&h.ui, id) {
+                let s_top = scroll.absolute_position().y;
+                let s_bottom = s_top + scroll.size().height;
+                let e_top = elem.absolute_position().y;
+                let e_bottom = e_top + elem.size().height;
+                if e_top >= s_top - 0.5 && e_bottom <= s_bottom + 0.5 {
+                    return elem;
+                }
+            }
+            scroll.scroll(0.0, -100.0);
+            pump_ticks(1);
+        }
+        find_by_id(&h.ui, id)
+    };
+    let toggle = scroll_to_id("ProfileEditor::profile-ssh-advanced-toggle");
+    assert_eq!(toggle.accessible_role(), Some(AccessibleRole::Button));
+    assert_eq!(toggle.accessible_label().as_deref(), Some("Advanced"));
+    assert_eq!(toggle.accessible_checked(), Some(false));
+    assert!(find_by_id_opt(&h.ui, "ProfileEditor::profile-ssh-keepalive-input").is_none());
+    assert!(find_by_id_opt(&h.ui, "ProfileEditor::profile-ssh-startup-command-input").is_none());
+
+    toggle.invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(h.ui.get_profile_ssh_advanced_expanded());
+    assert_eq!(
+        scroll_to_id("ProfileEditor::profile-ssh-advanced-toggle").accessible_checked(),
+        Some(true)
+    );
+    let keepalive_field = scroll_to_id("ProfileEditor::profile-ssh-keepalive-field");
+    find_descendant_by_label(&keepalive_field, "Keep-alive interval (seconds)");
+    let startup_field = scroll_to_id("ProfileEditor::profile-ssh-startup-command-field");
+    find_descendant_by_label(&startup_field, "Startup command");
+    let helper = scroll_to_id("ProfileEditor::profile-ssh-startup-command-helper");
+    assert_eq!(
+        helper.accessible_label().as_deref(),
+        Some("Runs once after login. Stored in plain text — do not put passwords here.")
+    );
+
+    // Responsive bounds with Advanced expanded at both 1280x760 and 520x400.
+    for (w, ht) in [(1280.0_f32, 760.0_f32), (520.0, 400.0)] {
+        h.ui.window().set_size(slint::LogicalSize::new(w, ht));
+        pump_ticks(1);
+        let editor = find_singleton(&h.ui, "ProfileEditor");
+        assert_within(&editor, &h.ui.root_element(), "ProfileEditor", "window");
+        assert_within(
+            &find_by_id(&h.ui, "ProfileEditor::profile-save-btn"),
+            &editor,
+            "Save button",
+            "ProfileEditor",
+        );
+        assert_within(
+            &find_by_id(&h.ui, "ProfileEditor::profile-cancel-btn"),
+            &editor,
+            "Cancel button",
+            "ProfileEditor",
+        );
+        let scroll = find_by_id(&h.ui, "ProfileEditor::profile-fields-scroll");
+        for _ in 0..14 {
+            scroll.scroll(0.0, -120.0);
+            pump_ticks(1);
+        }
+        let ka = find_by_id(&h.ui, "ProfileEditor::profile-ssh-keepalive-input");
+        let cmd = find_by_id(&h.ui, "ProfileEditor::profile-ssh-startup-command-input");
+        assert!(
+            ka.absolute_position().x >= editor.absolute_position().x - 0.5
+                && ka.absolute_position().x + ka.size().width
+                    <= editor.absolute_position().x + editor.size().width + 0.5,
+            "Keepalive input must stay horizontally bounded at {w}x{ht}"
+        );
+        assert!(
+            cmd.absolute_position().x >= editor.absolute_position().x - 0.5
+                && cmd.absolute_position().x + cmd.size().width
+                    <= editor.absolute_position().x + editor.size().width + 0.5,
+            "Startup command input must stay horizontally bounded at {w}x{ht}"
+        );
+    }
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    pump_ticks(1);
+
+    // 2. EditableFocus hygiene: focus an Advanced input, collapse Advanced, and
+    //    confirm EditableFocus is NOT stranded > 0.
+    let scroll = find_by_id(&h.ui, "ProfileEditor::profile-fields-scroll");
+    for _ in 0..10 {
+        scroll.scroll(0.0, -120.0);
+        pump_ticks(1);
+    }
+    let ka_elem = find_by_id(&h.ui, "ProfileEditor::profile-ssh-keepalive-input");
+    let ka_pos = ka_elem.absolute_position();
+    let ka_size = ka_elem.size();
+    let ka_center = slint::LogicalPosition::new(
+        ka_pos.x + ka_size.width / 2.0,
+        ka_pos.y + ka_size.height / 2.0,
+    );
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: ka_center,
+        });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: ka_center,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: ka_center,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    pump_ticks(1);
+    assert!(
+        h.ui.get_editable_focus_active(),
+        "focusing Keep-alive interval input must activate EditableFocus"
+    );
+
+    find_by_id(&h.ui, "ProfileEditor::profile-ssh-advanced-toggle")
+        .invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_profile_ssh_advanced_expanded(),
+        "toggle must collapse Advanced"
+    );
+    assert!(
+        !h.ui.get_editable_focus_active(),
+        "collapsing Advanced while Keep-alive input has focus must NOT strand EditableFocus.owner-count > 0"
+    );
+
+    // Focus Startup command input, then dismiss via Cancel -> EditableFocus clears.
+    find_by_id(&h.ui, "ProfileEditor::profile-ssh-advanced-toggle")
+        .invoke_accessible_default_action();
+    pump_ticks(1);
+    let scroll = find_by_id(&h.ui, "ProfileEditor::profile-fields-scroll");
+    for _ in 0..10 {
+        scroll.scroll(0.0, -120.0);
+        pump_ticks(1);
+    }
+    let cmd_elem = find_by_id(&h.ui, "ProfileEditor::profile-ssh-startup-command-input");
+    let cmd_pos = cmd_elem.absolute_position();
+    let cmd_size = cmd_elem.size();
+    let cmd_center = slint::LogicalPosition::new(
+        cmd_pos.x + cmd_size.width / 2.0,
+        cmd_pos.y + cmd_size.height / 2.0,
+    );
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: cmd_center,
+        });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: cmd_center,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    h.ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: cmd_center,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    pump_ticks(1);
+    assert!(
+        h.ui.get_editable_focus_active(),
+        "focusing Startup command input must activate EditableFocus"
+    );
+    find_by_id(&h.ui, "ProfileEditor::profile-cancel-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(!h.ui.get_profile_editor_open());
+    assert!(
+        !h.ui.get_editable_focus_active(),
+        "cancelling ProfileEditor while Startup command has focus must NOT strand EditableFocus"
+    );
+
+    // 3. Invalid keepalive ("abc", "5", "4000") & invalid startup command (>1024 B,
+    //    control char) show inline errors, keep dialog open, never truncate, and
+    //    auto-expand Advanced when collapsed.
+    h.ui.invoke_new_connection("".into());
+    pump_ticks(1);
+    for bad_keepalive in ["abc", "5", "4000"] {
+        h.ui.set_profile_ssh_advanced_expanded(false);
+        {
+            let mut form = h.ui.get_profile_form();
+            form.name = "Bad Keepalive".into();
+            form.host = "ssh.lab".into();
+            form.ssh_keepalive_secs = bad_keepalive.into();
+            form.ssh_startup_command = "".into();
+            h.ui.set_profile_form(form);
+        }
+        find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+        pump_ticks(1);
+        assert!(
+            h.ui.get_profile_editor_open(),
+            "invalid keepalive {bad_keepalive:?} must keep dialog open"
+        );
+        assert!(
+            h.ui.get_profile_ssh_advanced_expanded(),
+            "invalid keepalive {bad_keepalive:?} must auto-expand Advanced"
+        );
+        let err = scroll_to_id("ProfileEditor::profile-ssh-keepalive-error");
+        let label = err.accessible_label().unwrap_or_default();
+        assert!(
+            label.contains("10–3600"),
+            "keepalive error for {bad_keepalive:?} must show allowed range 10–3600, got {label:?}"
+        );
+    }
+
+    let over_limit = "x".repeat(SshSettings::STARTUP_COMMAND_MAX_BYTES + 1);
+    for bad_cmd in [over_limit.as_str(), "echo bad\nwhoami"] {
+        h.ui.set_profile_ssh_advanced_expanded(false);
+        {
+            let mut form = h.ui.get_profile_form();
+            form.name = "Bad Cmd".into();
+            form.host = "ssh.lab".into();
+            form.ssh_keepalive_secs = "".into();
+            form.ssh_startup_command = bad_cmd.into();
+            h.ui.set_profile_form(form);
+        }
+        find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+        pump_ticks(1);
+        assert!(
+            h.ui.get_profile_editor_open(),
+            "invalid startup command must keep dialog open"
+        );
+        assert!(
+            h.ui.get_profile_ssh_advanced_expanded(),
+            "invalid startup command must auto-expand Advanced"
+        );
+        assert_eq!(
+            h.ui.get_profile_form().ssh_startup_command.as_str(),
+            bad_cmd,
+            "invalid startup command must never be silently truncated"
+        );
+        let err = scroll_to_id("ProfileEditor::profile-ssh-startup-command-error");
+        assert!(
+            !err.accessible_label().unwrap_or_default().is_empty(),
+            "startup command inline error must be shown"
+        );
+    }
+    assert!(
+        repo.list_connections()
+            .expect("list_connections")
+            .is_empty(),
+        "failed validations must not persist anything"
+    );
+
+    // 4. Save valid keepalive + startup command, reopen, duplicate, and clear back to None.
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "Prod SSH".into();
+        form.host = "prod.example".into();
+        form.port = "22".into();
+        form.username = "deploy".into();
+        form.ssh_keepalive_secs = "45".into();
+        form.ssh_startup_command = "echo WELCOME && tmux ls".into();
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(!h.ui.get_profile_editor_open());
+
+    let saved = repo.list_connections().expect("list_connections");
+    assert_eq!(saved.len(), 1);
+    let conn_id = saved[0].id;
+    match &saved[0].settings {
+        ConnectionSettings::Ssh(ssh) => {
+            assert_eq!(ssh.keepalive_secs, Some(45));
+            assert_eq!(
+                ssh.startup_command.as_deref(),
+                Some("echo WELCOME && tmux ls")
+            );
+        }
+        other => panic!("expected SSH settings, got {other:?}"),
+    }
+
+    // Reopen: Advanced starts collapsed, form holds saved values.
+    h.ui.invoke_edit_conn(conn_id.get().to_string().into());
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_profile_ssh_advanced_expanded(),
+        "reopening a saved SSH profile must still start with Advanced collapsed"
+    );
+    let reopened = h.ui.get_profile_form();
+    assert_eq!(reopened.ssh_keepalive_secs.as_str(), "45");
+    assert_eq!(
+        reopened.ssh_startup_command.as_str(),
+        "echo WELCOME && tmux ls"
+    );
+
+    // Duplicate preserves both keepalive_secs and startup_command.
+    find_by_id(&h.ui, "ProfileEditor::profile-cancel-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    h.ui.invoke_duplicate_conn_row(conn_id.get().to_string().into());
+    pump_ticks(1);
+    let after_dup = repo.list_connections().expect("list_connections");
+    let dup = after_dup
+        .iter()
+        .find(|c| c.name == "Prod SSH (copy)")
+        .expect("duplicated SSH connection persisted");
+    match &dup.settings {
+        ConnectionSettings::Ssh(ssh) => {
+            assert_eq!(ssh.keepalive_secs, Some(45));
+            assert_eq!(
+                ssh.startup_command.as_deref(),
+                Some("echo WELCOME && tmux ls")
+            );
+        }
+        other => panic!("expected SSH settings on duplicate, got {other:?}"),
+    }
+
+    // Clear both fields on the original connection and save -> both reset to None.
+    h.ui.invoke_edit_conn(conn_id.get().to_string().into());
+    pump_ticks(1);
+    {
+        let mut form = h.ui.get_profile_form();
+        form.ssh_keepalive_secs = "".into();
+        form.ssh_startup_command = "".into();
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(!h.ui.get_profile_editor_open());
+
+    let cleared = repo
+        .get_connection(conn_id)
+        .expect("get_connection")
+        .expect("connection still exists");
+    match &cleared.settings {
+        ConnectionSettings::Ssh(ssh) => {
+            assert_eq!(ssh.keepalive_secs, None);
+            assert_eq!(ssh.startup_command, None);
+        }
+        other => panic!("expected SSH settings, got {other:?}"),
+    }
+}
+
+/// P14.11 Slice (c) related defect: saving an edited RDP profile through the
+/// native ProfileEditor must preserve non-default stored `color_depth` instead
+/// of resetting it to 32.
+fn profile_editor_rdp_save_preserves_hidden_color_depth() {
+    use cm_core::{Connection, ConnectionId, ConnectionKind, ConnectionSettings, RdpSettings};
+
+    let (h, repo, _provider) = harness();
+    let rdp = Connection::new(
+        ConnectionId::UNSAVED,
+        None,
+        "Legacy RDP".into(),
+        ConnectionKind::Rdp,
+        ConnectionSettings::Rdp(RdpSettings {
+            host: "10.1.2.3".into(),
+            port: 3389,
+            domain: Some("CORP".into()),
+            username: Some("admin".into()),
+            width: 1440,
+            height: 900,
+            color_depth: 16,
+        }),
+        None,
+        0,
+        10,
+        10,
+    )
+    .expect("valid RDP connection");
+    let id = repo.upsert_connection(&rdp).expect("seed RDP connection");
+
+    // Reload tree via a no-op filter change or open directly after refreshing:
+    // invoke_new_group + save reloads, or simpler: trigger conn_filter_changed?
+    // Actually harness builds conn_tree at startup before seed; delete/save or
+    // use `harness`? Wait: let's reload via saving a dummy or edit after
+    // inserting? Let's verify via `repo` + `edit_conn`: `conn_tree` only reloads
+    // after mutations, so create via ProfileEditor or reload via group save.
+    h.ui.invoke_new_group("".into());
+    pump_ticks(1);
+    {
+        let mut gform = h.ui.get_group_form();
+        gform.name = "ReloadTrigger".into();
+        h.ui.set_group_form(gform);
+    }
+    find_by_id(&h.ui, "GroupEditor::group-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+
+    h.ui.invoke_edit_conn(id.get().to_string().into());
+    pump_ticks(1);
+    assert!(h.ui.get_profile_editor_open());
+    {
+        let mut form = h.ui.get_profile_form();
+        form.name = "Legacy RDP Renamed".into();
+        h.ui.set_profile_form(form);
+    }
+    find_by_id(&h.ui, "ProfileEditor::profile-save-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    assert!(!h.ui.get_profile_editor_open());
+
+    let updated = repo
+        .get_connection(id)
+        .expect("get_connection")
+        .expect("RDP connection exists");
+    assert_eq!(updated.name, "Legacy RDP Renamed");
+    match updated.settings {
+        ConnectionSettings::Rdp(settings) => {
+            assert_eq!(
+                settings.color_depth, 16,
+                "saving an RDP profile in native ProfileEditor must preserve stored color_depth"
+            );
+            assert_eq!((settings.width, settings.height), (1440, 900));
+        }
+        other => panic!("expected RDP settings, got {other:?}"),
+    }
 }
 
 // ── Geometry (dialog/button bounds) ─────────────────
