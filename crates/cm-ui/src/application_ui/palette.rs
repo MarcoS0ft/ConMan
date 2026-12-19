@@ -868,7 +868,7 @@ mod tests {
         assert!(!ui.get_native_settings_available());
         assert!(ui.get_pane_split_available());
         assert!(ui.get_pane_manip_available());
-        assert!(!ui.get_session_drag_available());
+        assert!(ui.get_session_drag_available());
         assert!(ui.get_pane_move_available());
         assert!(!ui.get_pane_detach_available());
         assert!(!ui.get_pane_broadcast_available());

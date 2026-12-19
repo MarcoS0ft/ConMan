@@ -1779,9 +1779,11 @@ fn wire_tree_drag(ui: &crate::AppWindow, shared: &SharedUiState) {
     });
 
     let weak = ui.as_weak();
+    let cancel_state = shared.clone();
     ui.on_tree_drag_cancel(move || {
         if let Some(ui) = weak.upgrade() {
             apply_browser_tree_drop_indicator(&ui, crate::tree_drag::TreeDropIndicator::none());
+            super::sessions::clear_browser_drop_overlay(&ui, &cancel_state);
         }
     });
 }

@@ -462,6 +462,26 @@ enum BrowserCloseIntent {
     Pane { group: TabGroupId, key: SessionKey },
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+struct BrowserDropOverlayCache {
+    active: bool,
+    visible: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    hint: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DropPointerGeometry {
+    pointer_x: f32,
+    pointer_y: f32,
+    area_w: f32,
+    area_h: f32,
+    split_gutter: f32,
+}
+
 pub(crate) struct SessionUiState {
     /// The active view stays in `current` so the input/render paths have one
     /// explicit authority. Inactive views are retained by exact generation.
@@ -491,6 +511,7 @@ pub(crate) struct SessionUiState {
     /// their key-down so the matching key-up never leaks to RDP after close.
     suppressed_rdp_shortcut_keys: HashSet<(u8, bool)>,
     terminal_search: TerminalSearchUiState,
+    drop_overlay: BrowserDropOverlayCache,
     zoom_deferred_terminal: HashSet<SessionKey>,
     zoom_deferred_rdp: HashMap<SessionKey, Arc<FrameUpdate>>,
     pane_cells_model: Rc<VecModel<crate::PaneCell>>,
@@ -531,6 +552,7 @@ impl SessionUiState {
             pressed_rdp_keys: HashMap::new(),
             suppressed_rdp_shortcut_keys: HashSet::new(),
             terminal_search: TerminalSearchUiState::default(),
+            drop_overlay: BrowserDropOverlayCache::default(),
             zoom_deferred_terminal: HashSet::new(),
             zoom_deferred_rdp: HashMap::new(),
             pane_cells_model: Rc::new(VecModel::default()),
@@ -810,6 +832,7 @@ pub(super) fn reconcile_bootstrap_roster(
     if let Some(index) = active_index {
         ui.set_active_tab(index as i32);
     }
+    clear_browser_drop_overlay(ui, shared);
     refresh_browser_pane_move_targets(ui, shared);
     let current = {
         let state = shared.borrow();
@@ -924,6 +947,7 @@ fn show_no_session_presentation(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_rdp_frame(Image::default());
     ui.set_rdp_active(false);
     ui.set_pane_layout(0);
+    clear_browser_drop_overlay(ui, shared);
     clear_browser_pane_cells(ui, shared);
     ui.set_active_pane(0);
     ui.set_session_status("disconnected".into());
@@ -1744,6 +1768,7 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
         }
         rebuild_browser_pane_cells(ui, shared);
     }
+    clear_browser_drop_overlay(ui, shared);
     refresh_browser_pane_move_targets(ui, shared);
     refresh_session_actions(ui, shared);
 }
@@ -1793,6 +1818,7 @@ fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
     let Ok(index) = usize::try_from(index) else {
         return;
     };
+    clear_browser_drop_overlay(ui, shared);
     let (key, old_key, kind) = {
         let state = shared.borrow();
         let Some(key) = state.sessions.key_at(index) else {
@@ -1995,7 +2021,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_pane_split_available(true);
     ui.set_pane_manip_available(true);
     ui.set_pane_move_available(true);
-    ui.set_session_drag_available(false);
+    ui.set_session_drag_available(true);
     ui.set_max_panes(MAX_PANES as i32);
     ui.set_min_split_ratio(MIN_SPLIT_RATIO);
     ui.set_max_split_ratio(MAX_SPLIT_RATIO);
@@ -2009,6 +2035,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     wire_split_actions(ui, shared);
     wire_pane_manipulation(ui, shared);
     wire_pane_move(ui, shared);
+    wire_session_drag(ui, shared);
     wire_global_ctrl_shift_key(ui, shared);
     #[cfg(target_arch = "wasm32")]
     wire_browser_quick_connect(ui, shared);
@@ -2689,6 +2716,7 @@ fn open_home_view(ui: &AppWindow, shared: &SharedUiState) {
     ui.invoke_dismiss_settings_page();
     ui.set_session_actions_open(false);
     ui.set_tab_list_open(false);
+    clear_browser_drop_overlay(ui, shared);
     shared.borrow_mut().sessions.launchpad_query.clear();
     ui.set_launchpad_greeting(crate::launchpad_query::current_greeting().into());
     ui.set_launchpad_selected(-1);
@@ -3344,9 +3372,10 @@ fn focus_browser_pane(ui: &AppWindow, shared: &SharedUiState, pane: usize) -> bo
     final_key == Some(key)
 }
 
-fn build_active_split_placement(
+fn build_active_split_placement_at(
     ui: &AppWindow,
     shared: &SharedUiState,
+    target_pane: Option<usize>,
     layout: PaneLayout,
     side: Side,
 ) -> Option<OpenPlacement> {
@@ -3366,7 +3395,8 @@ fn build_active_split_placement(
         return None;
     };
     let group = state.sessions.pane_groups.get(&group_id)?;
-    let anchor = group.focused_key()?;
+    let target = target_pane.unwrap_or_else(|| group.focused());
+    let anchor = group.panes.get(target).copied()?;
     if group.panes.len() >= MAX_PANES {
         drop(state);
         super::push_toast(
@@ -3396,10 +3426,34 @@ fn build_active_split_placement(
         group: group_id,
         tab_row_id: group.row_id,
         anchor,
-        target_pane: group.focused(),
+        target_pane: target,
         layout,
         side,
     })
+}
+
+fn build_active_split_placement(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    layout: PaneLayout,
+    side: Side,
+) -> Option<OpenPlacement> {
+    build_active_split_placement_at(ui, shared, None, layout, side)
+}
+
+fn open_saved_connection_in_split_at(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    id: ConnectionId,
+    target_pane: Option<usize>,
+    layout: PaneLayout,
+    side: Side,
+) {
+    let Some(placement) = build_active_split_placement_at(ui, shared, target_pane, layout, side)
+    else {
+        return;
+    };
+    open_saved_connection(ui, shared, id, placement);
 }
 
 pub(super) fn open_saved_connection_in_split(
@@ -3409,10 +3463,7 @@ pub(super) fn open_saved_connection_in_split(
     layout: PaneLayout,
     side: Side,
 ) {
-    let Some(placement) = build_active_split_placement(ui, shared, layout, side) else {
-        return;
-    };
-    open_saved_connection(ui, shared, id, placement);
+    open_saved_connection_in_split_at(ui, shared, id, None, layout, side);
 }
 
 pub(super) fn open_gateway_terminal_in_split(
@@ -3731,6 +3782,7 @@ pub(super) fn restore_browser_pane_zoom(ui: &AppWindow, shared: &SharedUiState) 
         }
         group_id
     };
+    clear_browser_drop_overlay(ui, shared);
     catch_up_zoom_deferred_panes(ui, shared, group_id);
     rebuild_browser_pane_cells(ui, shared);
     defer_focus_active_session(ui);
@@ -3763,6 +3815,7 @@ pub(super) fn toggle_browser_pane_zoom(ui: &AppWindow, shared: &SharedUiState) {
         true
     };
     if entered {
+        clear_browser_drop_overlay(ui, shared);
         rebuild_browser_pane_cells(ui, shared);
         defer_focus_active_session(ui);
     }
@@ -4151,6 +4204,7 @@ fn move_browser_pane_to_tab(
         catch_up_zoom_deferred_panes(ui, shared, src_group_id);
     }
     catch_up_zoom_deferred_panes(ui, shared, dst_group_id);
+    clear_browser_drop_overlay(ui, shared);
     ui.set_active_tab(final_dst_tab as i32);
     ui.set_active_pane(new_pane_id as i32);
     ui.set_launchpad_open(false);
@@ -4309,6 +4363,7 @@ fn move_browser_pane_to_new_tab(
     };
 
     catch_up_zoom_deferred_panes(ui, shared, src_group_id);
+    clear_browser_drop_overlay(ui, shared);
     ui.set_active_tab(insert_idx as i32);
     ui.set_active_pane(0);
     ui.set_launchpad_open(false);
@@ -4475,6 +4530,702 @@ pub(super) fn move_browser_pane_by_tab_id(
             },
         );
     }
+}
+
+fn apply_browser_drop_overlay_ui(ui: &AppWindow, overlay: &BrowserDropOverlayCache) {
+    ui.set_drop_drag_active(overlay.active);
+    ui.set_drop_zone_visible(overlay.visible);
+    ui.set_drop_zone_x(overlay.x);
+    ui.set_drop_zone_y(overlay.y);
+    ui.set_drop_zone_w(overlay.w);
+    ui.set_drop_zone_h(overlay.h);
+    ui.set_drag_status_hint(SharedString::from(overlay.hint.as_str()));
+}
+
+fn browser_drop_overlay_ui_matches(ui: &AppWindow, overlay: &BrowserDropOverlayCache) -> bool {
+    ui.get_drop_drag_active() == overlay.active
+        && ui.get_drop_zone_visible() == overlay.visible
+        && (ui.get_drop_zone_x() - overlay.x).abs() <= f32::EPSILON
+        && (ui.get_drop_zone_y() - overlay.y).abs() <= f32::EPSILON
+        && (ui.get_drop_zone_w() - overlay.w).abs() <= f32::EPSILON
+        && (ui.get_drop_zone_h() - overlay.h).abs() <= f32::EPSILON
+        && ui.get_drag_status_hint().as_str() == overlay.hint
+}
+
+pub(super) fn clear_browser_drop_overlay(ui: &AppWindow, shared: &SharedUiState) {
+    let cleared = BrowserDropOverlayCache::default();
+    let needs_ui = {
+        let mut state = shared.borrow_mut();
+        let changed = state.sessions.drop_overlay != cleared;
+        state.sessions.drop_overlay = cleared.clone();
+        changed || !browser_drop_overlay_ui_matches(ui, &cleared)
+    };
+    if needs_ui {
+        apply_browser_drop_overlay_ui(ui, &cleared);
+    }
+}
+
+fn effective_browser_pane_rects(group: &SessionPaneGroup) -> Vec<cm_core::pane::PaneRect> {
+    if let Some(zoomed) = group.zoomed_pane.filter(|&pane| pane < group.panes.len()) {
+        vec![cm_core::pane::PaneRect {
+            pane: zoomed,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        }]
+    } else {
+        group.pane_group.rects()
+    }
+}
+
+fn evaluate_browser_tab_dock_hit(
+    ui: &AppWindow,
+    state: &super::state::UiState,
+    src_tab: usize,
+    geom: DropPointerGeometry,
+) -> (
+    BrowserDropOverlayCache,
+    Option<(usize, usize, crate::pane_drag::DropZone)>,
+) {
+    let Some(src_gid) = state.sessions.tab_order.get(src_tab).copied() else {
+        return (BrowserDropOverlayCache::default(), None);
+    };
+    let Some(src_group) = state.sessions.pane_groups.get(&src_gid) else {
+        return (BrowserDropOverlayCache::default(), None);
+    };
+    let (active_tab, dst_is_empty, dst_pane_count, dst_group) = if let Some(gid) =
+        active_session_group_id(ui, state)
+        && let Some(idx) = state
+            .sessions
+            .tab_order
+            .iter()
+            .position(|candidate| *candidate == gid)
+        && let Some(group) = state.sessions.pane_groups.get(&gid)
+    {
+        (idx, false, group.panes.len(), Some(group))
+    } else {
+        (usize::MAX, true, 0, None)
+    };
+    match crate::pane_drag::check_tab_dock_eligibility(
+        src_tab,
+        false,
+        src_group.panes.len(),
+        active_tab,
+        dst_is_empty,
+        dst_pane_count,
+    ) {
+        crate::pane_drag::TabDockEligibility::Ineligible(hint) => (
+            BrowserDropOverlayCache {
+                active: true,
+                visible: false,
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                hint: hint.into_owned(),
+            },
+            None,
+        ),
+        crate::pane_drag::TabDockEligibility::Eligible => {
+            let Some(dst) = dst_group else {
+                return (BrowserDropOverlayCache::default(), None);
+            };
+            let gutter = if dst.panes.len() > 1 {
+                geom.split_gutter
+            } else {
+                0.0
+            };
+            let rects = crate::pane_drag::scaled_pane_rects(
+                &effective_browser_pane_rects(dst),
+                geom.area_w,
+                geom.area_h,
+                gutter,
+            );
+            let hit = crate::pane_drag::hit_test_drop_zone(
+                crate::pane_drag::HitMode::EdgeOnly,
+                geom.pointer_x,
+                geom.pointer_y,
+                &rects,
+                None,
+            );
+            if let Some((target_pane, zone)) = hit
+                && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
+            {
+                let (rx, ry, rw, rh) = crate::pane_drag::drop_zone_preview_rect(pane_rect, zone);
+                (
+                    BrowserDropOverlayCache {
+                        active: true,
+                        visible: true,
+                        x: rx,
+                        y: ry,
+                        w: rw,
+                        h: rh,
+                        hint: String::new(),
+                    },
+                    Some((active_tab, target_pane, zone)),
+                )
+            } else {
+                (
+                    BrowserDropOverlayCache {
+                        active: true,
+                        visible: false,
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.0,
+                        h: 0.0,
+                        hint: String::new(),
+                    },
+                    None,
+                )
+            }
+        }
+    }
+}
+
+fn evaluate_browser_pane_drag_hit(
+    ui: &AppWindow,
+    state: &super::state::UiState,
+    source_pane: usize,
+    geom: DropPointerGeometry,
+) -> (
+    BrowserDropOverlayCache,
+    Option<(usize, crate::pane_drag::DropZone)>,
+) {
+    let Some(gid) = active_session_group_id(ui, state) else {
+        return (BrowserDropOverlayCache::default(), None);
+    };
+    let Some(group) = state.sessions.pane_groups.get(&gid) else {
+        return (BrowserDropOverlayCache::default(), None);
+    };
+    if group.panes.len() <= 1 || group.zoomed_pane.is_some() || source_pane >= group.panes.len() {
+        return (BrowserDropOverlayCache::default(), None);
+    }
+    let rects = crate::pane_drag::scaled_pane_rects(
+        &effective_browser_pane_rects(group),
+        geom.area_w,
+        geom.area_h,
+        geom.split_gutter,
+    );
+    let hit = crate::pane_drag::hit_test_drop_zone(
+        crate::pane_drag::HitMode::CenterAndEdges,
+        geom.pointer_x,
+        geom.pointer_y,
+        &rects,
+        Some(source_pane),
+    );
+    if let Some((target_pane, zone)) = hit
+        && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
+    {
+        let (rx, ry, rw, rh) = crate::pane_drag::drop_zone_preview_rect(pane_rect, zone);
+        (
+            BrowserDropOverlayCache {
+                active: true,
+                visible: true,
+                x: rx,
+                y: ry,
+                w: rw,
+                h: rh,
+                hint: String::new(),
+            },
+            Some((target_pane, zone)),
+        )
+    } else {
+        (
+            BrowserDropOverlayCache {
+                active: true,
+                visible: false,
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                hint: String::new(),
+            },
+            None,
+        )
+    }
+}
+
+fn evaluate_browser_tree_session_hit(
+    ui: &AppWindow,
+    state: &super::state::UiState,
+    geom: DropPointerGeometry,
+) -> (
+    BrowserDropOverlayCache,
+    Option<(usize, crate::pane_drag::DropZone)>,
+) {
+    if is_browser_session_launch_blocked(state) {
+        return (
+            BrowserDropOverlayCache {
+                active: true,
+                visible: false,
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                hint: "This workspace is read-only in the current browser.".into(),
+            },
+            None,
+        );
+    }
+    let dst_group =
+        active_session_group_id(ui, state).and_then(|gid| state.sessions.pane_groups.get(&gid));
+    let (dst_is_empty, dst_pane_count) = match dst_group {
+        Some(group) => (false, group.panes.len()),
+        None => (true, 0),
+    };
+    match crate::pane_drag::check_tree_session_drop_eligibility(dst_is_empty, dst_pane_count, false)
+    {
+        crate::pane_drag::TabDockEligibility::Ineligible(hint) => (
+            BrowserDropOverlayCache {
+                active: true,
+                visible: false,
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                hint: hint.into_owned(),
+            },
+            None,
+        ),
+        crate::pane_drag::TabDockEligibility::Eligible => {
+            let Some(dst) = dst_group else {
+                return (BrowserDropOverlayCache::default(), None);
+            };
+            let gutter = if dst.panes.len() > 1 {
+                geom.split_gutter
+            } else {
+                0.0
+            };
+            let rects = crate::pane_drag::scaled_pane_rects(
+                &effective_browser_pane_rects(dst),
+                geom.area_w,
+                geom.area_h,
+                gutter,
+            );
+            let hit = crate::pane_drag::hit_test_drop_zone(
+                crate::pane_drag::HitMode::EdgeOnly,
+                geom.pointer_x,
+                geom.pointer_y,
+                &rects,
+                None,
+            );
+            if let Some((target_pane, zone)) = hit
+                && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
+            {
+                let (rx, ry, rw, rh) = crate::pane_drag::drop_zone_preview_rect(pane_rect, zone);
+                (
+                    BrowserDropOverlayCache {
+                        active: true,
+                        visible: true,
+                        x: rx,
+                        y: ry,
+                        w: rw,
+                        h: rh,
+                        hint: String::new(),
+                    },
+                    Some((target_pane, zone)),
+                )
+            } else {
+                (
+                    BrowserDropOverlayCache {
+                        active: true,
+                        visible: false,
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.0,
+                        h: 0.0,
+                        hint: String::new(),
+                    },
+                    None,
+                )
+            }
+        }
+    }
+}
+
+fn swap_browser_panes_in_active_tab(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    source_pane: usize,
+    target_pane: usize,
+) -> bool {
+    let swapped = {
+        let mut state = shared.borrow_mut();
+        let Some(gid) = active_session_group_id(ui, &state) else {
+            return false;
+        };
+        let Some(group) = state.sessions.pane_groups.get_mut(&gid) else {
+            return false;
+        };
+        if group.panes.len() <= 1
+            || group.zoomed_pane.is_some()
+            || source_pane == target_pane
+            || source_pane >= group.panes.len()
+            || target_pane >= group.panes.len()
+        {
+            return false;
+        }
+        group.pane_group.swap(source_pane, target_pane)
+    };
+    if swapped {
+        let _ = focus_browser_pane(ui, shared, source_pane);
+        rebuild_browser_pane_cells(ui, shared);
+        defer_focus_active_session(ui);
+    }
+    swapped
+}
+
+fn resplit_browser_pane_within_active_tab(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    source_pane: usize,
+    target_pane: usize,
+    layout: PaneLayout,
+    side: Side,
+) -> bool {
+    let new_pane = {
+        let mut state = shared.borrow_mut();
+        let Some(gid) = active_session_group_id(ui, &state) else {
+            return false;
+        };
+        let Some(group) = state.sessions.pane_groups.get_mut(&gid) else {
+            return false;
+        };
+        if group.panes.len() <= 1
+            || group.zoomed_pane.is_some()
+            || source_pane == target_pane
+            || source_pane >= group.panes.len()
+            || target_pane >= group.panes.len()
+        {
+            return false;
+        }
+        let Some(key) = group.remove_pane(source_pane) else {
+            return false;
+        };
+        let adjusted_dst =
+            crate::pane_drag::adjust_target_after_source_removal(source_pane, target_pane);
+        let Some(new_id) = group.split_at(adjusted_dst, layout, side, key) else {
+            return false;
+        };
+        new_id
+    };
+    let _ = focus_browser_pane(ui, shared, new_pane);
+    rebuild_browser_pane_cells(ui, shared);
+    defer_focus_active_session(ui);
+    true
+}
+
+fn wire_session_drag(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_tab_dock_move({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |tab_idx, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_settings_page_open() {
+                clear_browser_drop_overlay(&ui, &shared);
+                return;
+            }
+            let Ok(src_tab) = usize::try_from(tab_idx) else {
+                clear_browser_drop_overlay(&ui, &shared);
+                return;
+            };
+            let geom = DropPointerGeometry {
+                pointer_x,
+                pointer_y,
+                area_w,
+                area_h,
+                split_gutter: ui.global::<crate::Theme>().get_pane_split_gutter(),
+            };
+            let next = {
+                let mut state = shared.borrow_mut();
+                let (next, _) = evaluate_browser_tab_dock_hit(&ui, &state, src_tab, geom);
+                if state.sessions.drop_overlay == next
+                    && browser_drop_overlay_ui_matches(&ui, &next)
+                {
+                    None
+                } else {
+                    state.sessions.drop_overlay = next.clone();
+                    Some(next)
+                }
+            };
+            if let Some(next) = next {
+                apply_browser_drop_overlay_ui(&ui, &next);
+            }
+        }
+    });
+
+    ui.on_tab_dock_drop({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |tab_idx, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_settings_page_open() {
+                clear_browser_drop_overlay(&ui, &shared);
+                return;
+            }
+            let geom = DropPointerGeometry {
+                pointer_x,
+                pointer_y,
+                area_w,
+                area_h,
+                split_gutter: ui.global::<crate::Theme>().get_pane_split_gutter(),
+            };
+            let drop_plan = {
+                let mut state = shared.borrow_mut();
+                state.sessions.drop_overlay = BrowserDropOverlayCache::default();
+                usize::try_from(tab_idx).ok().and_then(|src_tab| {
+                    let (_, hit) = evaluate_browser_tab_dock_hit(&ui, &state, src_tab, geom);
+                    hit.and_then(|(active_tab, target_pane, zone)| {
+                        zone.to_split().map(|(layout, side)| BrowserPaneMoveSpec {
+                            src_tab,
+                            src_pane: 0,
+                            dst_tab: active_tab,
+                            dst_pane: target_pane,
+                            layout,
+                            side,
+                        })
+                    })
+                })
+            };
+            apply_browser_drop_overlay_ui(&ui, &BrowserDropOverlayCache::default());
+            if let Some(spec) = drop_plan {
+                let _ = move_browser_pane_to_tab(&ui, &shared, spec);
+            }
+        }
+    });
+
+    ui.on_tab_dock_cancel({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                clear_browser_drop_overlay(&ui, &shared);
+            }
+        }
+    });
+
+    ui.on_pane_drag_move({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |source_pane, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(source_pane) = usize::try_from(source_pane) else {
+                clear_browser_drop_overlay(&ui, &shared);
+                return;
+            };
+            let geom = DropPointerGeometry {
+                pointer_x,
+                pointer_y,
+                area_w,
+                area_h,
+                split_gutter: ui.global::<crate::Theme>().get_pane_split_gutter(),
+            };
+            let next = {
+                let mut state = shared.borrow_mut();
+                let (next, _) = evaluate_browser_pane_drag_hit(&ui, &state, source_pane, geom);
+                if state.sessions.drop_overlay == next
+                    && browser_drop_overlay_ui_matches(&ui, &next)
+                {
+                    None
+                } else {
+                    state.sessions.drop_overlay = next.clone();
+                    Some(next)
+                }
+            };
+            if let Some(next) = next {
+                apply_browser_drop_overlay_ui(&ui, &next);
+            }
+        }
+    });
+
+    ui.on_pane_drag_drop({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |source_pane, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let geom = DropPointerGeometry {
+                pointer_x,
+                pointer_y,
+                area_w,
+                area_h,
+                split_gutter: ui.global::<crate::Theme>().get_pane_split_gutter(),
+            };
+            let drop_plan = {
+                let mut state = shared.borrow_mut();
+                state.sessions.drop_overlay = BrowserDropOverlayCache::default();
+                usize::try_from(source_pane).ok().and_then(|source_pane| {
+                    let (_, hit) = evaluate_browser_pane_drag_hit(&ui, &state, source_pane, geom);
+                    hit.map(|(target_pane, zone)| (source_pane, target_pane, zone))
+                })
+            };
+            apply_browser_drop_overlay_ui(&ui, &BrowserDropOverlayCache::default());
+            if let Some((source_pane, target_pane, zone)) = drop_plan {
+                match zone.to_split() {
+                    None => {
+                        let _ = swap_browser_panes_in_active_tab(
+                            &ui,
+                            &shared,
+                            source_pane,
+                            target_pane,
+                        );
+                    }
+                    Some((layout, side)) => {
+                        let _ = resplit_browser_pane_within_active_tab(
+                            &ui,
+                            &shared,
+                            source_pane,
+                            target_pane,
+                            layout,
+                            side,
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    ui.on_pane_drag_cancel({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                clear_browser_drop_overlay(&ui, &shared);
+            }
+        }
+    });
+
+    ui.on_tree_session_drag_move({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |conn_id_str, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_settings_page_open() {
+                clear_browser_drop_overlay(&ui, &shared);
+                return;
+            }
+            let Ok(conn_id) = crate::domain_ui_id::parse_connection_id(conn_id_str.as_str()) else {
+                clear_browser_drop_overlay(&ui, &shared);
+                return;
+            };
+            let geom = DropPointerGeometry {
+                pointer_x,
+                pointer_y,
+                area_w,
+                area_h,
+                split_gutter: ui.global::<crate::Theme>().get_pane_split_gutter(),
+            };
+            let next = {
+                let mut state = shared.borrow_mut();
+                let exists = state
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|ws| ws.connections.iter().any(|c| c.id == conn_id));
+                if !exists {
+                    let cleared = BrowserDropOverlayCache::default();
+                    state.sessions.drop_overlay = cleared.clone();
+                    Some(cleared)
+                } else {
+                    let (next, _) = evaluate_browser_tree_session_hit(&ui, &state, geom);
+                    if state.sessions.drop_overlay == next
+                        && browser_drop_overlay_ui_matches(&ui, &next)
+                    {
+                        None
+                    } else {
+                        state.sessions.drop_overlay = next.clone();
+                        Some(next)
+                    }
+                }
+            };
+            if let Some(next) = next {
+                apply_browser_drop_overlay_ui(&ui, &next);
+            }
+        }
+    });
+
+    ui.on_tree_session_drag_drop({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |conn_id_str, pointer_x, pointer_y, area_w, area_h| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_settings_page_open() {
+                clear_browser_drop_overlay(&ui, &shared);
+                return;
+            }
+            let geom = DropPointerGeometry {
+                pointer_x,
+                pointer_y,
+                area_w,
+                area_h,
+                split_gutter: ui.global::<crate::Theme>().get_pane_split_gutter(),
+            };
+            enum DropOutcome {
+                None,
+                ReadOnly,
+                Split {
+                    conn_id: ConnectionId,
+                    target_pane: usize,
+                    layout: PaneLayout,
+                    side: Side,
+                },
+            }
+            let outcome = {
+                let mut state = shared.borrow_mut();
+                state.sessions.drop_overlay = BrowserDropOverlayCache::default();
+                if let Ok(conn_id) = crate::domain_ui_id::parse_connection_id(conn_id_str.as_str())
+                    && state
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|ws| ws.connections.iter().any(|c| c.id == conn_id))
+                {
+                    if is_browser_session_launch_blocked(&state) {
+                        DropOutcome::ReadOnly
+                    } else {
+                        let (_, hit) = evaluate_browser_tree_session_hit(&ui, &state, geom);
+                        match hit.and_then(|(target_pane, zone)| {
+                            zone.to_split().map(|(layout, side)| DropOutcome::Split {
+                                conn_id,
+                                target_pane,
+                                layout,
+                                side,
+                            })
+                        }) {
+                            Some(split) => split,
+                            None => DropOutcome::None,
+                        }
+                    }
+                } else {
+                    DropOutcome::None
+                }
+            };
+            apply_browser_drop_overlay_ui(&ui, &BrowserDropOverlayCache::default());
+            match outcome {
+                DropOutcome::None => {}
+                DropOutcome::ReadOnly => {
+                    super::push_toast(
+                        &ui,
+                        &shared,
+                        "This workspace is read-only in the current browser.",
+                    );
+                }
+                DropOutcome::Split {
+                    conn_id,
+                    target_pane,
+                    layout,
+                    side,
+                } => {
+                    open_saved_connection_in_split_at(
+                        &ui,
+                        &shared,
+                        conn_id,
+                        Some(target_pane),
+                        layout,
+                        side,
+                    );
+                }
+            }
+        }
+    });
 }
 
 fn wire_pane_move(ui: &AppWindow, shared: &SharedUiState) {
@@ -14028,11 +14779,11 @@ mod tests {
         let (ui, app, shared) = rdp_test_ui(observer);
         shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
 
-        // Split, manip, and move capabilities are wired; drag & deferred flags remain false in Commit 13.
+        // Split, manip, move, and drag capabilities are wired; deferred flags remain false.
         assert!(ui.get_pane_split_available());
         assert!(ui.get_pane_manip_available());
         assert!(ui.get_pane_move_available());
-        assert!(!ui.get_session_drag_available());
+        assert!(ui.get_session_drag_available());
         assert!(!ui.get_pane_detach_available());
         assert!(!ui.get_pane_broadcast_available());
         assert!(!ui.get_qc_save_available());
@@ -14390,7 +15141,7 @@ mod tests {
         assert!(ui.get_pane_split_available());
         assert!(ui.get_pane_manip_available());
         assert!(ui.get_pane_move_available());
-        assert!(!ui.get_session_drag_available());
+        assert!(ui.get_session_drag_available());
         assert!(!ui.get_pane_detach_available());
         assert!(!ui.get_pane_broadcast_available());
         assert!(!ui.get_qc_save_available());
@@ -14737,7 +15488,7 @@ mod tests {
 
         assert!(ui.get_pane_split_available());
         assert!(ui.get_pane_manip_available());
-        assert!(!ui.get_session_drag_available());
+        assert!(ui.get_session_drag_available());
         assert_eq!(ui.get_max_panes(), MAX_PANES as i32);
 
         let mut bootstrap = test_bootstrap_limits(8, 2);
@@ -15560,7 +16311,7 @@ mod tests {
         crate::application_ui::palette::wire(&ui, &shared);
 
         assert!(ui.get_pane_move_available());
-        assert!(!ui.get_session_drag_available());
+        assert!(ui.get_session_drag_available());
 
         let mut c1 = test_ssh_conn(2601, "Alpha SSH");
         c1.color = Some(cm_core::ColorLabel::Red);
@@ -15801,5 +16552,198 @@ mod tests {
             "This tab already has the maximum of 6 panes."
         );
         assert_eq!(k0.id, SessionId(2601));
+    }
+
+    #[test]
+    fn browser_tab_dock_pane_rearrange_tree_session_drag_and_overlay_cleanup() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+
+        assert!(ui.get_session_drag_available());
+        assert!(!ui.get_pane_detach_available());
+        assert!(!ui.get_pane_broadcast_available());
+        assert!(!ui.get_qc_save_available());
+        assert!(!ui.get_layouts_available());
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap.workspace.connections = vec![
+            test_ssh_conn(2701, "Alpha"),
+            test_ssh_conn(2702, "Beta"),
+            test_ssh_conn(2703, "Gamma"),
+        ];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+
+        let open_tab = |conn_id: i64, sid: u64| {
+            open_saved_connection(
+                &ui,
+                &shared,
+                ConnectionId::new(conn_id),
+                OpenPlacement::NewTab,
+            );
+            let (req, _) = app.0.borrow_mut().take_command().expect("open tab");
+            let key = SessionKey {
+                id: SessionId(sid),
+                generation: 1,
+            };
+            assert!(handle_completion(
+                &ui,
+                &shared,
+                req,
+                &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: key.id,
+                    generation: key.generation,
+                    kind: ConnectionKind::Ssh,
+                    status: cm_core::application::ApplicationSessionStatus::Connected,
+                    saved_connection_id: Some(ConnectionId::new(conn_id)),
+                    rdp_resize_ready: false,
+                }))
+            ));
+            while app.0.borrow_mut().take_command().is_some() {}
+            key
+        };
+
+        let _k0 = open_tab(2701, 2701);
+        let k1 = open_tab(2702, 2702);
+        // Active tab is Tab 1 (Beta). Dragging active tab 1 shows HINT_DRAG_ACTIVE_TAB.
+        ui.invoke_tab_dock_move(1, 50.0, 200.0, 1000.0, 600.0);
+        assert!(ui.get_drop_drag_active());
+        assert!(!ui.get_drop_zone_visible());
+        assert_eq!(
+            ui.get_drag_status_hint().as_str(),
+            crate::pane_drag::HINT_DRAG_ACTIVE_TAB
+        );
+        ui.invoke_tab_dock_cancel();
+        assert!(!ui.get_drop_drag_active());
+        assert!(ui.get_drag_status_hint().is_empty());
+
+        // Drag background Tab 0 (Alpha) onto center 40% of Tab 1 (EdgeOnly) -> no preview, drop cancels.
+        ui.invoke_tab_dock_move(0, 500.0, 300.0, 1000.0, 600.0);
+        assert!(ui.get_drop_drag_active());
+        assert!(!ui.get_drop_zone_visible());
+        ui.invoke_tab_dock_drop(0, 500.0, 300.0, 1000.0, 600.0);
+        assert_eq!(ui.get_tabs().row_count(), 2);
+
+        // Drag background Tab 0 (Alpha) onto Left edge (x=50 of 1000) -> preview left half, drop joins Left (Side::Before)!
+        ui.invoke_tab_dock_move(0, 50.0, 300.0, 1000.0, 600.0);
+        assert!(ui.get_drop_zone_visible());
+        assert!((ui.get_drop_zone_x() - 0.0).abs() < 1e-3);
+        assert!((ui.get_drop_zone_w() - 500.0).abs() < 1e-3);
+        ui.invoke_tab_dock_drop(0, 50.0, 300.0, 1000.0, 600.0);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert!(!ui.get_drop_drag_active());
+        assert_eq!(ui.get_tabs().row_count(), 1);
+        assert_eq!(ui.get_pane_cells().row_count(), 2);
+        // Dropped Alpha (new pane 1) is on the Left (x = 0.0) and Beta (pane 0) is on the Right (x = 0.5).
+        let cell1 = (0..2)
+            .filter_map(|i| ui.get_pane_cells().row_data(i))
+            .find(|c| c.pane == 1)
+            .unwrap();
+        assert!((cell1.x - 0.0).abs() < 1e-4);
+
+        // C5 pane-header rearrange: drag pane 1 onto Center 40% of pane 0 (x=750, y=300 in 1000x600) -> swap!
+        ui.invoke_pane_drag_move(1, 750.0, 300.0, 1000.0, 600.0);
+        assert!(ui.get_drop_zone_visible());
+        ui.invoke_pane_drag_drop(1, 750.0, 300.0, 1000.0, 600.0);
+        assert!(!ui.get_drop_drag_active());
+        let cell1_swapped = (0..2)
+            .filter_map(|i| ui.get_pane_cells().row_data(i))
+            .find(|c| c.pane == 1)
+            .unwrap();
+        assert!(
+            (cell1_swapped.x - 0.5).abs() < 1e-4,
+            "center drop must swap pane 1 onto the right half"
+        );
+        assert_eq!(ui.get_active_pane(), 1);
+
+        // C5 pane-header rearrange: drag pane 1 onto Bottom 30% edge of pane 0 (x=250, y=540) -> VSplit!
+        ui.invoke_pane_drag_drop(1, 250.0, 540.0, 1000.0, 600.0);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert_eq!(ui.get_pane_layout(), 2); // VSplit
+        assert_eq!(ui.get_pane_cells().row_count(), 2);
+
+        // Tree-to-session split drag: drag Gamma (2703) onto Right edge of top pane (pane 0: y=150, x=950).
+        ui.invoke_tree_session_drag_move("2703".into(), 950.0, 150.0, 1000.0, 600.0);
+        assert!(ui.get_drop_zone_visible());
+        ui.invoke_tree_session_drag_drop("2703".into(), 950.0, 150.0, 1000.0, 600.0);
+        assert!(!ui.get_drop_drag_active());
+        let (req_gamma, cmd_gamma) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("tree-to-session split open");
+        assert!(matches!(
+            cmd_gamma,
+            AppCommand::OpenSession {
+                target: SessionTarget::Saved(id),
+                ..
+            } if id == ConnectionId::new(2703)
+        ));
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req_gamma,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(2703),
+                generation: 1,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(2703)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        assert_eq!(ui.get_pane_cells().row_count(), 3);
+
+        // Overlay cleanup on zoom transition & reconcile_bootstrap_roster.
+        ui.invoke_pane_drag_move(0, 750.0, 150.0, 1000.0, 600.0);
+        assert!(ui.get_drop_drag_active());
+        ui.invoke_toggle_pane_zoom();
+        assert!(!ui.get_drop_drag_active());
+        assert!(!ui.get_drop_zone_visible());
+        ui.invoke_restore_pane_zoom();
+
+        ui.invoke_pane_drag_move(0, 750.0, 150.0, 1000.0, 600.0);
+        assert!(ui.get_drop_drag_active());
+        reconcile_bootstrap_roster(
+            &ui,
+            &shared,
+            &[cm_core::application::SessionDto {
+                id: k1.id,
+                generation: k1.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(2702)),
+                rdp_resize_ready: false,
+            }],
+        );
+        assert!(!ui.get_drop_drag_active());
+        assert!(!ui.get_drop_zone_visible());
+
+        // Tree-to-session drag enforces read-only / control-loss gating (zero OpenSession, zero recents pollution).
+        shared.borrow_mut().session_recents.clear();
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ReadOnlyOtherApplication);
+        ui.invoke_tree_session_drag_move("2703".into(), 950.0, 300.0, 1000.0, 600.0);
+        assert!(!ui.get_drop_zone_visible());
+        assert!(ui.get_drag_status_hint().contains("read-only"));
+
+        let toasts_before = shared.borrow().toast_model.row_count();
+        ui.invoke_tree_session_drag_drop("2703".into(), 950.0, 300.0, 1000.0, 600.0);
+        assert!(!ui.get_drop_drag_active());
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert!(shared.borrow().session_recents.is_empty());
+        assert_eq!(shared.borrow().toast_model.row_count(), toasts_before + 1);
+        assert!(
+            shared
+                .borrow()
+                .toast_model
+                .row_data(toasts_before)
+                .unwrap()
+                .message
+                .contains("read-only")
+        );
     }
 }

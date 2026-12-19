@@ -6,10 +6,6 @@
 //! and kept free of Slint window handles and controller state so every geometry
 //! rule and edge case can be exhaustively unit-tested without a window.
 
-// Consumed by the native controller today; browser `application_ui` drag-drop
-// wiring lands in a follow-up commit of P14.13 Part B.
-#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
-
 use std::borrow::Cow;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeSet;
@@ -289,6 +285,7 @@ pub(crate) fn adjust_target_after_source_removal(source_pane: usize, target_pane
 /// Bijection mapping a pre-move dense pane id to its post-move dense pane id
 /// after an intra-tab re-split removes `source_pane` and appends it at
 /// `new_pane_idx` (`count - 1`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn remap_pane_id_after_intra_tab_move(
     pane_id: usize,
     source_pane: usize,
