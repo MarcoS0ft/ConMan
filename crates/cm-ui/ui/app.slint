@@ -4364,6 +4364,10 @@ export component AppWindow inherits Window {
                 root.tab-rename-enter-swallowed = false;
                 root.tab-rename-escape-swallowed = false;
             }
+            if (!root.palette-open) {
+                root.palette-enter-swallowed = false;
+                root.palette-escape-swallowed = false;
+            }
             if (!root.layout-name-open) {
                 root.layout-name-enter-swallowed = false;
                 root.layout-name-escape-swallowed = false;

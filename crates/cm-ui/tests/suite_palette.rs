@@ -453,7 +453,14 @@ fn palette_escape_and_enter_close_swallow_matching_keyup_over_rdp() {
     h.ui.set_launchpad_open(false);
     h.ui.set_rdp_active(true);
 
+    let leaked_key_downs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, i32)>::new()));
     let leaked_key_ups = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, i32)>::new()));
+    {
+        let downs = leaked_key_downs.clone();
+        h.ui.on_rdp_key_down(move |text, special, _mods| {
+            downs.borrow_mut().push((text.to_string(), special));
+        });
+    }
     {
         let leaked = leaked_key_ups.clone();
         h.ui.on_rdp_key_up(move |text, special, _mods| {
@@ -483,6 +490,37 @@ fn palette_escape_and_enter_close_swallow_matching_keyup_over_rdp() {
     assert!(
         leaked_key_ups.borrow().is_empty(),
         "Return activation must not leak KeyUp to RdpSurface: {:?}",
+        leaked_key_ups.borrow()
+    );
+
+    // Unpaired KeyPressed(Return) closes the palette without a matching KeyReleased
+    // (e.g., OS focus loss to a native file dialog). The next Return press+release
+    // on RdpSurface must clear the latch on key-pressed and deliver BOTH KeyDown and KeyUp.
+    h.ui.invoke_open_palette();
+    assert!(h.ui.get_palette_open());
+    pump_ticks(1);
+    dispatch_text(&h.ui, "toggle sidebar");
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    assert!(!h.ui.get_palette_open());
+    leaked_key_downs.borrow_mut().clear();
+    leaked_key_ups.borrow_mut().clear();
+
+    // Restore focus to RdpSurface and send a full Return press+release.
+    h.ui.invoke_focus_active_session();
+    pump_ticks(1);
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert_eq!(
+        leaked_key_downs.borrow().len(),
+        1,
+        "subsequent Return on RdpSurface must deliver KeyDown: {:?}",
+        leaked_key_downs.borrow()
+    );
+    assert_eq!(
+        leaked_key_ups.borrow().len(),
+        1,
+        "subsequent Return on RdpSurface must also deliver KeyUp without swallowing: {:?}",
         leaked_key_ups.borrow()
     );
 }
