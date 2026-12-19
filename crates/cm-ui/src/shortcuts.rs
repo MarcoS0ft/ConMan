@@ -171,7 +171,6 @@ pub fn home_shortcut_items() -> Vec<ShortcutRefItem> {
 /// `special`/`text` use the same encoding packed by `TerminalSurface` /
 /// `RdpSurface` / `global-shortcuts` in `app.slint`. Text-editing chords
 /// (`Ctrl+Shift+C/V`) are intentionally excluded and remain terminal-only.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CtrlShiftAction {
     /// `Ctrl+Shift+\` or `Ctrl+Shift+|` — horizontal split (side-by-side).
@@ -201,7 +200,6 @@ pub(crate) enum CtrlShiftAction {
 }
 
 /// Classify a `Ctrl+Shift` chord from Slint's packed `(special, text)` tuple.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[must_use]
 pub(crate) fn classify_ctrl_shift_shortcut(special: i32, text: &str) -> CtrlShiftAction {
     match (special, text) {
@@ -224,7 +222,6 @@ pub(crate) fn classify_ctrl_shift_shortcut(special: i32, text: &str) -> CtrlShif
 
 /// Classify a reserved `Ctrl+Shift` or `Ctrl+Shift+Alt` chord from Slint's
 /// packed `(special, text, mods)` tuple.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[must_use]
 pub(crate) fn classify_reserved_shortcut(special: i32, text: &str, mods: i32) -> CtrlShiftAction {
     const ALL_MODS: i32 = input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT | input::MOD_META;

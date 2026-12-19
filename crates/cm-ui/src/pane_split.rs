@@ -4,10 +4,6 @@
 //! Pure data and classification only — no Slint handles, no session handles,
 //! and no I/O. Compiled for both native and `wasm32` targets.
 
-// Consumed by the native controller today; browser `application_ui` wiring
-// lands in the next commit.
-#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
-
 use cm_core::{ConnectionId, ConnectionKind};
 
 /// Facts about the currently focused pane needed to decide what a default

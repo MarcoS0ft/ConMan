@@ -5,15 +5,17 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cm_core::pane::PaneLayout;
+use cm_core::pane::{MAX_PANES, PaneLayout, Side};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::palette::{
     DEFAULT_PALETTE_PLACEHOLDER, FocusedSessionKind, PaletteActiveTabContext, PaletteCapabilities,
     PaletteCommand, PaletteMode, PalettePayload, PaletteTabEntry,
-    SAVED_CONNECTIONS_PALETTE_PLACEHOLDER, SavedConnectionEntry, filter_palette_entries_for,
-    filter_saved_connections_entries, ordered_palette_connections,
+    SAVED_CONNECTIONS_PALETTE_PLACEHOLDER, SPLIT_PALETTE_PLACEHOLDER, SavedConnectionEntry,
+    filter_palette_entries_for, filter_saved_connections_entries, filter_split_picker_entries,
+    ordered_palette_connections,
 };
+use crate::pane_split::SplitPickerReason;
 use crate::{AppWindow, PaletteAction};
 
 use super::state::{SharedUiState, UiState};
@@ -41,6 +43,7 @@ fn collect_active_tab_context(ui: &AppWindow, state: &UiState) -> PaletteActiveT
     let (active_tab, active_pane_count, active_is_zoomed) =
         super::sessions::active_tab_pane_summary(ui, state);
     let pane_split_available = ui.get_pane_split_available();
+    let pane_manip_available = ui.get_pane_manip_available();
     let pane_move_available = ui.get_pane_move_available();
     PaletteActiveTabContext {
         active_tab: if launchpad_open { None } else { active_tab },
@@ -59,7 +62,7 @@ fn collect_active_tab_context(ui: &AppWindow, state: &UiState) -> PaletteActiveT
             workspace_import_supported: ui.get_workspace_import_supported(),
             native_settings_available: ui.get_native_settings_available(),
             pane_split_commands_available: pane_split_available,
-            pane_manip_available: false,
+            pane_manip_available,
             pane_detach_available: ui.get_pane_detach_available(),
             pane_broadcast_available: ui.get_pane_broadcast_available(),
             session_copy_visible_available: true,
@@ -156,6 +159,93 @@ fn wire_open_saved_connection_palette(ui: &AppWindow, shared: &SharedUiState) {
     });
 }
 
+/// Open the browser command palette in split-picker mode ("Open in split…") for
+/// `layout` and `reason`. Enforces controller-authority read-only gating and
+/// emits the single pane-limit toast when the active tab already has
+/// [`MAX_PANES`] panes.
+pub(super) fn open_split_picker(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    layout: PaneLayout,
+    reason: SplitPickerReason,
+) {
+    enum PickerGuard {
+        ReadOnly,
+        Unavailable,
+        AtLimit,
+        Ready {
+            pal_model: Rc<VecModel<PaletteAction>>,
+            pal_payloads: Rc<RefCell<Vec<PalettePayload>>>,
+            saved: Vec<SavedConnectionEntry>,
+            local_available: bool,
+        },
+    }
+
+    let guard = {
+        let mut state = shared.borrow_mut();
+        if super::sessions::is_browser_session_launch_blocked(&state) {
+            PickerGuard::ReadOnly
+        } else if ui.get_launchpad_open() || ui.get_settings_page_open() {
+            PickerGuard::Unavailable
+        } else {
+            let (active_tab, pane_count, _) = super::sessions::active_tab_pane_summary(ui, &state);
+            if active_tab.is_none() {
+                PickerGuard::Unavailable
+            } else if pane_count >= MAX_PANES {
+                PickerGuard::AtLimit
+            } else {
+                state.palette_mode = PaletteMode::SplitPicker { layout };
+                let saved = collect_saved_connections(&state);
+                let local_available = super::sessions::can_open_gateway_terminal(ui, &state);
+                PickerGuard::Ready {
+                    pal_model: state.palette_model.clone(),
+                    pal_payloads: state.palette_payloads.clone(),
+                    saved,
+                    local_available,
+                }
+            }
+        }
+    };
+
+    match guard {
+        PickerGuard::ReadOnly => {
+            super::push_toast(
+                ui,
+                shared,
+                "This workspace is read-only in the current browser.",
+            );
+        }
+        PickerGuard::Unavailable => {}
+        PickerGuard::AtLimit => {
+            super::push_toast(
+                ui,
+                shared,
+                &format!("This tab already has the maximum of {MAX_PANES} panes."),
+            );
+        }
+        PickerGuard::Ready {
+            pal_model,
+            pal_payloads,
+            saved,
+            local_available,
+        } => {
+            apply_palette_entries(
+                &pal_model,
+                &pal_payloads,
+                filter_split_picker_entries("", layout, local_available, &saved),
+            );
+            ui.set_session_actions_open(false);
+            ui.set_tab_list_open(false);
+            ui.set_palette_placeholder(SharedString::from(SPLIT_PALETTE_PLACEHOLDER));
+            ui.set_palette_hint(SharedString::from(reason.hint()));
+            ui.set_palette_query(SharedString::default());
+            ui.set_palette_selected(0);
+            ui.set_palette_open(true);
+            ui.set_palette_open_revision(ui.get_palette_open_revision().wrapping_add(1));
+        }
+    }
+}
+
 fn wire_palette_closed(ui: &AppWindow, shared: &SharedUiState) {
     let weak = ui.as_weak();
     let shared = shared.clone();
@@ -209,10 +299,23 @@ fn wire_palette_edited(ui: &AppWindow, shared: &SharedUiState) {
                     filter_saved_connections_entries(query.as_str(), &saved),
                 );
             }
-            PaletteMode::SplitPicker {
-                layout: PaneLayout::Single | PaneLayout::HSplit | PaneLayout::VSplit,
+            PaletteMode::SplitPicker { layout } => {
+                let (pal_model, pal_payloads, saved, local_available) = {
+                    let state = shared.borrow();
+                    (
+                        state.palette_model.clone(),
+                        state.palette_payloads.clone(),
+                        collect_saved_connections(&state),
+                        super::sessions::can_open_gateway_terminal(&ui, &state),
+                    )
+                };
+                apply_palette_entries(
+                    &pal_model,
+                    &pal_payloads,
+                    filter_split_picker_entries(query.as_str(), layout, local_available, &saved),
+                );
             }
-            | PaletteMode::MovePaneTarget { .. } => {}
+            PaletteMode::MovePaneTarget { .. } => {}
         }
         ui.set_palette_query(query);
         ui.set_palette_selected(0);
@@ -352,13 +455,62 @@ fn dispatch_palette_payload(ui: &AppWindow, shared: &SharedUiState, payload: Pal
                 ui.invoke_request_tab_select(tab_idx as i32);
             }
         }
-        // Unwired in Part A (gated behind capability flags that stay `false`).
+        PalettePayload::ConnectInSplitSaved(conn_id) => {
+            if ui.get_pane_split_available() {
+                ui.invoke_dismiss_settings_page();
+                super::sessions::open_saved_connection_in_split(
+                    ui,
+                    shared,
+                    conn_id,
+                    PaneLayout::HSplit,
+                    Side::After,
+                );
+            }
+        }
+        PalettePayload::Command(PaletteCommand::SplitRight) => {
+            if ui.get_pane_split_available() {
+                super::sessions::do_browser_split(ui, shared, PaneLayout::HSplit);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::SplitDown) => {
+            if ui.get_pane_split_available() {
+                super::sessions::do_browser_split(ui, shared, PaneLayout::VSplit);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::SplitRightWith) => {
+            if ui.get_pane_split_available() {
+                open_split_picker(ui, shared, PaneLayout::HSplit, SplitPickerReason::Explicit);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::SplitDownWith) => {
+            if ui.get_pane_split_available() {
+                open_split_picker(ui, shared, PaneLayout::VSplit, SplitPickerReason::Explicit);
+            }
+        }
+        PalettePayload::Command(PaletteCommand::ClosePane) => {
+            if ui.get_pane_split_available() {
+                super::sessions::close_focused_browser_pane(ui, shared);
+            }
+        }
+        PalettePayload::SplitWithSaved { conn_id, layout } => {
+            if ui.get_pane_split_available() {
+                super::sessions::open_saved_connection_in_split(
+                    ui,
+                    shared,
+                    conn_id,
+                    layout,
+                    Side::After,
+                );
+            }
+        }
+        PalettePayload::SplitWithLocal(layout) => {
+            if ui.get_pane_split_available() {
+                super::sessions::open_gateway_terminal_in_split(ui, shared, layout, Side::After);
+            }
+        }
+        // Unwired yet or permanently hidden in browser (gated behind capability flags that stay `false`).
         PalettePayload::Command(
-            PaletteCommand::SplitRight
-            | PaletteCommand::SplitDown
-            | PaletteCommand::SplitRightWith
-            | PaletteCommand::SplitDownWith
-            | PaletteCommand::EqualizePanes
+            PaletteCommand::EqualizePanes
             | PaletteCommand::ToggleZoomPane
             | PaletteCommand::SwapPaneLeft
             | PaletteCommand::SwapPaneRight
@@ -366,20 +518,16 @@ fn dispatch_palette_payload(ui: &AppWindow, shared: &SharedUiState, payload: Pal
             | PaletteCommand::SwapPaneDown
             | PaletteCommand::MovePaneToNewTab
             | PaletteCommand::SaveLayoutAs
-            | PaletteCommand::ClosePane
             | PaletteCommand::DetachSession
             | PaletteCommand::ToggleBroadcast
             | PaletteCommand::BroadcastTarget,
         )
-        | PalettePayload::ConnectInSplitSaved(_)
         | PalettePayload::JoinTab(_)
         | PalettePayload::ReattachDetached(_)
         | PalettePayload::ReattachInSplit(_)
         | PalettePayload::OpenLayout(_)
         | PalettePayload::RenameLayout(_)
         | PalettePayload::DeleteLayout(_)
-        | PalettePayload::SplitWithSaved { .. }
-        | PalettePayload::SplitWithLocal(_)
         | PalettePayload::MovePaneToTab { .. } => {}
     }
 }
@@ -587,7 +735,9 @@ mod tests {
     fn browser_palette_gates_unwired_commands_and_dispatches_wired_actions() {
         let (app, ui, _controller) = setup_bootstrapped_browser();
         assert!(!ui.get_native_settings_available());
-        assert!(!ui.get_pane_split_available());
+        assert!(ui.get_pane_split_available());
+        assert!(!ui.get_pane_manip_available());
+        assert!(!ui.get_session_drag_available());
         assert!(!ui.get_pane_move_available());
         assert!(!ui.get_pane_detach_available());
         assert!(!ui.get_pane_broadcast_available());
@@ -604,10 +754,22 @@ mod tests {
             .filter_map(|i| ui.get_palette_actions().row_data(i))
             .map(|row| row.label.to_string())
             .collect();
-        for forbidden in [
+        for required in [
             "Split right",
             "Split down",
             "Split right with\u{2026}",
+            "Split down with\u{2026}",
+            "Close pane",
+        ] {
+            assert!(
+                labels.iter().any(|label| label == required),
+                "expected wired split command {required:?} in palette, got: {labels:?}"
+            );
+        }
+        for forbidden in [
+            "Equalize panes",
+            "Zoom pane",
+            "Move pane to new tab",
             "Detach session",
             "Toggle broadcast",
             "Save layout as\u{2026}",
@@ -639,10 +801,14 @@ mod tests {
 
         // Multi-token filter against saved connection group + name and activate.
         ui.invoke_palette_edited("production web".into());
-        assert_eq!(ui.get_palette_actions().row_count(), 1);
+        assert_eq!(ui.get_palette_actions().row_count(), 2);
         assert_eq!(
             ui.get_palette_actions().row_data(0).unwrap().label.as_str(),
             "Connect: Prod Web"
+        );
+        assert_eq!(
+            ui.get_palette_actions().row_data(1).unwrap().label.as_str(),
+            "Connect in split: Prod Web"
         );
         ui.invoke_palette_activated(0);
         let (_, cmd) = app.0.borrow_mut().take_command().expect("open saved");
@@ -833,13 +999,18 @@ mod tests {
         assert!(controller.state.borrow().desired_preferences.is_none());
         assert!(app.0.borrow_mut().take_command().is_none());
 
-        // 2. Launching a saved connection via Palette or Launchpad in read-only
-        // mode submits no OpenSession, sets no ErrorOverlay, and never mutates
-        // session_recents.
+        // 2. Launching a saved connection (new tab or in split) via Palette or
+        // Launchpad in read-only mode submits no OpenSession, sets no
+        // ErrorOverlay, and never mutates session_recents.
         let recents_before = controller.state.borrow().session_recents.clone();
         ui.invoke_palette_edited("production web".into());
-        assert_eq!(ui.get_palette_actions().row_count(), 1);
+        assert_eq!(ui.get_palette_actions().row_count(), 2);
         ui.invoke_palette_activated(0);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert!(!ui.get_overlay_error());
+        assert_eq!(controller.state.borrow().session_recents, recents_before);
+
+        ui.invoke_palette_activated(1);
         assert!(app.0.borrow_mut().take_command().is_none());
         assert!(!ui.get_overlay_error());
         assert_eq!(controller.state.borrow().session_recents, recents_before);
