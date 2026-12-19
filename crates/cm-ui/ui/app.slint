@@ -770,6 +770,7 @@ component Tab inherits Rectangle {
     in property <bool>   can-duplicate: false;
     in property <bool>   tab-management-available: false;
     in property <bool>   pane-split-available: false;
+    in property <bool>   session-drag-available: root.pane-split-available;
     in property <bool>   pane-move-available: false;
     in property <bool>   layouts-available: false;
     in property <bool>   can-split: false;
@@ -939,7 +940,7 @@ component Tab inherits Rectangle {
                 let dy = touch.mouse-y - touch.pressed-y;
                 let px = touch.absolute-position.x + touch.mouse-x - root.dock-origin-x;
                 let py = touch.absolute-position.y + touch.mouse-y - root.dock-origin-y;
-                let enter-dock = root.pane-split-available
+                let enter-dock = root.session-drag-available
                     && (root.drag-started || dy > 8px || dy < -8px)
                     && py > Theme.tab-dock-threshold;
                 let past-threshold = root.drag-started
@@ -951,7 +952,7 @@ component Tab inherits Rectangle {
                     }
                     root.drag-started = true;
                     root.suppress-click = true;
-                    if (root.pane-split-available && py > Theme.tab-dock-threshold) {
+                    if (root.session-drag-available && py > Theme.tab-dock-threshold) {
                         root.dock-active = true;
                         root.drag-preview(-1);
                         root.dock-move(px, py);
@@ -1333,6 +1334,7 @@ component SessionActionsMenu inherits Rectangle {
     in property <bool> rdp-clipboard-copy-available;
     in property <string> rdp-clipboard-status;
     in property <bool> pane-split-available: false;
+    in property <bool> pane-manip-available: root.pane-split-available;
     in property <bool> pane-move-available: false;
     in property <bool> can-split: false;
     in property <bool> has-multiple-panes: false;
@@ -1373,7 +1375,7 @@ component SessionActionsMenu inherits Rectangle {
         : 0) + (root.rdp ? 6 : 0)
         + ((root.terminal || root.rdp) && root.rdp-clipboard-status != "" ? 1 : 0);
     property <int> pane-action-count: (root.pane-split-available ? 4 : 0)
-        + (root.pane-split-available && root.has-multiple-panes ? 3 : 0)
+        + (root.pane-manip-available && root.has-multiple-panes ? 3 : 0)
         + (root.pane-move-available && root.has-multiple-panes ? 1 : 0)
         + (root.pane-move-available && root.has-multiple-panes && root.has-move-target-tabs ? 1 : 0)
         + (root.has-multiple-panes ? 1 : 0)
@@ -1511,16 +1513,16 @@ component SessionActionsMenu inherits Rectangle {
                 enabled: root.can-split;
                 activated => { root.split-down-with(); }
             }
-            if root.pane-split-available && root.has-multiple-panes : SessionActionItem {
+            if root.pane-manip-available && root.has-multiple-panes : SessionActionItem {
                 label: root.pane-zoomed ? "Restore panes" : "Zoom pane";
                 shortcut: "Ctrl+Shift+Enter";
                 activated => { root.toggle-pane-zoom(); }
             }
-            if root.pane-split-available && root.has-multiple-panes : SessionActionItem {
+            if root.pane-manip-available && root.has-multiple-panes : SessionActionItem {
                 label: "Equalize panes";
                 activated => { root.equalize-panes(); }
             }
-            if root.pane-split-available && root.has-multiple-panes : SessionActionItem {
+            if root.pane-manip-available && root.has-multiple-panes : SessionActionItem {
                 label: "Swap with next pane";
                 activated => { root.swap-with-next-pane(); }
             }
@@ -3683,6 +3685,8 @@ export component AppWindow inherits Window {
     in-out property <string> qc-local-cwd: "";
     in property <bool> local-terminal-available: true;
     in property <bool> pane-split-available: false;      // split-pane-h/v are wired
+    in property <bool> pane-manip-available: root.pane-split-available;   // zoom / equalize / swap are wired
+    in property <bool> session-drag-available: root.pane-split-available; // tab-dock / pane-chrome / tree-to-session drag are wired
     in property <bool> pane-move-available: false;       // pane join/separate moves are wired
     in property <bool> has-move-target-tabs: false;      // another session tab below max-panes exists
     in property <bool> pane-detach-available: false;     // detach-session is wired
@@ -4852,7 +4856,7 @@ export component AppWindow inherits Window {
                                             let sess-x = abs-x - session-area.absolute-position.x;
                                             let sess-y = abs-y - session-area.absolute-position.y;
                                             let over-session = !conn.is-group
-                                                && root.pane-split-available
+                                                && root.session-drag-available
                                                 && sess-x >= 0px && sess-x <= session-area.width
                                                 && sess-y >= 0px && sess-y <= session-area.height;
 
@@ -4898,7 +4902,7 @@ export component AppWindow inherits Window {
                                             let sess-x = abs-x - session-area.absolute-position.x;
                                             let sess-y = abs-y - session-area.absolute-position.y;
                                             let over-session = !conn.is-group
-                                                && root.pane-split-available
+                                                && root.session-drag-available
                                                 && sess-x >= 0px && sess-x <= session-area.width
                                                 && sess-y >= 0px && sess-y <= session-area.height;
                                             let list-x = abs-x - conn-tree-scroll.absolute-position.x;
@@ -5422,7 +5426,7 @@ export component AppWindow inherits Window {
                             is-zoomed: root.pane-zoomed;
                             receives-broadcast: cell.receives-broadcast;
                             color-label: cell.color-label;
-                            pane-drag-available: root.pane-split-available
+                            pane-drag-available: root.session-drag-available
                                 && !root.pane-zoomed
                                 && root.pane-cells.length > 1;
                             drag-cancel-rev: root.drop-drag-cancel-rev;
@@ -5508,7 +5512,7 @@ export component AppWindow inherits Window {
                             max-ratio: root.max-split-ratio;
                             area-width: parent.width;
                             area-height: parent.height;
-                            equalize-available: root.pane-split-available;
+                            equalize-available: root.pane-manip-available;
                             cancel-rev: root.divider-drag-cancel-rev;
                             drag-started => {
                                 root.divider-escape-swallowed = false;
@@ -6255,6 +6259,7 @@ export component AppWindow inherits Window {
                                     can-duplicate: tab.can-duplicate;
                                     tab-management-available: root.tab-management-available;
                                     pane-split-available: root.pane-split-available;
+                                    session-drag-available: root.session-drag-available;
                                     pane-move-available: root.pane-move-available;
                                     layouts-available: root.layouts-available;
                                     can-split: !tab.is-home && tab.pane-count < root.max-panes;
@@ -6762,6 +6767,7 @@ export component AppWindow inherits Window {
             rdp-clipboard-copy-available: root.rdp-clipboard-copy-available;
             rdp-clipboard-status: root.rdp-clipboard-status;
             pane-split-available: root.pane-split-available;
+            pane-manip-available: root.pane-manip-available;
             pane-move-available: root.pane-move-available;
             can-split: root.can-split-active-tab;
             has-multiple-panes: root.split-surface-active;

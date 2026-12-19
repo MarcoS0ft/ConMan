@@ -17,6 +17,10 @@ use cm_core::terminal::TerminalSize;
 use cm_session::{FocusDir, PaneGroup, PaneLayout, SessionInput, SessionStatus, Side, Surface};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, TimerMode, VecModel};
 
+use crate::pane_drag as drag_drop;
+pub(super) use crate::pane_split::{
+    FocusedPaneFacts, SplitDecision, SplitPickerReason, classify_split_action,
+};
 use crate::selection::PaneSelectionState;
 use crate::terminal_renderer::{TerminalFontSystem, TerminalRenderer};
 use crate::{AppWindow, TabItem, ToastEntry};
@@ -2315,73 +2319,6 @@ fn commit_split_pane(
     refresh_pane_move_targets(state, tab_model, ui);
     startup::persist_session_tabs(state);
     tabs::defer_focus_active_session(ui);
-}
-
-/// Focused-pane provenance facts used to decide what `Split right` / `Split down`
-/// should open. Kept independent from Slint/controller wiring so the decision
-/// table is directly unit-testable without a window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FocusedPaneFacts {
-    pub(super) origin_connection_id: Option<cm_core::ConnectionId>,
-    /// Saved connection kind when `origin_connection_id` still resolves in the
-    /// connection tree; `None` if unsaved or deleted since the pane opened.
-    pub(super) saved_connection_kind: Option<cm_core::ConnectionKind>,
-    pub(super) is_remote: bool,
-    pub(super) is_rdp: bool,
-}
-
-/// Why the split picker was opened instead of spawning directly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SplitPickerReason {
-    Explicit,
-    Rdp,
-    QuickConnect,
-    DeletedConnection,
-}
-
-impl SplitPickerReason {
-    pub(super) fn hint(self) -> &'static str {
-        match self {
-            Self::Explicit => "",
-            Self::Rdp => "RDP sessions are not duplicated automatically — choose what to open.",
-            Self::QuickConnect => {
-                "This session was opened with Quick connect — choose what to open."
-            }
-            Self::DeletedConnection => "The original connection was deleted — choose what to open.",
-        }
-    }
-}
-
-/// Pure outcome of `Split right` / `Split down` for the active tab's focused pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SplitDecision {
-    SameConnection(cm_core::ConnectionId),
-    LocalShell,
-    Picker(SplitPickerReason),
-}
-
-/// Classify what a default split opens for the focused pane.
-///
-/// Security & UX invariants:
-/// - RDP panes (saved or quick-connect) always open the picker so a second
-///   logon of the same user never silently evicts the first session.
-/// - Quick-connect SSH/Telnet panes have no saved connection id and never copy
-///   resolved `Direct` auth material into an extra pane; they open the picker
-///   with a hint instead.
-/// - Saved Local/SSH/Telnet panes whose profile still exists open another
-///   session of the same connection via `connect_in_split`.
-/// - Deleted saved profiles fall back to the picker; unsaved local shells open
-///   a local shell.
-pub(super) fn classify_split_action(facts: FocusedPaneFacts) -> SplitDecision {
-    if facts.is_rdp || facts.saved_connection_kind == Some(cm_core::ConnectionKind::Rdp) {
-        return SplitDecision::Picker(SplitPickerReason::Rdp);
-    }
-    match (facts.origin_connection_id, facts.saved_connection_kind) {
-        (Some(conn_id), Some(_)) => SplitDecision::SameConnection(conn_id),
-        (Some(_), None) => SplitDecision::Picker(SplitPickerReason::DeletedConnection),
-        (None, _) if facts.is_remote => SplitDecision::Picker(SplitPickerReason::QuickConnect),
-        (None, _) => SplitDecision::LocalShell,
-    }
 }
 
 fn focused_pane_facts(st: &State) -> Option<FocusedPaneFacts> {
@@ -5496,106 +5433,6 @@ mod tests {
         assert!(
             rolled_back,
             "allocation failure must release the already-reserved split slot"
-        );
-    }
-
-    #[test]
-    fn classify_split_action_covers_full_decision_table() {
-        let id = cm_core::ConnectionId::new(42);
-
-        // Saved Local, SSH, and Telnet profiles that still exist open the same connection.
-        for (kind, is_remote) in [
-            (cm_core::ConnectionKind::LocalTerminal, false),
-            (cm_core::ConnectionKind::Ssh, true),
-            (cm_core::ConnectionKind::Telnet, true),
-        ] {
-            assert_eq!(
-                classify_split_action(FocusedPaneFacts {
-                    origin_connection_id: Some(id),
-                    saved_connection_kind: Some(kind),
-                    is_remote,
-                    is_rdp: false,
-                }),
-                SplitDecision::SameConnection(id),
-                "saved {kind:?} must split into SameConnection"
-            );
-        }
-
-        // Unsaved local shell opens a local shell.
-        assert_eq!(
-            classify_split_action(FocusedPaneFacts {
-                origin_connection_id: None,
-                saved_connection_kind: None,
-                is_remote: false,
-                is_rdp: false,
-            }),
-            SplitDecision::LocalShell
-        );
-
-        // Saved RDP and quick-connect RDP always open the picker (never silent duplicate).
-        assert_eq!(
-            classify_split_action(FocusedPaneFacts {
-                origin_connection_id: Some(id),
-                saved_connection_kind: Some(cm_core::ConnectionKind::Rdp),
-                is_remote: true,
-                is_rdp: true,
-            }),
-            SplitDecision::Picker(SplitPickerReason::Rdp)
-        );
-        assert_eq!(
-            classify_split_action(FocusedPaneFacts {
-                origin_connection_id: None,
-                saved_connection_kind: None,
-                is_remote: true,
-                is_rdp: true,
-            }),
-            SplitDecision::Picker(SplitPickerReason::Rdp)
-        );
-        // Even if a saved profile was mutated to RDP since opening, never silently duplicate.
-        assert_eq!(
-            classify_split_action(FocusedPaneFacts {
-                origin_connection_id: Some(id),
-                saved_connection_kind: Some(cm_core::ConnectionKind::Rdp),
-                is_remote: true,
-                is_rdp: false,
-            }),
-            SplitDecision::Picker(SplitPickerReason::Rdp)
-        );
-
-        // Quick-connect SSH/Telnet opens the picker with the spec's hint line.
-        assert_eq!(
-            classify_split_action(FocusedPaneFacts {
-                origin_connection_id: None,
-                saved_connection_kind: None,
-                is_remote: true,
-                is_rdp: false,
-            }),
-            SplitDecision::Picker(SplitPickerReason::QuickConnect)
-        );
-        assert_eq!(
-            SplitPickerReason::QuickConnect.hint(),
-            "This session was opened with Quick connect — choose what to open."
-        );
-        assert_eq!(SplitPickerReason::Explicit.hint(), "");
-
-        // Deleted saved profile (SSH/Telnet/Local) opens the picker.
-        assert_eq!(
-            classify_split_action(FocusedPaneFacts {
-                origin_connection_id: Some(id),
-                saved_connection_kind: None,
-                is_remote: true,
-                is_rdp: false,
-            }),
-            SplitDecision::Picker(SplitPickerReason::DeletedConnection)
-        );
-        assert_eq!(
-            classify_split_action(FocusedPaneFacts {
-                origin_connection_id: Some(id),
-                saved_connection_kind: None,
-                is_remote: false,
-                is_rdp: false,
-            }),
-            SplitDecision::Picker(SplitPickerReason::DeletedConnection)
         );
     }
 

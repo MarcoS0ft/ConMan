@@ -467,7 +467,7 @@ impl SearchState {
         if !self.is_open() && self.target_endpoint.is_none() {
             return;
         }
-        let remapped = super::drag_drop::remap_pane_id_after_intra_tab_move(
+        let remapped = crate::pane_drag::remap_pane_id_after_intra_tab_move(
             self.target_pane,
             source_pane,
             new_pane_idx,

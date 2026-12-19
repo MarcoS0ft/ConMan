@@ -33,6 +33,8 @@ mod input;
 pub mod keys;
 pub mod launchpad_query;
 pub(crate) mod palette;
+pub(crate) mod pane_drag;
+pub(crate) mod pane_split;
 mod profile_validation;
 mod selection;
 pub mod settings_search;

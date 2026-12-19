@@ -2,13 +2,19 @@
 //! intra-tab pane-id remapping for P14.14 Slice (a) drag-to-split and
 //! intra-tab `pane-chrome` header rearrangement.
 //!
-//! Kept free of Slint window handles and controller state so every geometry
+//! Target-neutral (shared by native `controller` and browser `application_ui`)
+//! and kept free of Slint window handles and controller state so every geometry
 //! rule and edge case can be exhaustively unit-tested without a window.
 
+// Consumed by the native controller today; browser `application_ui` drag-drop
+// wiring lands in a follow-up commit of P14.13 Part B.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 use std::borrow::Cow;
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeSet;
 
-use cm_session::{PaneLayout, Side};
+use cm_core::pane::{MAX_PANES, PaneLayout, PaneRect as FractionalPaneRect, Side};
 
 /// Normalized outer-edge band width (`0.30` = outer 30% on each side, leaving
 /// `[0.30, 0.70]` as the central 40% zone).
@@ -27,14 +33,14 @@ pub(crate) const HINT_HOME_DESTINATION: &str = "Open a session first to split in
 pub(crate) const HINT_EXECUTE_SCOPE_BLOCKED: &str = "agent mode: execute scope not granted";
 
 /// Status-bar hint shown when the active destination tab is already at
-/// `cm_session::MAX_PANES`.
+/// `cm_core::pane::MAX_PANES`.
 pub(crate) fn hint_pane_limit_reached() -> String {
-    format!("Pane limit reached ({} panes max)", cm_session::MAX_PANES)
+    format!("Pane limit reached ({MAX_PANES} panes max)")
 }
 
 /// Which drop zones a gesture allows inside a target pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HitMode {
+pub(crate) enum HitMode {
     /// Tab-dock mode: only the outer 30% edge bands match; the middle 40%
     /// returns `None` so releasing there cancels safely.
     EdgeOnly,
@@ -46,7 +52,7 @@ pub(super) enum HitMode {
 
 /// Target zone within a pane rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DropZone {
+pub(crate) enum DropZone {
     Left,
     Right,
     Top,
@@ -58,7 +64,7 @@ impl DropZone {
     /// Translate a directional edge zone into its `(PaneLayout, Side)` split
     /// specification. Returns `None` for [`DropZone::Center`], which is handled
     /// as a pane swap rather than a split.
-    pub(super) fn to_split(self) -> Option<(PaneLayout, Side)> {
+    pub(crate) fn to_split(self) -> Option<(PaneLayout, Side)> {
         match self {
             Self::Left => Some((PaneLayout::HSplit, Side::Before)),
             Self::Right => Some((PaneLayout::HSplit, Side::After)),
@@ -72,15 +78,15 @@ impl DropZone {
 /// Pane bounding rectangle in logical pixels relative to the session surface
 /// origin `(0, 0)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct PaneRect {
-    pub(super) id: usize,
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) w: f32,
-    pub(super) h: f32,
+pub(crate) struct PaneRect {
+    pub(crate) id: usize,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32,
 }
 
-/// Scale fractional `cm_session::PaneRect` values (`0.0..=1.0`) into logical
+/// Scale fractional `cm_core::pane::PaneRect` values (`0.0..=1.0`) into logical
 /// pixel [`PaneRect`]s for a session surface of `(area_w, area_h)`.
 ///
 /// When `gutter <= 0.0` (single-pane tab rendered edge-to-edge), rects map
@@ -94,8 +100,8 @@ pub(super) struct PaneRect {
 ///
 /// Returns an empty vector when `area_w` or `area_h` is non-finite or
 /// non-positive, or `gutter` is non-finite.
-pub(super) fn scaled_pane_rects(
-    fractional: &[cm_session::PaneRect],
+pub(crate) fn scaled_pane_rects(
+    fractional: &[FractionalPaneRect],
     area_w: f32,
     area_h: f32,
     gutter: f32,
@@ -141,7 +147,7 @@ pub(super) fn scaled_pane_rects(
 ///
 /// Corner ties between equal normalized edge distances are broken
 /// deterministically in the order `Left`, `Right`, `Top`, `Bottom`.
-pub(super) fn hit_test_drop_zone(
+pub(crate) fn hit_test_drop_zone(
     mode: HitMode,
     pointer_x: f32,
     pointer_y: f32,
@@ -206,7 +212,7 @@ pub(super) fn hit_test_drop_zone(
 
 /// Preview overlay rectangle `(x, y, w, h)` in session-surface logical px for
 /// a matched `(pane, zone)`.
-pub(super) fn drop_zone_preview_rect(pane: &PaneRect, zone: DropZone) -> (f32, f32, f32, f32) {
+pub(crate) fn drop_zone_preview_rect(pane: &PaneRect, zone: DropZone) -> (f32, f32, f32, f32) {
     match zone {
         DropZone::Left => (pane.x, pane.y, pane.w * 0.5, pane.h),
         DropZone::Right => (pane.x + pane.w * 0.5, pane.y, pane.w * 0.5, pane.h),
@@ -218,14 +224,14 @@ pub(super) fn drop_zone_preview_rect(pane: &PaneRect, zone: DropZone) -> (f32, f
 
 /// Eligibility outcome for dragging a tab downward into the active session area.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum TabDockEligibility {
+pub(crate) enum TabDockEligibility {
     Eligible,
     Ineligible(Cow<'static, str>),
 }
 
 /// Check whether `src_tab` can be docked into `active_tab` as a split pane,
 /// returning the status-bar explanation hint when ineligible.
-pub(super) fn check_tab_dock_eligibility(
+pub(crate) fn check_tab_dock_eligibility(
     src_tab: usize,
     src_is_empty: bool,
     src_pane_count: usize,
@@ -245,7 +251,7 @@ pub(super) fn check_tab_dock_eligibility(
     if src_pane_count != 1 {
         return TabDockEligibility::Ineligible(Cow::Borrowed(HINT_MULTI_PANE_SOURCE));
     }
-    if dst_pane_count >= cm_session::MAX_PANES {
+    if dst_pane_count >= MAX_PANES {
         return TabDockEligibility::Ineligible(Cow::Owned(hint_pane_limit_reached()));
     }
     TabDockEligibility::Eligible
@@ -253,7 +259,7 @@ pub(super) fn check_tab_dock_eligibility(
 
 /// Check whether a saved connection dragged from the connection tree can split
 /// into the active session tab, returning the status-bar hint when ineligible.
-pub(super) fn check_tree_session_drop_eligibility(
+pub(crate) fn check_tree_session_drop_eligibility(
     dst_is_empty: bool,
     dst_pane_count: usize,
     execute_blocked: bool,
@@ -264,7 +270,7 @@ pub(super) fn check_tree_session_drop_eligibility(
     if dst_is_empty {
         return TabDockEligibility::Ineligible(Cow::Borrowed(HINT_HOME_DESTINATION));
     }
-    if dst_pane_count >= cm_session::MAX_PANES {
+    if dst_pane_count >= MAX_PANES {
         return TabDockEligibility::Ineligible(Cow::Owned(hint_pane_limit_reached()));
     }
     TabDockEligibility::Eligible
@@ -272,7 +278,7 @@ pub(super) fn check_tree_session_drop_eligibility(
 
 /// Adjust `target_pane` after removing `source_pane` (`source_pane != target_pane`)
 /// during an intra-tab re-split, matching `PaneGroup::close`'s dense renumbering.
-pub(super) fn adjust_target_after_source_removal(source_pane: usize, target_pane: usize) -> usize {
+pub(crate) fn adjust_target_after_source_removal(source_pane: usize, target_pane: usize) -> usize {
     if source_pane < target_pane {
         target_pane - 1
     } else {
@@ -283,7 +289,7 @@ pub(super) fn adjust_target_after_source_removal(source_pane: usize, target_pane
 /// Bijection mapping a pre-move dense pane id to its post-move dense pane id
 /// after an intra-tab re-split removes `source_pane` and appends it at
 /// `new_pane_idx` (`count - 1`).
-pub(super) fn remap_pane_id_after_intra_tab_move(
+pub(crate) fn remap_pane_id_after_intra_tab_move(
     pane_id: usize,
     source_pane: usize,
     new_pane_idx: usize,
@@ -302,7 +308,8 @@ pub(super) fn remap_pane_id_after_intra_tab_move(
 /// session membership while filtering out any stale out-of-range ids
 /// (`id > new_pane_idx`) so the bijection stays strictly closed on
 /// `0..=new_pane_idx`.
-pub(super) fn remap_pane_set_after_intra_tab_move(
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remap_pane_set_after_intra_tab_move(
     panes: &mut BTreeSet<usize>,
     source_pane: usize,
     new_pane_idx: usize,
@@ -547,6 +554,7 @@ mod tests {
         assert_eq!(DropZone::Center.to_split(), None);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn intra_tab_index_adjustment_and_broadcast_remapping_preserve_identities() {
         // source < target shifts target down by 1.
@@ -579,7 +587,7 @@ mod tests {
 
     #[test]
     fn scaled_pane_rects_accounts_for_split_gutter_and_leaves_gutter_unhit() {
-        let single = [cm_session::PaneRect {
+        let single = [FractionalPaneRect {
             pane: 0,
             x: 0.0,
             y: 0.0,
@@ -603,14 +611,14 @@ mod tests {
         // 2-pane asymmetric H-split (0.35 | 0.65) with 4px gutter inside 1004x604 area
         // (cards_w = 1000, cards_h = 600).
         let split = [
-            cm_session::PaneRect {
+            FractionalPaneRect {
                 pane: 0,
                 x: 0.0,
                 y: 0.0,
                 w: 0.35,
                 h: 1.0,
             },
-            cm_session::PaneRect {
+            FractionalPaneRect {
                 pane: 1,
                 x: 0.35,
                 y: 0.0,
@@ -674,7 +682,7 @@ mod tests {
             TabDockEligibility::Ineligible(Cow::Borrowed(HINT_MULTI_PANE_SOURCE))
         );
         assert_eq!(
-            check_tab_dock_eligibility(0, false, 1, 1, false, cm_session::MAX_PANES),
+            check_tab_dock_eligibility(0, false, 1, 1, false, MAX_PANES),
             TabDockEligibility::Ineligible(Cow::Owned(hint_pane_limit_reached()))
         );
         assert_eq!(
@@ -682,7 +690,7 @@ mod tests {
             TabDockEligibility::Eligible
         );
         assert_eq!(
-            check_tab_dock_eligibility(0, false, 1, 1, false, cm_session::MAX_PANES - 1),
+            check_tab_dock_eligibility(0, false, 1, 1, false, MAX_PANES - 1),
             TabDockEligibility::Eligible
         );
 
@@ -695,7 +703,7 @@ mod tests {
             TabDockEligibility::Ineligible(Cow::Borrowed(HINT_HOME_DESTINATION))
         );
         assert_eq!(
-            check_tree_session_drop_eligibility(false, cm_session::MAX_PANES, false),
+            check_tree_session_drop_eligibility(false, MAX_PANES, false),
             TabDockEligibility::Ineligible(Cow::Owned(hint_pane_limit_reached()))
         );
         assert_eq!(

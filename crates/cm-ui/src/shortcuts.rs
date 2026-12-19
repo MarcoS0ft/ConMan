@@ -5,9 +5,11 @@
 //! strings cannot drift between surfaces. Compiled for both native and
 //! `wasm32` consumers.
 
+use cm_core::pane::FocusDir;
 use slint::SharedString;
 
 use crate::ShortcutRefItem;
+use crate::input;
 
 /// Stable identifier for every application shortcut entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,6 +166,83 @@ pub fn home_shortcut_items() -> Vec<ShortcutRefItem> {
         .collect()
 }
 
+/// Reserved `Ctrl+Shift` (and `Ctrl+Shift+Alt`) shortcut layer shared across
+/// terminal, RDP, and global/Home focus contexts on both native and browser.
+/// `special`/`text` use the same encoding packed by `TerminalSurface` /
+/// `RdpSurface` / `global-shortcuts` in `app.slint`. Text-editing chords
+/// (`Ctrl+Shift+C/V`) are intentionally excluded and remain terminal-only.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CtrlShiftAction {
+    /// `Ctrl+Shift+\` or `Ctrl+Shift+|` — horizontal split (side-by-side).
+    SplitHorizontal,
+    /// `Ctrl+Shift+-` or `Ctrl+Shift+_` — vertical split (top/bottom).
+    SplitVertical,
+    /// `Ctrl+Shift+B` — toggle input broadcast.
+    ToggleBroadcast,
+    /// `Ctrl+Shift+W` — close focused pane (or active tab when unsplit).
+    ClosePane,
+    /// `Ctrl+Shift+D` — detach focused session.
+    DetachSession,
+    /// `Ctrl+Shift+Arrows` — move pane focus in a screen direction.
+    FocusPane(FocusDir),
+    /// `Ctrl+Shift+Alt+Arrows` — resize the divider adjacent to the focused pane.
+    ResizePane(FocusDir),
+    /// `Ctrl+Shift+Enter` — toggle zoom on the focused split pane.
+    ToggleZoom,
+    /// `Ctrl+Shift+T` — open a new local tab.
+    NewTab,
+    /// `Ctrl+Shift+E` — toggle the side panel.
+    ToggleSidebar,
+    /// `Ctrl+Shift+F` — toggle terminal scrollback search.
+    ToggleSearch,
+    /// Not one of the reserved layer's shortcuts.
+    None,
+}
+
+/// Classify a `Ctrl+Shift` chord from Slint's packed `(special, text)` tuple.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[must_use]
+pub(crate) fn classify_ctrl_shift_shortcut(special: i32, text: &str) -> CtrlShiftAction {
+    match (special, text) {
+        (0, "\\" | "|") => CtrlShiftAction::SplitHorizontal,
+        (0, "-" | "_") => CtrlShiftAction::SplitVertical,
+        (0, "b" | "B") => CtrlShiftAction::ToggleBroadcast,
+        (0, "w" | "W") => CtrlShiftAction::ClosePane,
+        (0, "d" | "D") => CtrlShiftAction::DetachSession,
+        (5, _) => CtrlShiftAction::FocusPane(FocusDir::Up),
+        (6, _) => CtrlShiftAction::FocusPane(FocusDir::Down),
+        (7, _) => CtrlShiftAction::FocusPane(FocusDir::Left),
+        (8, _) => CtrlShiftAction::FocusPane(FocusDir::Right),
+        (1, _) => CtrlShiftAction::ToggleZoom,
+        (0, "t" | "T") => CtrlShiftAction::NewTab,
+        (0, "e" | "E") => CtrlShiftAction::ToggleSidebar,
+        (0, "f" | "F") => CtrlShiftAction::ToggleSearch,
+        _ => CtrlShiftAction::None,
+    }
+}
+
+/// Classify a reserved `Ctrl+Shift` or `Ctrl+Shift+Alt` chord from Slint's
+/// packed `(special, text, mods)` tuple.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[must_use]
+pub(crate) fn classify_reserved_shortcut(special: i32, text: &str, mods: i32) -> CtrlShiftAction {
+    const ALL_MODS: i32 = input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT | input::MOD_META;
+    match mods & ALL_MODS {
+        m if m == (input::MOD_CTRL | input::MOD_SHIFT) => {
+            classify_ctrl_shift_shortcut(special, text)
+        }
+        m if m == (input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT) => match special {
+            5 => CtrlShiftAction::ResizePane(FocusDir::Up),
+            6 => CtrlShiftAction::ResizePane(FocusDir::Down),
+            7 => CtrlShiftAction::ResizePane(FocusDir::Left),
+            8 => CtrlShiftAction::ResizePane(FocusDir::Right),
+            _ => CtrlShiftAction::None,
+        },
+        _ => CtrlShiftAction::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -242,5 +321,162 @@ mod tests {
                 ("Toggle side panel", "Ctrl+Shift+E"),
             ]
         );
+    }
+
+    #[test]
+    fn ctrl_shift_t_is_new_tab() {
+        assert_eq!(
+            classify_ctrl_shift_shortcut(0, "t"),
+            CtrlShiftAction::NewTab
+        );
+        assert_eq!(
+            classify_ctrl_shift_shortcut(0, "T"),
+            CtrlShiftAction::NewTab
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_e_is_toggle_sidebar() {
+        assert_eq!(
+            classify_ctrl_shift_shortcut(0, "e"),
+            CtrlShiftAction::ToggleSidebar
+        );
+        assert_eq!(
+            classify_ctrl_shift_shortcut(0, "E"),
+            CtrlShiftAction::ToggleSidebar
+        );
+    }
+
+    #[test]
+    fn tab_and_digits_are_not_terminal_ctrl_shift_shortcuts() {
+        assert_eq!(classify_ctrl_shift_shortcut(2, ""), CtrlShiftAction::None);
+        for digit in '0'..='9' {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, &digit.to_string()),
+                CtrlShiftAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_reserved_layer_classifies_all_chords() {
+        for text in ["\\", "|"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::SplitHorizontal
+            );
+        }
+        for text in ["-", "_"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::SplitVertical
+            );
+        }
+        for text in ["b", "B"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::ToggleBroadcast
+            );
+        }
+        for text in ["w", "W"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::ClosePane
+            );
+        }
+        for text in ["d", "D"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::DetachSession
+            );
+        }
+        assert_eq!(
+            classify_ctrl_shift_shortcut(5, ""),
+            CtrlShiftAction::FocusPane(FocusDir::Up)
+        );
+        assert_eq!(
+            classify_ctrl_shift_shortcut(6, ""),
+            CtrlShiftAction::FocusPane(FocusDir::Down)
+        );
+        assert_eq!(
+            classify_ctrl_shift_shortcut(7, ""),
+            CtrlShiftAction::FocusPane(FocusDir::Left)
+        );
+        assert_eq!(
+            classify_ctrl_shift_shortcut(8, ""),
+            CtrlShiftAction::FocusPane(FocusDir::Right)
+        );
+        for text in ["f", "F"] {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, text),
+                CtrlShiftAction::ToggleSearch
+            );
+        }
+        assert_eq!(
+            classify_ctrl_shift_shortcut(1, ""),
+            CtrlShiftAction::ToggleZoom
+        );
+    }
+
+    #[test]
+    fn reserved_shortcut_layer_classifies_ctrl_shift_alt_arrows_and_zoom() {
+        let cs = input::MOD_CTRL | input::MOD_SHIFT;
+        let csa = input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT;
+        assert_eq!(
+            classify_reserved_shortcut(1, "", cs),
+            CtrlShiftAction::ToggleZoom
+        );
+        assert_eq!(
+            classify_reserved_shortcut(5, "", csa),
+            CtrlShiftAction::ResizePane(FocusDir::Up)
+        );
+        assert_eq!(
+            classify_reserved_shortcut(6, "", csa),
+            CtrlShiftAction::ResizePane(FocusDir::Down)
+        );
+        assert_eq!(
+            classify_reserved_shortcut(7, "", csa),
+            CtrlShiftAction::ResizePane(FocusDir::Left)
+        );
+        assert_eq!(
+            classify_reserved_shortcut(8, "", csa),
+            CtrlShiftAction::ResizePane(FocusDir::Right)
+        );
+        // Plain Ctrl+Alt+Arrows and Ctrl+Shift+Alt+letter must stay unclassified.
+        assert_eq!(
+            classify_reserved_shortcut(5, "", input::MOD_CTRL | input::MOD_ALT),
+            CtrlShiftAction::None
+        );
+        assert_eq!(
+            classify_reserved_shortcut(0, "a", csa),
+            CtrlShiftAction::None
+        );
+        assert_eq!(
+            classify_reserved_shortcut(1, "", csa),
+            CtrlShiftAction::None
+        );
+        // Enter and Arrow specials all carry PS/2 scancodes for RDP key-up suppression.
+        for special in [1, 5, 6, 7, 8] {
+            assert!(
+                input::char_to_ps2_scancode("", special).is_some(),
+                "special {special} must have a PS/2 scancode for RDP suppression"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_clipboard_and_unrelated_keys_stay_out_of_global_layer() {
+        // Text-editing chords (Ctrl+Shift+C/V) stay terminal-only.
+        for text in ["c", "C", "v", "V", "z", "Z"] {
+            assert_eq!(classify_ctrl_shift_shortcut(0, text), CtrlShiftAction::None);
+        }
+        // Slint modifier tokens must never match any shortcut.
+        for token in '\u{f}'..='\u{18}' {
+            assert_eq!(
+                classify_ctrl_shift_shortcut(0, &token.to_string()),
+                CtrlShiftAction::None
+            );
+        }
+        assert_eq!(classify_ctrl_shift_shortcut(9, ""), CtrlShiftAction::None);
     }
 }

@@ -79,7 +79,6 @@ pub(super) fn session_status_dot(status: &SessionStatus) -> &'static str {
 mod util;
 
 mod close;
-mod drag_drop;
 mod import_export;
 mod keys_ctl;
 mod launchpad;
