@@ -3073,7 +3073,7 @@ component LayoutNameDialog inherits Rectangle {
     callback cancel(bool /* from-escape */);
 
     accessible-role: groupbox;
-    accessible-label: "Save layout dialog";
+    accessible-label: root.dialog-title + " dialog";
 
     width: min(380px, max(280px, root.max-dialog-width));
     background: Theme.color-overlay;
@@ -3187,6 +3187,7 @@ component LayoutNameDialog inherits Rectangle {
 }
 
 component GroupGridConfirmDialog inherits Rectangle {
+    in property <bool> open: false;
     in property <string> title: "";
     in property <string> message: "";
     in property <string> action-label: "Open";
@@ -3205,6 +3206,12 @@ component GroupGridConfirmDialog inherits Rectangle {
     drop-shadow-blur: 16px;
     drop-shadow-color: Theme.color-scrim.with-alpha(0.3);
     forward-focus: group-grid-keyboard;
+
+    changed open => {
+        if (root.open) {
+            group-grid-keyboard.focus();
+        }
+    }
 
     TouchArea {}
 
@@ -3797,6 +3804,14 @@ export component AppWindow inherits Window {
         }
     }
     in-out property <bool>   group-grid-confirm-open: false;
+    changed group-grid-confirm-open => {
+        if (self.group-grid-confirm-open) {
+            root.group-grid-confirm-enter-swallowed = false;
+            root.group-grid-confirm-escape-swallowed = false;
+        } else {
+            global-shortcuts.focus();
+        }
+    }
     in property <string>     group-grid-confirm-title: "";
     in property <string>     group-grid-confirm-message: "";
     in property <string>     group-grid-confirm-action-label: "Open";
@@ -6963,6 +6978,7 @@ export component AppWindow inherits Window {
         open: root.group-grid-confirm-open;
         dismissed => { root.group-grid-confirm-cancel(); }
         group-grid-confirm-dialog := GroupGridConfirmDialog {
+            open: root.group-grid-confirm-open;
             title: root.group-grid-confirm-title;
             message: root.group-grid-confirm-message;
             action-label: root.group-grid-confirm-action-label;

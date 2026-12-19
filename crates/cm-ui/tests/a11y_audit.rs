@@ -629,18 +629,28 @@ fn layouts_home_and_dialogs_are_labeled_with_zero_allowlist_entries() {
         "Saved layouts UI must add zero a11y allowlist entries"
     );
 
-    for (open_name_dlg, overwrite_pending, open_group_confirm, w, h, label) in [
+    for (open_name_dlg, dialog_title, overwrite_pending, open_group_confirm, w, h, label) in [
         (
             false,
+            "Save layout",
             false,
             false,
             1280.0_f32,
             760.0_f32,
             "home-layouts-1280x760",
         ),
-        (false, false, false, 520.0, 400.0, "home-layouts-520x400"),
+        (
+            false,
+            "Save layout",
+            false,
+            false,
+            520.0,
+            400.0,
+            "home-layouts-520x400",
+        ),
         (
             true,
+            "Save layout",
             false,
             false,
             1280.0,
@@ -649,6 +659,7 @@ fn layouts_home_and_dialogs_are_labeled_with_zero_allowlist_entries() {
         ),
         (
             true,
+            "Save layout",
             false,
             false,
             520.0,
@@ -657,6 +668,16 @@ fn layouts_home_and_dialogs_are_labeled_with_zero_allowlist_entries() {
         ),
         (
             true,
+            "Rename layout",
+            false,
+            false,
+            1280.0,
+            760.0,
+            "layout-rename-dialog-1280x760",
+        ),
+        (
+            true,
+            "Save layout",
             true,
             false,
             1280.0,
@@ -665,6 +686,7 @@ fn layouts_home_and_dialogs_are_labeled_with_zero_allowlist_entries() {
         ),
         (
             true,
+            "Save layout",
             true,
             false,
             520.0,
@@ -673,6 +695,7 @@ fn layouts_home_and_dialogs_are_labeled_with_zero_allowlist_entries() {
         ),
         (
             false,
+            "Save layout",
             false,
             true,
             1280.0,
@@ -681,6 +704,7 @@ fn layouts_home_and_dialogs_are_labeled_with_zero_allowlist_entries() {
         ),
         (
             false,
+            "Save layout",
             false,
             true,
             520.0,
@@ -688,6 +712,7 @@ fn layouts_home_and_dialogs_are_labeled_with_zero_allowlist_entries() {
             "group-grid-confirm-520x400",
         ),
     ] {
+        app.set_layout_name_title(dialog_title.into());
         app.set_layout_name_open(open_name_dlg);
         app.set_layout_name_overwrite_pending(overwrite_pending);
         app.set_layout_name_overwrite_message(if overwrite_pending {
@@ -704,66 +729,91 @@ fn layouts_home_and_dialogs_are_labeled_with_zero_allowlist_entries() {
         let _ = app.root_element().size();
         i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
 
+        let expected_layout_dialog_label = format!("{dialog_title} dialog");
         let mut violations: Vec<String> = Vec::new();
         let mut saw_saved_layout_btn = false;
         let mut saw_layout_dialog = false;
         let mut saw_group_confirm_dialog = false;
 
-        app.root_element().visit_descendants(|elem: ElementHandle| {
-            let id = elem.id().map(|s| s.to_string());
-            let id_str = id.as_deref().unwrap_or("<no id>");
-            if allowlist.contains(id_str) {
-                return ControlFlow::<()>::Continue(());
+        // Scroll Launchpad across its full range when auditing Home so compact
+        // 520x400 viewports also expose and audit the Saved Layouts section.
+        let scroll = if !open_name_dlg && !open_group_confirm {
+            ElementHandle::find_by_element_id(&app, "Launchpad::launchpad-scroll").next()
+        } else {
+            None
+        };
+        if let Some(ref s) = scroll {
+            for _ in 0..16 {
+                s.scroll(0.0, 120.0);
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+            }
+        }
+        let steps = if scroll.is_some() { 16 } else { 0 };
+        for step in 0..=steps {
+            if step > 0
+                && let Some(ref s) = scroll
+            {
+                s.scroll(0.0, -80.0);
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
             }
 
-            if elem.accessible_role() == Some(AccessibleRole::Button)
-                && elem
-                    .accessible_label()
-                    .is_some_and(|l| l.starts_with("Open layout: Prod Cluster"))
-            {
-                saw_saved_layout_btn = true;
-            }
-            if elem.accessible_role() == Some(AccessibleRole::Groupbox)
-                && elem.accessible_label().as_deref() == Some("Save layout dialog")
-            {
-                saw_layout_dialog = true;
-            }
-            if elem.accessible_role() == Some(AccessibleRole::Groupbox)
-                && elem.accessible_label().as_deref()
-                    == Some("Open group in split confirmation dialog")
-            {
-                saw_group_confirm_dialog = true;
-            }
+            app.root_element().visit_descendants(|elem: ElementHandle| {
+                let id = elem.id().map(|s| s.to_string());
+                let id_str = id.as_deref().unwrap_or("<no id>");
+                if allowlist.contains(id_str) {
+                    return ControlFlow::<()>::Continue(());
+                }
 
-            if let Some(role) = elem.accessible_role()
-                && must_label.contains(&role)
-            {
-                let label_empty = elem.accessible_label().is_none_or(|l| l.is_empty());
-                if label_empty {
+                if elem.accessible_role() == Some(AccessibleRole::Button)
+                    && elem
+                        .accessible_label()
+                        .is_some_and(|l| l.starts_with("Open layout: Prod Cluster"))
+                {
+                    saw_saved_layout_btn = true;
+                }
+                if elem.accessible_role() == Some(AccessibleRole::Groupbox)
+                    && elem.accessible_label().as_deref()
+                        == Some(expected_layout_dialog_label.as_str())
+                {
+                    saw_layout_dialog = true;
+                }
+                if elem.accessible_role() == Some(AccessibleRole::Groupbox)
+                    && elem.accessible_label().as_deref()
+                        == Some("Open group in split confirmation dialog")
+                {
+                    saw_group_confirm_dialog = true;
+                }
+
+                if let Some(role) = elem.accessible_role()
+                    && must_label.contains(&role)
+                {
+                    let label_empty = elem.accessible_label().is_none_or(|l| l.is_empty());
+                    if label_empty {
+                        violations.push(format!(
+                            "[{label} step={step}] unlabeled element: id={id_str} role={role:?} type={:?}",
+                            elem.type_name().map(|t| t.to_string())
+                        ));
+                    }
+                }
+
+                let type_name = elem.type_name().map(|t| t.to_string());
+                let inherits_shared = type_name
+                    .as_deref()
+                    .is_some_and(|t| shared_interactive.contains(t))
+                    || elem
+                        .bases()
+                        .is_some_and(|mut bases| bases.any(|b| shared_interactive.contains(b.as_str())));
+                if inherits_shared && elem.accessible_role().is_none() {
                     violations.push(format!(
-                        "[{label}] unlabeled element: id={id_str} role={role:?} type={:?}",
-                        elem.type_name().map(|t| t.to_string())
+                        "[{label} step={step}] shared interactive component with no accessible-role: id={id_str} type={type_name:?}"
                     ));
                 }
-            }
 
-            let type_name = elem.type_name().map(|t| t.to_string());
-            let inherits_shared = type_name
-                .as_deref()
-                .is_some_and(|t| shared_interactive.contains(t))
-                || elem
-                    .bases()
-                    .is_some_and(|mut bases| bases.any(|b| shared_interactive.contains(b.as_str())));
-            if inherits_shared && elem.accessible_role().is_none() {
-                violations.push(format!(
-                    "[{label}] shared interactive component with no accessible-role: id={id_str} type={type_name:?}"
-                ));
-            }
+                ControlFlow::Continue(())
+            });
+        }
 
-            ControlFlow::Continue(())
-        });
-
-        if !open_name_dlg && !open_group_confirm && w >= 1000.0 {
+        if !open_name_dlg && !open_group_confirm {
             assert!(
                 saw_saved_layout_btn,
                 "[{label}] Home Launchpad must expose labeled saved layout button"
@@ -772,7 +822,7 @@ fn layouts_home_and_dialogs_are_labeled_with_zero_allowlist_entries() {
         if open_name_dlg {
             assert!(
                 saw_layout_dialog,
-                "[{label}] LayoutNameDialog must expose labeled groupbox"
+                "[{label}] LayoutNameDialog must expose labeled groupbox ({expected_layout_dialog_label:?})"
             );
         }
         if open_group_confirm {

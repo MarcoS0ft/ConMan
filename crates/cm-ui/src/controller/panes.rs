@@ -10,14 +10,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use cm_core::LocalSettings;
 use cm_core::terminal::TerminalSize;
-use cm_session::{
-    CertDecision, FocusDir, PaneGroup, PaneLayout, SessionInput, SessionStatus, Side, Surface,
-};
+use cm_session::{FocusDir, PaneGroup, PaneLayout, SessionInput, SessionStatus, Side, Surface};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, TimerMode, VecModel};
 
 use crate::selection::PaneSelectionState;
@@ -2621,7 +2618,7 @@ pub(super) fn connect_in_split(
     weak: &slint::Weak<AppWindow>,
     hk_pending: &HkQueue,
     kbd_pending: &KbdQueue,
-    cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
+    cert_pending: &CertQueue,
     secrets: &Arc<dyn cm_core::CredentialStore>,
     toast_model: &Rc<VecModel<ToastEntry>>,
     toast_next_id: &Rc<RefCell<i32>>,
@@ -2654,7 +2651,7 @@ pub(super) fn connect_in_split_at(
     weak: &slint::Weak<AppWindow>,
     hk_pending: &HkQueue,
     kbd_pending: &KbdQueue,
-    cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
+    cert_pending: &CertQueue,
     secrets: &Arc<dyn cm_core::CredentialStore>,
     toast_model: &Rc<VecModel<ToastEntry>>,
     toast_next_id: &Rc<RefCell<i32>>,

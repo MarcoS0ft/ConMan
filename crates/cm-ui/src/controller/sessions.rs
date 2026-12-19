@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cm_core::latest::LatestReceiver;
@@ -1817,7 +1817,7 @@ fn qc_connect_rdp(
     conn_model: &Rc<VecModel<ConnRow>>,
     ui: &AppWindow,
     weak: &slint::Weak<AppWindow>,
-    cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
+    cert_pending: &CertQueue,
 ) {
     let host = ui.get_qc_host().to_string();
     let port_str = ui.get_qc_port().to_string();
@@ -1985,19 +1985,80 @@ fn local_terminal_available(
     false
 }
 
+fn present_host_key_prompt(ui: &AppWindow, info: &HostKeyInfo) {
+    let mismatch = matches!(
+        info.situation,
+        cm_session::HostKeySituation::Mismatch { .. }
+    );
+    let stored_fp = if let cm_session::HostKeySituation::Mismatch {
+        ref stored_fingerprint,
+        ..
+    } = info.situation
+    {
+        stored_fingerprint.clone()
+    } else {
+        String::new()
+    };
+    ui.set_host_key_mismatch(mismatch);
+    ui.set_host_key_host(format!("{}:{}", info.host, info.port).into());
+    ui.set_host_key_type(info.algorithm.clone().into());
+    ui.set_host_key_fingerprint(info.fingerprint.clone().into());
+    ui.set_host_key_stored_fp(stored_fp.into());
+    ui.set_host_key_open(true);
+}
+
+fn enqueue_host_key_prompt(
+    pending: &HkQueue,
+    info: HostKeyInfo,
+    tx: Sender<HostKeyDecision>,
+) -> bool {
+    if let Ok(mut q) = pending.lock() {
+        let was_empty = q.is_empty();
+        q.push_back((info, tx));
+        was_empty
+    } else {
+        false
+    }
+}
+
+fn present_front_host_key_if_needed(ui: &AppWindow, pending: &HkQueue) {
+    if ui.get_host_key_open() {
+        return;
+    }
+    let front = pending
+        .lock()
+        .ok()
+        .and_then(|q| q.front().map(|(info, _)| info.clone()));
+    if let Some(info) = front {
+        present_host_key_prompt(ui, &info);
+    }
+}
+
+fn handle_host_key_decision(ui: &AppWindow, pending: &HkQueue, decision: HostKeyDecision) {
+    let (answered_tx, next_info) = if let Ok(mut q) = pending.lock() {
+        let tx = q.pop_front().map(|(_, tx)| tx);
+        let next = q.front().map(|(info, _)| info.clone());
+        (tx, next)
+    } else {
+        (None, None)
+    };
+    if let Some(tx) = answered_tx {
+        let _ = tx.send(decision);
+    }
+    if let Some(next) = next_info {
+        present_host_key_prompt(ui, &next);
+    } else {
+        ui.set_host_key_open(false);
+    }
+}
+
 fn wire_host_key_accept(ctx: &Ctx) {
     ctx.ui.on_host_key_accept({
         let pending = ctx.hk_pending.clone();
         let weak = ctx.ui.as_weak();
         move || {
-            // Pop the front sender (oldest pending request) — (a).
-            if let Ok(mut q) = pending.lock()
-                && let Some(tx) = q.pop_front()
-            {
-                let _ = tx.send(HostKeyDecision::Accept);
-            }
             if let Some(ui) = weak.upgrade() {
-                ui.set_host_key_open(false);
+                handle_host_key_decision(&ui, &pending, HostKeyDecision::Accept);
             }
         }
     });
@@ -2008,17 +2069,71 @@ fn wire_host_key_reject(ctx: &Ctx) {
         let pending = ctx.hk_pending.clone();
         let weak = ctx.ui.as_weak();
         move || {
-            // Pop the front sender (oldest pending request) — (a).
-            if let Ok(mut q) = pending.lock()
-                && let Some(tx) = q.pop_front()
-            {
-                let _ = tx.send(HostKeyDecision::Reject);
-            }
             if let Some(ui) = weak.upgrade() {
-                ui.set_host_key_open(false);
+                handle_host_key_decision(&ui, &pending, HostKeyDecision::Reject);
             }
         }
     });
+}
+
+fn present_cert_prompt(ui: &AppWindow, info: &CertInfo) {
+    let mismatch = matches!(info.situation, cm_session::CertSituation::Mismatch { .. });
+    let stored_fp = if let cm_session::CertSituation::Mismatch {
+        ref stored_fingerprint,
+        ..
+    } = info.situation
+    {
+        stored_fingerprint.clone()
+    } else {
+        String::new()
+    };
+    ui.set_cert_dialog_mismatch(mismatch);
+    ui.set_cert_dialog_host(format!("{}:{}", info.host, info.port).into());
+    ui.set_cert_dialog_subject(info.subject.clone().into());
+    ui.set_cert_dialog_fingerprint(info.fingerprint.clone().into());
+    ui.set_cert_dialog_stored_fp(stored_fp.into());
+    ui.set_cert_dialog_open(true);
+}
+
+fn enqueue_cert_prompt(pending: &CertQueue, info: CertInfo, tx: Sender<CertDecision>) -> bool {
+    if let Ok(mut q) = pending.lock() {
+        let was_empty = q.is_empty();
+        q.push_back((info, tx));
+        was_empty
+    } else {
+        false
+    }
+}
+
+fn present_front_cert_if_needed(ui: &AppWindow, pending: &CertQueue) {
+    if ui.get_cert_dialog_open() {
+        return;
+    }
+    let front = pending
+        .lock()
+        .ok()
+        .and_then(|q| q.front().map(|(info, _)| info.clone()));
+    if let Some(info) = front {
+        present_cert_prompt(ui, &info);
+    }
+}
+
+fn handle_cert_decision(ui: &AppWindow, pending: &CertQueue, decision: CertDecision) {
+    let (answered_tx, next_info) = if let Ok(mut q) = pending.lock() {
+        let tx = q.pop_front().map(|(_, tx)| tx);
+        let next = q.front().map(|(info, _)| info.clone());
+        (tx, next)
+    } else {
+        (None, None)
+    };
+    if let Some(tx) = answered_tx {
+        let _ = tx.send(decision);
+    }
+    if let Some(next) = next_info {
+        present_cert_prompt(ui, &next);
+    } else {
+        ui.set_cert_dialog_open(false);
+    }
 }
 
 fn wire_cert_accept(ctx: &Ctx) {
@@ -2026,13 +2141,8 @@ fn wire_cert_accept(ctx: &Ctx) {
         let pending = ctx.cert_pending.clone();
         let weak = ctx.ui.as_weak();
         move || {
-            if let Ok(mut p) = pending.lock()
-                && let Some(tx) = p.take()
-            {
-                let _ = tx.send(CertDecision::AcceptAndRemember);
-            }
             if let Some(ui) = weak.upgrade() {
-                ui.set_cert_dialog_open(false);
+                handle_cert_decision(&ui, &pending, CertDecision::AcceptAndRemember);
             }
         }
     });
@@ -2043,16 +2153,92 @@ fn wire_cert_reject(ctx: &Ctx) {
         let pending = ctx.cert_pending.clone();
         let weak = ctx.ui.as_weak();
         move || {
-            if let Ok(mut p) = pending.lock()
-                && let Some(tx) = p.take()
-            {
-                let _ = tx.send(CertDecision::Reject);
-            }
             if let Some(ui) = weak.upgrade() {
-                ui.set_cert_dialog_open(false);
+                handle_cert_decision(&ui, &pending, CertDecision::Reject);
             }
         }
     });
+}
+
+fn present_kbd_prompt(ui: &AppWindow, payload: &KbdPromptPayload) {
+    let prompts: Vec<KbdPromptRow> = payload
+        .prompts
+        .iter()
+        .map(|(text, echo)| KbdPromptRow {
+            text: text.clone().into(),
+            echo: *echo,
+            value: Default::default(),
+        })
+        .collect();
+    ui.set_kbd_name(payload.name.clone().into());
+    ui.set_kbd_instructions(payload.instructions.clone().into());
+    ui.set_kbd_prompts(ModelRc::from(Rc::new(VecModel::from(prompts))));
+    ui.set_kbd_open(true);
+}
+
+fn enqueue_kbd_prompt(
+    pending: &KbdQueue,
+    challenge: &KbdInteractiveChallenge,
+    tx: Sender<Option<Vec<Secret>>>,
+) -> bool {
+    if let Ok(mut state) = pending.lock() {
+        let was_empty = state.queue.is_empty();
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let payload = KbdPromptPayload {
+            id,
+            name: challenge.name.clone(),
+            instructions: challenge.instructions.clone(),
+            prompts: challenge
+                .prompts
+                .iter()
+                .map(|p| (p.text.clone(), p.echo))
+                .collect(),
+        };
+        state.queue.push_back((payload, tx));
+        was_empty
+    } else {
+        false
+    }
+}
+
+fn present_front_kbd_if_needed(ui: &AppWindow, pending: &KbdQueue) {
+    let to_show = if let Ok(mut state) = pending.lock() {
+        let Some((front, _)) = state.queue.front() else {
+            return;
+        };
+        if state.active_id == Some(front.id) {
+            return;
+        }
+        let payload = front.clone();
+        state.active_id = Some(payload.id);
+        Some(payload)
+    } else {
+        None
+    };
+    if let Some(payload) = to_show {
+        present_kbd_prompt(ui, &payload);
+    }
+}
+
+fn handle_kbd_response(ui: &AppWindow, pending: &KbdQueue, response: Option<Vec<Secret>>) {
+    let (answered_tx, next_payload) = if let Ok(mut state) = pending.lock() {
+        let tx = state.queue.pop_front().map(|(_, tx)| tx);
+        let next = state.queue.front().map(|(payload, _)| payload.clone());
+        state.active_id = next.as_ref().map(|p| p.id);
+        (tx, next)
+    } else {
+        (None, None)
+    };
+    if let Some(tx) = answered_tx {
+        let _ = tx.send(response);
+    }
+    if let Some(next) = next_payload {
+        present_kbd_prompt(ui, &next);
+    } else {
+        ui.set_kbd_open(false);
+        ui.set_kbd_prompts(ModelRc::from(Rc::new(VecModel::<KbdPromptRow>::default())));
+    }
 }
 
 /// The user edited one answer field in the keyboard-interactive dialog
@@ -2088,13 +2274,7 @@ fn wire_kbd_submit(ctx: &Ctx) {
                     Secret::from_string(value.unwrap_or_default())
                 })
                 .collect();
-            if let Ok(mut q) = pending.lock()
-                && let Some(tx) = q.pop_front()
-            {
-                let _ = tx.send(Some(answers));
-            }
-            ui.set_kbd_open(false);
-            ui.set_kbd_prompts(ModelRc::from(Rc::new(VecModel::<KbdPromptRow>::default())));
+            handle_kbd_response(&ui, &pending, Some(answers));
         }
     });
 }
@@ -2104,14 +2284,8 @@ fn wire_kbd_cancel(ctx: &Ctx) {
         let pending = ctx.kbd_pending.clone();
         let weak = ctx.ui.as_weak();
         move || {
-            if let Ok(mut q) = pending.lock()
-                && let Some(tx) = q.pop_front()
-            {
-                let _ = tx.send(None);
-            }
             if let Some(ui) = weak.upgrade() {
-                ui.set_kbd_open(false);
-                ui.set_kbd_prompts(ModelRc::from(Rc::new(VecModel::<KbdPromptRow>::default())));
+                handle_kbd_response(&ui, &pending, None);
             }
         }
     });
@@ -2120,8 +2294,9 @@ fn wire_kbd_cancel(ctx: &Ctx) {
 /// Realizes the [`KbdInteractiveHandler`] round trip: shows
 /// [`KbdInteractiveDialog`](crate) and blocks the calling (session driver)
 /// thread until the user submits or cancels. Modeled directly on
-/// [`UiHostKeyVerifier`] below — same pending-queue + `invoke_from_event_loop`
-/// pattern, just carrying answers instead of a host-key decision.
+/// [`UiHostKeyVerifier`] below — same FIFO pending-queue +
+/// `invoke_from_event_loop` pattern, presenting strictly the front prompt so
+/// concurrent panes never clobber an in-progress user edit.
 pub(super) struct UiKbdInteractiveHandler {
     pub(super) weak_ui: slint::Weak<AppWindow>,
     pub(super) pending: KbdQueue,
@@ -2130,28 +2305,14 @@ pub(super) struct UiKbdInteractiveHandler {
 impl KbdInteractiveHandler for UiKbdInteractiveHandler {
     fn respond(&self, challenge: &KbdInteractiveChallenge) -> Option<Vec<Secret>> {
         let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<Secret>>>();
-        if let Ok(mut q) = self.pending.lock() {
-            q.push_back(tx);
+        if enqueue_kbd_prompt(&self.pending, challenge, tx) {
+            let weak = self.weak_ui.clone();
+            let pending = self.pending.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                present_front_kbd_if_needed(&ui, &pending);
+            });
         }
-        let name = challenge.name.clone();
-        let instructions = challenge.instructions.clone();
-        let prompts: Vec<KbdPromptRow> = challenge
-            .prompts
-            .iter()
-            .map(|p| KbdPromptRow {
-                text: p.text.clone().into(),
-                echo: p.echo,
-                value: Default::default(),
-            })
-            .collect();
-        let weak = self.weak_ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            ui.set_kbd_name(name.into());
-            ui.set_kbd_instructions(instructions.into());
-            ui.set_kbd_prompts(ModelRc::from(Rc::new(VecModel::from(prompts))));
-            ui.set_kbd_open(true);
-        });
         // A closed channel (UI gone before responding) fails soft to an
         // abort, same as an explicit cancel — never hangs the auth attempt.
         rx.recv().unwrap_or(None)
@@ -2388,7 +2549,7 @@ pub(super) fn launch_saved_connection(
     weak: &slint::Weak<AppWindow>,
     hk_pending: &HkQueue,
     kbd_pending: &KbdQueue,
-    cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
+    cert_pending: &CertQueue,
     secrets: &Arc<dyn cm_core::CredentialStore>,
     conn: &Connection,
 ) {
@@ -2770,7 +2931,7 @@ pub(super) fn reconnect_tab(
     weak: &slint::Weak<AppWindow>,
     hk_pending: &HkQueue,
     kbd_pending: &KbdQueue,
-    cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
+    cert_pending: &CertQueue,
     secrets: &Arc<dyn cm_core::CredentialStore>,
     tab_idx: usize,
 ) {
@@ -2903,7 +3064,7 @@ pub(super) fn ssh_host_key_verifier(
 pub(super) fn rdp_certificate_verifier(
     state: &Rc<RefCell<State>>,
     weak_ui: &slint::Weak<AppWindow>,
-    pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
+    pending: &CertQueue,
 ) -> Arc<dyn CertVerifier> {
     let auto_accept = state.borrow().auto_accept_rdp_certificates || util::rdp_auto_accept_certs();
     Arc::new(UiCertVerifier {
@@ -2934,34 +3095,15 @@ impl HostKeyVerifier for UiHostKeyVerifier {
             return HostKeyDecision::Accept;
         }
         let (tx, rx) = std::sync::mpsc::channel::<HostKeyDecision>();
-        if let Ok(mut q) = self.pending.lock() {
-            q.push_back(tx);
-        }
         let decision_info = info.clone();
-        let info = info.clone();
-        let weak = self.weak_ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let mismatch = matches!(
-                info.situation,
-                cm_session::HostKeySituation::Mismatch { .. }
-            );
-            let stored_fp = if let cm_session::HostKeySituation::Mismatch {
-                ref stored_fingerprint,
-                ..
-            } = info.situation
-            {
-                stored_fingerprint.clone()
-            } else {
-                String::new()
-            };
-            ui.set_host_key_mismatch(mismatch);
-            ui.set_host_key_host(format!("{}:{}", info.host, info.port).into());
-            ui.set_host_key_type(info.algorithm.clone().into());
-            ui.set_host_key_fingerprint(info.fingerprint.clone().into());
-            ui.set_host_key_stored_fp(stored_fp.into());
-            ui.set_host_key_open(true);
-        });
+        if enqueue_host_key_prompt(&self.pending, info.clone(), tx) {
+            let weak = self.weak_ui.clone();
+            let pending = self.pending.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                present_front_host_key_if_needed(&ui, &pending);
+            });
+        }
         let (decision, decision_source) = match rx.recv() {
             Ok(decision) => (decision, "user"),
             Err(_) => (HostKeyDecision::Reject, "dialog-unavailable"),
@@ -2988,7 +3130,7 @@ impl HostKeyVerifier for UiHostKeyVerifier {
 /// secure-default application setting (or the debug-only QA environment hook).
 pub(super) struct UiCertVerifier {
     pub(super) weak_ui: slint::Weak<AppWindow>,
-    pub(super) pending: Arc<Mutex<Option<Sender<CertDecision>>>>,
+    pub(super) pending: CertQueue,
     pub(super) auto_accept: bool,
 }
 
@@ -3007,31 +3149,15 @@ impl CertVerifier for UiCertVerifier {
             return CertDecision::AcceptAndRemember;
         }
         let (tx, rx) = std::sync::mpsc::channel::<CertDecision>();
-        if let Ok(mut p) = self.pending.lock() {
-            *p = Some(tx);
-        }
         let decision_info = info.clone();
-        let info = info.clone();
-        let weak = self.weak_ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let mismatch = matches!(info.situation, cm_session::CertSituation::Mismatch { .. });
-            let stored_fp = if let cm_session::CertSituation::Mismatch {
-                ref stored_fingerprint,
-                ..
-            } = info.situation
-            {
-                stored_fingerprint.clone()
-            } else {
-                String::new()
-            };
-            ui.set_cert_dialog_mismatch(mismatch);
-            ui.set_cert_dialog_host(format!("{}:{}", info.host, info.port).into());
-            ui.set_cert_dialog_subject(info.subject.clone().into());
-            ui.set_cert_dialog_fingerprint(info.fingerprint.clone().into());
-            ui.set_cert_dialog_stored_fp(stored_fp.into());
-            ui.set_cert_dialog_open(true);
-        });
+        if enqueue_cert_prompt(&self.pending, info.clone(), tx) {
+            let weak = self.weak_ui.clone();
+            let pending = self.pending.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                present_front_cert_if_needed(&ui, &pending);
+            });
+        }
         let (decision, decision_source) = match rx.recv() {
             Ok(decision) => (decision, "user"),
             Err(_) => (CertDecision::Reject, "dialog-unavailable"),
@@ -7346,5 +7472,192 @@ mod tests {
             SshAuthMethod::KeyboardInteractive
         );
         assert_eq!(qc_ssh_auth_method_for_save(99), SshAuthMethod::Password);
+    }
+
+    #[test]
+    fn host_key_queue_presents_fifo_without_clobbering_active_prompt() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().expect("AppWindow::new");
+        let queue: HkQueue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+
+        let info_a = HostKeyInfo {
+            host: "alpha.example".to_owned(),
+            port: 22,
+            algorithm: "ssh-ed25519".to_owned(),
+            fingerprint: "SHA256:alpha-fp".to_owned(),
+            situation: cm_session::HostKeySituation::Unknown,
+        };
+        let info_b = HostKeyInfo {
+            host: "beta.example".to_owned(),
+            port: 2222,
+            algorithm: "ssh-rsa".to_owned(),
+            fingerprint: "SHA256:beta-fp".to_owned(),
+            situation: cm_session::HostKeySituation::Mismatch {
+                stored_fingerprint: "SHA256:old-beta-fp".to_owned(),
+                source: cm_core::ssh::KnownHostSource::ConManStore,
+            },
+        };
+
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+
+        // Enqueue Prompt A -> was_empty == true -> presents A.
+        assert!(enqueue_host_key_prompt(&queue, info_a, tx_a));
+        present_front_host_key_if_needed(&ui, &queue);
+        assert!(ui.get_host_key_open());
+        assert_eq!(ui.get_host_key_host().as_str(), "alpha.example:22");
+        assert_eq!(ui.get_host_key_fingerprint().as_str(), "SHA256:alpha-fp");
+        assert!(!ui.get_host_key_mismatch());
+
+        // Enqueue Prompt B while A is displayed -> must NOT overwrite A's UI fields.
+        assert!(!enqueue_host_key_prompt(&queue, info_b, tx_b));
+        present_front_host_key_if_needed(&ui, &queue);
+        assert!(ui.get_host_key_open());
+        assert_eq!(ui.get_host_key_host().as_str(), "alpha.example:22");
+        assert_eq!(ui.get_host_key_fingerprint().as_str(), "SHA256:alpha-fp");
+
+        // Answer Prompt A -> delivers Accept to rx_a only and immediately shows B.
+        handle_host_key_decision(&ui, &queue, HostKeyDecision::Accept);
+        assert_eq!(rx_a.try_recv().unwrap(), HostKeyDecision::Accept);
+        assert!(rx_b.try_recv().is_err());
+        assert!(ui.get_host_key_open());
+        assert_eq!(ui.get_host_key_host().as_str(), "beta.example:2222");
+        assert_eq!(ui.get_host_key_fingerprint().as_str(), "SHA256:beta-fp");
+        assert!(ui.get_host_key_mismatch());
+        assert_eq!(ui.get_host_key_stored_fp().as_str(), "SHA256:old-beta-fp");
+
+        // Answer Prompt B -> delivers Reject to rx_b and closes the dialog.
+        handle_host_key_decision(&ui, &queue, HostKeyDecision::Reject);
+        assert_eq!(rx_b.try_recv().unwrap(), HostKeyDecision::Reject);
+        assert!(!ui.get_host_key_open());
+    }
+
+    #[test]
+    fn kbd_interactive_queue_presents_fifo_without_resetting_in_progress_edit() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().expect("AppWindow::new");
+        let queue: KbdQueue = Arc::new(Mutex::new(KbdQueueState::default()));
+
+        let chal_a = KbdInteractiveChallenge {
+            name: "MFA Alpha".to_owned(),
+            instructions: "Enter OTP for alpha".to_owned(),
+            prompts: vec![cm_core::ssh::KbdInteractivePrompt {
+                text: "OTP code:".to_owned(),
+                echo: true,
+            }],
+        };
+        let chal_b = KbdInteractiveChallenge {
+            name: "MFA Beta".to_owned(),
+            instructions: "Enter PIN for beta".to_owned(),
+            prompts: vec![cm_core::ssh::KbdInteractivePrompt {
+                text: "PIN:".to_owned(),
+                echo: false,
+            }],
+        };
+
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+
+        // Enqueue Prompt A -> presents A.
+        assert!(enqueue_kbd_prompt(&queue, &chal_a, tx_a));
+        present_front_kbd_if_needed(&ui, &queue);
+        assert!(ui.get_kbd_open());
+        assert_eq!(ui.get_kbd_name().as_str(), "MFA Alpha");
+        assert_eq!(ui.get_kbd_instructions().as_str(), "Enter OTP for alpha");
+
+        // User starts typing into Prompt A's answer field.
+        let model = ui.get_kbd_prompts();
+        let mut row0 = model.row_data(0).unwrap();
+        row0.value = SharedString::from("123456");
+        model.set_row_data(0, row0);
+
+        // Enqueue Prompt B while user is editing A -> must NOT overwrite fields or clear "123456"!
+        assert!(!enqueue_kbd_prompt(&queue, &chal_b, tx_b));
+        present_front_kbd_if_needed(&ui, &queue);
+        assert!(ui.get_kbd_open());
+        assert_eq!(ui.get_kbd_name().as_str(), "MFA Alpha");
+        assert_eq!(
+            ui.get_kbd_prompts().row_data(0).unwrap().value.as_str(),
+            "123456"
+        );
+
+        // Submit Prompt A -> delivers answers to rx_a and immediately shows Prompt B with fresh empty input.
+        handle_kbd_response(
+            &ui,
+            &queue,
+            Some(vec![Secret::from_string("123456".to_owned())]),
+        );
+        let ans_a = rx_a.try_recv().unwrap().expect("submitted answers");
+        assert_eq!(ans_a.len(), 1);
+        assert_eq!(ans_a[0].expose(), b"123456");
+        assert!(rx_b.try_recv().is_err());
+        assert!(ui.get_kbd_open());
+        assert_eq!(ui.get_kbd_name().as_str(), "MFA Beta");
+        assert_eq!(ui.get_kbd_instructions().as_str(), "Enter PIN for beta");
+        assert_eq!(ui.get_kbd_prompts().row_data(0).unwrap().value.as_str(), "");
+
+        // Cancel Prompt B -> delivers None to rx_b and closes dialog cleanly.
+        handle_kbd_response(&ui, &queue, None);
+        assert!(rx_b.try_recv().unwrap().is_none());
+        assert!(!ui.get_kbd_open());
+        assert_eq!(ui.get_kbd_prompts().row_count(), 0);
+    }
+
+    #[test]
+    fn cert_queue_presents_fifo_without_clobbering_active_prompt() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().expect("AppWindow::new");
+        let queue: CertQueue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+
+        let cert_a = CertInfo {
+            host: "rdp-a.example".to_owned(),
+            port: 3389,
+            subject: "CN=rdp-a".to_owned(),
+            fingerprint: "SHA256:rdp-a-fp".to_owned(),
+            situation: cm_session::CertSituation::Unknown,
+        };
+        let cert_b = CertInfo {
+            host: "rdp-b.example".to_owned(),
+            port: 3390,
+            subject: "CN=rdp-b".to_owned(),
+            fingerprint: "SHA256:rdp-b-fp".to_owned(),
+            situation: cm_session::CertSituation::Mismatch {
+                stored_fingerprint: "SHA256:old-rdp-b".to_owned(),
+                source: cm_core::rdp::KnownCertSource::ConManStore,
+            },
+        };
+
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+
+        // Enqueue Cert A -> presents A.
+        assert!(enqueue_cert_prompt(&queue, cert_a, tx_a));
+        present_front_cert_if_needed(&ui, &queue);
+        assert!(ui.get_cert_dialog_open());
+        assert_eq!(ui.get_cert_dialog_host().as_str(), "rdp-a.example:3389");
+        assert_eq!(ui.get_cert_dialog_subject().as_str(), "CN=rdp-a");
+        assert!(!ui.get_cert_dialog_mismatch());
+
+        // Enqueue Cert B while A is displayed -> must NOT drop tx_a or overwrite UI fields!
+        assert!(!enqueue_cert_prompt(&queue, cert_b, tx_b));
+        present_front_cert_if_needed(&ui, &queue);
+        assert!(ui.get_cert_dialog_open());
+        assert_eq!(ui.get_cert_dialog_host().as_str(), "rdp-a.example:3389");
+        assert_eq!(ui.get_cert_dialog_fingerprint().as_str(), "SHA256:rdp-a-fp");
+
+        // Accept Cert A -> delivers AcceptAndRemember to rx_a and immediately shows Cert B.
+        handle_cert_decision(&ui, &queue, CertDecision::AcceptAndRemember);
+        assert_eq!(rx_a.try_recv().unwrap(), CertDecision::AcceptAndRemember);
+        assert!(rx_b.try_recv().is_err());
+        assert!(ui.get_cert_dialog_open());
+        assert_eq!(ui.get_cert_dialog_host().as_str(), "rdp-b.example:3390");
+        assert_eq!(ui.get_cert_dialog_subject().as_str(), "CN=rdp-b");
+        assert!(ui.get_cert_dialog_mismatch());
+        assert_eq!(ui.get_cert_dialog_stored_fp().as_str(), "SHA256:old-rdp-b");
+
+        // Reject Cert B -> delivers Reject to rx_b and closes the dialog.
+        handle_cert_decision(&ui, &queue, CertDecision::Reject);
+        assert_eq!(rx_b.try_recv().unwrap(), CertDecision::Reject);
+        assert!(!ui.get_cert_dialog_open());
     }
 }

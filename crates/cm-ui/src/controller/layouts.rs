@@ -572,7 +572,7 @@ fn open_leaf_pane(
     weak: &slint::Weak<AppWindow>,
     hk_pending: &HkQueue,
     kbd_pending: &KbdQueue,
-    cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
+    cert_pending: &CertQueue,
     secrets: &Arc<dyn cm_core::CredentialStore>,
     toast_model: &Rc<VecModel<ToastEntry>>,
     toast_next_id: &Rc<RefCell<i32>>,
@@ -584,9 +584,11 @@ fn open_leaf_pane(
 ) -> Option<PaneState> {
     // Non-primary split panes (`pane_id > 0`) with `SessionStatus::Failed` are
     // toasted and auto-collapsed by the existing tick loop in `sessions.rs`;
-    // only emit an inline toast here for primary-pane failures in a multi-pane
-    // tab (where no ErrorOverlay is shown and tick does not auto-collapse).
+    // primary-pane remote failures in a single-pane tab show `ErrorOverlay`,
+    // whereas primary-pane remote failures in a multi-pane tab and primary-pane
+    // local spawn failures (single or split) surface an inline error toast.
     let toast_on_failure = multi_pane && pane_id == 0;
+    let toast_on_local_failure = pane_id == 0;
     let (
         fonts,
         font_family,
@@ -617,11 +619,16 @@ fn open_leaf_pane(
         util::terminal_theme_for(ui),
     );
     let (content_w, content_h) = pane_content_dims;
-    let (term_w, term_h) = panes::inset_terminal_dims(content_w, content_h, terminal_padding);
-    let size = if term_w > 0.0 && term_h > 0.0 {
-        util::grid_for(&renderer, term_w, term_h, scale)
+    let (term_w, term_h, size) = if content_w > 0.0 && content_h > 0.0 {
+        let (tw, th) = panes::inset_terminal_dims(content_w, content_h, terminal_padding);
+        let sz = if tw > 0.0 && th > 0.0 {
+            util::grid_for(&renderer, tw, th, scale)
+        } else {
+            INITIAL_SIZE
+        };
+        (tw, th, sz)
     } else {
-        INITIAL_SIZE
+        (0.0, 0.0, INITIAL_SIZE)
     };
     let options = TerminalOptions {
         max_scrollback: scrollback_limit,
@@ -651,7 +658,7 @@ fn open_leaf_pane(
                     Err(e) => {
                         let reason = e.to_string();
                         tracing::warn!("layout open: local shell spawn failed: {reason}");
-                        if toast_on_failure {
+                        if toast_on_local_failure {
                             super::push_error_toast(
                                 toast_model,
                                 toast_next_id,
@@ -723,7 +730,7 @@ fn open_leaf_pane(
                                     conn = %conn.name,
                                     "layout open: local connection spawn failed: {reason}"
                                 );
-                                if toast_on_failure {
+                                if toast_on_local_failure {
                                     super::push_error_toast(
                                         toast_model,
                                         toast_next_id,
@@ -930,7 +937,7 @@ fn open_leaf_pane(
                             (content_h * scale).round().max(1.0) as u32,
                         ))
                     } else {
-                        state.borrow().rdp_target_px()
+                        None
                     };
                     let (width, height) = sessions::pane_resolution_override(
                         target_px,
@@ -1054,7 +1061,7 @@ pub(super) fn open_tab_layout_snapshot(
     weak: &slint::Weak<AppWindow>,
     hk_pending: &HkQueue,
     kbd_pending: &KbdQueue,
-    cert_pending: &Arc<Mutex<Option<Sender<CertDecision>>>>,
+    cert_pending: &CertQueue,
     secrets: &Arc<dyn cm_core::CredentialStore>,
     toast_model: &Rc<VecModel<ToastEntry>>,
     toast_next_id: &Rc<RefCell<i32>>,
@@ -1085,6 +1092,7 @@ pub(super) fn open_tab_layout_snapshot(
     };
     let rects = pane_group.rects();
     let multi_pane = pane_group.count() > 1;
+    let area_known = geom.area_w > 0.0 && geom.area_h > 0.0;
     let mut built_panes: Vec<PaneState> = Vec::with_capacity(entries.len());
 
     for (pane_id, entry) in entries.iter().enumerate() {
@@ -1113,7 +1121,9 @@ pub(super) fn open_tab_layout_snapshot(
             return OpenTabOutcome::Blocked;
         }
 
-        let pane_content_dims = if multi_pane {
+        let pane_content_dims = if !area_known {
+            (0.0, 0.0)
+        } else if multi_pane {
             let rect = rects.get(pane_id).copied().unwrap_or(cm_session::PaneRect {
                 pane: pane_id,
                 x: 0.0,
@@ -1173,10 +1183,12 @@ pub(super) fn open_tab_layout_snapshot(
             broadcast_target: panes::BroadcastTarget::default(),
             broadcast_saved_groups: Vec::new(),
             search: super::search::SearchState::default(),
-            needs_resize: false,
+            needs_resize: !area_known,
             zoomed_pane: None,
         };
-        panes::settle_tab_pane_sizes(&mut tab, geom, metrics);
+        if area_known {
+            panes::settle_tab_pane_sizes(&mut tab, geom, metrics);
+        }
         let item = panes::build_tab_item(&tab, &st.conn_tree);
         let primary = tab.primary_pane();
         let primary_status = primary.session.status();
@@ -1470,7 +1482,7 @@ pub(super) fn request_open_group_in_split(
     let Ok(group_id) = parse_group_id(group_id_raw) else {
         return;
     };
-    let (group_name, conn_ids, toast_model, toast_next_id) = {
+    let (group_name, conn_ids, toast_model, toast_next_id, execute_blocked) = {
         let st = state.borrow();
         let Some(group) = st.conn_tree.group_by_id(group_id.get()) else {
             return;
@@ -1481,8 +1493,22 @@ pub(super) fn request_open_group_in_split(
             ids,
             st.io.toast_model.clone(),
             st.io.toast_next_id.clone(),
+            sessions::agent_mode_execute_blocked(&st.agent_mode),
         )
     };
+
+    if execute_blocked {
+        tracing::warn!(
+            group = %group_name,
+            "agent mode: open-group-in-split blocked while automation is active without execute scope"
+        );
+        super::push_error_toast(
+            &toast_model,
+            &toast_next_id,
+            format!("Open group \"{group_name}\": agent mode: execute scope not granted"),
+        );
+        return;
+    }
 
     if conn_ids.is_empty() {
         panes::push_toast_with_kind(
@@ -1525,10 +1551,10 @@ fn open_group_grid_connections(
     ui: &AppWindow,
     group_name: &str,
     conn_ids: &[ConnectionId],
-) {
+) -> bool {
     let snapshots = build_group_grid_snapshots(conn_ids);
     if snapshots.is_empty() {
-        return;
+        return false;
     }
     let (hk_pending, kbd_pending, cert_pending, secrets, toast_model, toast_next_id) = {
         let st = state.borrow();
@@ -1580,6 +1606,9 @@ fn open_group_grid_connections(
         } else {
             startup::persist_session_tabs(state);
         }
+        true
+    } else {
+        false
     }
 }
 
@@ -1753,14 +1782,19 @@ fn wire_group_grid_confirm(ctx: &Ctx) {
             let Some(ui) = weak.upgrade() else { return };
             let pending = state.borrow_mut().pending_group_grid_confirm.take();
             ui.set_group_grid_confirm_open(false);
-            if let Some(pending) = pending {
+            let opened = if let Some(pending) = pending {
                 open_group_grid_connections(
                     &state,
                     &tab_model,
                     &ui,
                     &pending.group_name,
                     &pending.conn_ids,
-                );
+                )
+            } else {
+                false
+            };
+            if !opened {
+                tabs::defer_focus_active_session(&ui);
             }
         }
     });
@@ -1968,5 +2002,76 @@ mod tests {
             group_grid_confirm_title(13),
             "Open 13 connections in 3 tabs?"
         );
+    }
+
+    #[test]
+    fn swapped_leaf_ids_round_trip_through_prune_and_from_shape() {
+        // Start with 3 panes: [0 | [1 / 2]] then swap leaves so leaf IDs are
+        // permuted relative to left-to-right pre-order: [2 | [0 / 1]].
+        let mut group = PaneGroup::single();
+        let p1 = group.split_at(0, PaneLayout::HSplit, Side::After).unwrap();
+        let p2 = group.split_at(p1, PaneLayout::VSplit, Side::After).unwrap();
+        assert_eq!((p1, p2), (1, 2));
+        assert!(group.resize_split(0, 0.35));
+        assert!(group.resize_split(1, 0.65));
+        assert!(group.swap(0, 2));
+        assert!(group.swap(1, 2));
+        // Now tree leaves in pre-order are: left=1, top-right=2, bottom-right=0.
+        // Focus leaf 0 (bottom-right), which holds Connection(10).
+        group.set_focused(0);
+
+        let entries = vec![
+            Some(SessionTabEntry::Connection(id(10))), // leaf 0 (bottom-right)
+            Some(SessionTabEntry::Connection(id(20))), // leaf 1 (left)
+            Some(SessionTabEntry::Local),              // leaf 2 (top-right)
+        ];
+
+        let orig_rects = group.rects();
+        let orig_focused_rect = orig_rects[group.focused()];
+        let expected_by_rect: Vec<(cm_session::PaneRect, SessionTabEntry)> = vec![
+            (orig_rects[1], SessionTabEntry::Connection(id(20))),
+            (orig_rects[2], SessionTabEntry::Local),
+            (orig_rects[0], SessionTabEntry::Connection(id(10))),
+        ];
+
+        // Round-trip: PaneGroupShape -> TabLayoutSnapshot -> prune_missing_connections -> PaneGroup::from_shape.
+        let snap = tab_shape_to_layout_snapshot(&group.to_shape(), &entries).unwrap();
+        let pruned = prune_missing_connections(&snap, |cid| cid == id(10) || cid == id(20))
+            .expect("all connections exist");
+        let (shape_back, entries_back) = layout_snapshot_to_shape(&pruned).unwrap();
+        let restored = PaneGroup::from_shape(&shape_back).unwrap();
+
+        assert_eq!(restored.count(), 3);
+        assert_eq!(restored.dividers(), group.dividers());
+        let restored_rects = restored.rects();
+        let restored_focused_rect = restored_rects[restored.focused()];
+        assert!((restored_focused_rect.x - orig_focused_rect.x).abs() < 1e-4);
+        assert!((restored_focused_rect.y - orig_focused_rect.y).abs() < 1e-4);
+        assert!((restored_focused_rect.w - orig_focused_rect.w).abs() < 1e-4);
+        assert!((restored_focused_rect.h - orig_focused_rect.h).abs() < 1e-4);
+        assert_eq!(
+            entries_back[restored.focused()],
+            SessionTabEntry::Connection(id(10))
+        );
+
+        for (i, (expected_rect, expected_entry)) in expected_by_rect.iter().enumerate() {
+            let r = restored_rects[i];
+            assert!((r.x - expected_rect.x).abs() < 1e-4);
+            assert!((r.y - expected_rect.y).abs() < 1e-4);
+            assert!((r.w - expected_rect.w).abs() < 1e-4);
+            assert!((r.h - expected_rect.h).abs() < 1e-4);
+            assert_eq!(&entries_back[i], expected_entry);
+        }
+
+        // Also prune the left pane (conn 20) and confirm bottom-right (conn 10) stays focused
+        // while [Local / conn 10] expands to full width.
+        let pruned_left = prune_missing_connections(&snap, |cid| cid == id(10)).unwrap();
+        let (shape_pruned, entries_pruned) = layout_snapshot_to_shape(&pruned_left).unwrap();
+        let restored_pruned = PaneGroup::from_shape(&shape_pruned).unwrap();
+        assert_eq!(restored_pruned.count(), 2);
+        assert_eq!(restored_pruned.focused(), 1);
+        assert_eq!(entries_pruned[0], SessionTabEntry::Local);
+        assert_eq!(entries_pruned[1], SessionTabEntry::Connection(id(10)));
+        assert!((restored_pruned.rects()[1].w - 1.0).abs() < 1e-4);
     }
 }

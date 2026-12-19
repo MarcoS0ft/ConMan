@@ -301,6 +301,9 @@ pub(crate) struct MockSessionProvider {
     ssh_verifiers: Mutex<Vec<Arc<dyn HostKeyVerifier>>>,
     rdp_verifiers: Mutex<Vec<Arc<dyn CertVerifier>>>,
     fail_ssh_hosts: Mutex<std::collections::HashMap<String, String>>,
+    fail_local_spawn: Mutex<Option<String>>,
+    ssh_connect_sizes: Mutex<Vec<TerminalSize>>,
+    rdp_connect_resolutions: Mutex<Vec<(u16, u16)>>,
 }
 
 impl MockSessionProvider {
@@ -356,6 +359,9 @@ impl MockSessionProvider {
             ssh_verifiers: Mutex::new(Vec::new()),
             rdp_verifiers: Mutex::new(Vec::new()),
             fail_ssh_hosts: Mutex::new(std::collections::HashMap::new()),
+            fail_local_spawn: Mutex::new(None),
+            ssh_connect_sizes: Mutex::new(Vec::new()),
+            rdp_connect_resolutions: Mutex::new(Vec::new()),
         })
     }
 
@@ -366,6 +372,28 @@ impl MockSessionProvider {
             .lock()
             .expect("MockSessionProvider fail_ssh_hosts poisoned")
             .insert(host.into(), reason.into());
+    }
+
+    /// Configures `spawn_local` to fail synchronously with `reason` (or `None` to clear).
+    pub(crate) fn script_fail_local_spawn(&self, reason: Option<String>) {
+        *self
+            .fail_local_spawn
+            .lock()
+            .expect("MockSessionProvider fail_local_spawn poisoned") = reason;
+    }
+
+    pub(crate) fn ssh_connect_sizes(&self) -> Vec<TerminalSize> {
+        self.ssh_connect_sizes
+            .lock()
+            .expect("MockSessionProvider ssh_connect_sizes poisoned")
+            .clone()
+    }
+
+    pub(crate) fn rdp_connect_resolutions(&self) -> Vec<(u16, u16)> {
+        self.rdp_connect_resolutions
+            .lock()
+            .expect("MockSessionProvider rdp_connect_resolutions poisoned")
+            .clone()
     }
 
     /// Installs a one-shot status cell for the very next `spawn_local` call
@@ -725,6 +753,14 @@ impl SessionProvider for MockSessionProvider {
             .lock()
             .expect("MockSessionProvider local spawn sizes mutex poisoned")
             .push(size);
+        if let Some(reason) = self
+            .fail_local_spawn
+            .lock()
+            .expect("MockSessionProvider fail_local_spawn poisoned")
+            .clone()
+        {
+            return Err(SessionSetupError::new(reason));
+        }
         let status = self
             .next_local_status
             .lock()
@@ -746,10 +782,14 @@ impl SessionProvider for MockSessionProvider {
         _target: cm_core::SessionNetworkTarget,
         _auth: SshAuthInput,
         verifier: Arc<dyn HostKeyVerifier>,
-        _size: TerminalSize,
+        size: TerminalSize,
         _options: cm_core::TerminalOptions,
     ) -> Result<Box<dyn Session>, SessionSetupError> {
         self.ssh_connect_calls.fetch_add(1, Ordering::SeqCst);
+        self.ssh_connect_sizes
+            .lock()
+            .expect("MockSessionProvider ssh_connect_sizes poisoned")
+            .push(size);
         if let Some(reason) = self
             .fail_ssh_hosts
             .lock()
@@ -803,13 +843,17 @@ impl SessionProvider for MockSessionProvider {
 
     fn connect_rdp(
         &self,
-        _settings: &RdpSettings,
+        settings: &RdpSettings,
         _target: cm_core::SessionNetworkTarget,
         _auth: RdpAuthInput,
         verifier: Arc<dyn CertVerifier>,
         _endpoint_id: cm_core::SessionEndpointId,
     ) -> Result<Box<dyn Session>, SessionSetupError> {
         self.rdp_connect_calls.fetch_add(1, Ordering::SeqCst);
+        self.rdp_connect_resolutions
+            .lock()
+            .expect("MockSessionProvider rdp_connect_resolutions poisoned")
+            .push((settings.width, settings.height));
         self.rdp_verifiers
             .lock()
             .expect("MockSessionProvider RDP verifiers poisoned")

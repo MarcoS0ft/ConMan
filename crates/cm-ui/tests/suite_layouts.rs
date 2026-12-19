@@ -49,6 +49,8 @@ fn layouts_suite() {
     group_grid_open_all_in_split_for_0_1_6_7_13_excludes_subgroups_includes_rdp();
     execute_gate_refusal_produces_zero_panes_and_one_toast_per_action();
     failed_connect_on_one_pane_leaves_remaining_panes_alive_with_failure_presentation();
+    startup_restore_preserves_80x24_terminal_and_saved_rdp_resolution_before_layout();
+    single_pane_local_spawn_failure_toasts_and_clears_stale_remote_error_overlay();
 }
 
 fn new_restore_config_store() -> Arc<MemoryConfigStore> {
@@ -933,7 +935,8 @@ fn execute_gate_refusal_produces_zero_panes_and_one_toast_per_action() {
     );
     assert!(restore_toasts[0].1.contains("execute scope not granted"));
 
-    // 2. Open Named Layout under execute block: 0 new tabs/panes, 0 provider calls, exactly 1 toast!
+    // 2. Open Named Layout under execute block (Home callback & Palette):
+    //    0 new tabs/panes, 0 provider calls, exactly 1 toast per action!
     clear_toasts(&h.ui);
     let tabs_before_layout = h.ui.get_tabs().row_count();
     h.ui.invoke_open_saved_layout("BlockedLayout".into());
@@ -948,7 +951,24 @@ fn execute_gate_refusal_produces_zero_panes_and_one_toast_per_action() {
     );
     assert!(layout_toasts[0].1.contains("execute scope not granted"));
 
-    // 3. Open Group as Grid (3 connections) under execute block: 0 new tabs/panes, 0 provider calls, exactly 1 toast!
+    clear_toasts(&h.ui);
+    activate_palette_by_label(&h.ui, "Open layout: BlockedLayout");
+    assert_eq!(h.ui.get_tabs().row_count(), tabs_before_layout);
+    assert_eq!(provider.ssh_connect_count(), 0);
+    assert_eq!(provider.local_spawn_count(), 0);
+    let palette_layout_toasts = toast_messages(&h.ui);
+    assert_eq!(
+        palette_layout_toasts.len(),
+        1,
+        "palette layout open refusal must emit exactly 1 toast, got {palette_layout_toasts:?}"
+    );
+    assert!(
+        palette_layout_toasts[0]
+            .1
+            .contains("execute scope not granted")
+    );
+
+    // 3. Open Group as Grid (3 connections) under execute block: 0 new tabs/panes, 0 provider calls, 1 toast!
     clear_toasts(&h.ui);
     let tabs_before_group = h.ui.get_tabs().row_count();
     h.ui.invoke_open_group_in_split(SharedString::from(group.get().to_string()));
@@ -963,6 +983,72 @@ fn execute_gate_refusal_produces_zero_panes_and_one_toast_per_action() {
     );
     assert!(group_toasts[0].1.contains("execute scope not granted"));
     let _ = c3;
+    drop(h);
+
+    // 4. >= 7 group-grid initiation under execute block: MUST refuse BEFORE opening confirmation dialog
+    //    (0 modals, 0 panes, 0 provider calls, 1 toast), AND post-confirm execute revocation must also refuse!
+    let sqlite_big = Arc::new(SqliteRepository::open_in_memory().expect("sqlite"));
+    let big_group = insert_group(&sqlite_big, None, "BigBlocked", 0, None);
+    for i in 0..7 {
+        insert_ssh(
+            &sqlite_big,
+            Some(big_group),
+            &format!("big-{i}"),
+            &format!("10.2.7.{i}"),
+            i,
+            None,
+        );
+    }
+    let agent = agent_mode_fixture(1, true, true, false);
+    let scopes_handle = agent.scopes.clone();
+    let provider_big = MockSessionProvider::new(test_terminal_staging_budget());
+    let h_big = harness_from_parts(
+        sqlite_big,
+        Arc::new(MemoryConfigStore::default()),
+        provider_big.clone(),
+        false,
+        Some(agent),
+    );
+    pump_ticks(1);
+    clear_toasts(&h_big.ui);
+    let base_big_tabs = h_big.ui.get_tabs().row_count();
+    h_big
+        .ui
+        .invoke_open_group_in_split(SharedString::from(big_group.get().to_string()));
+    assert!(
+        !h_big.ui.get_group_grid_confirm_open(),
+        "execute-blocked >=7 group grid must NOT open confirmation modal"
+    );
+    assert_eq!(h_big.ui.get_tabs().row_count(), base_big_tabs);
+    assert_eq!(provider_big.ssh_connect_count(), 0);
+    let pre_confirm_toasts = toast_messages(&h_big.ui);
+    assert_eq!(pre_confirm_toasts.len(), 1);
+    assert!(
+        pre_confirm_toasts[0]
+            .1
+            .contains("execute scope not granted")
+    );
+
+    // Grant execute -> confirmation dialog opens -> revoke execute before clicking Open ->
+    // post-confirm accept opens 0 panes, closes modal, and emits 1 toast!
+    scopes_handle.write().unwrap().execute = true;
+    clear_toasts(&h_big.ui);
+    h_big
+        .ui
+        .invoke_open_group_in_split(SharedString::from(big_group.get().to_string()));
+    assert!(h_big.ui.get_group_grid_confirm_open());
+    scopes_handle.write().unwrap().execute = false;
+    h_big.ui.invoke_group_grid_confirm_accept();
+    assert!(!h_big.ui.get_group_grid_confirm_open());
+    assert_eq!(h_big.ui.get_tabs().row_count(), base_big_tabs);
+    assert_eq!(provider_big.ssh_connect_count(), 0);
+    let post_confirm_toasts = toast_messages(&h_big.ui);
+    assert_eq!(post_confirm_toasts.len(), 1);
+    assert!(
+        post_confirm_toasts[0]
+            .1
+            .contains("execute scope not granted")
+    );
 }
 
 fn failed_connect_on_one_pane_leaves_remaining_panes_alive_with_failure_presentation() {
@@ -1058,4 +1144,153 @@ fn failed_connect_on_one_pane_leaves_remaining_panes_alive_with_failure_presenta
     pump_ticks(1);
     assert!(h.ui.get_overlay_error());
     assert!(h.ui.get_error_reason().contains("connection refused"));
+}
+
+fn startup_restore_preserves_80x24_terminal_and_saved_rdp_resolution_before_layout() {
+    let sqlite = Arc::new(SqliteRepository::open_in_memory().expect("sqlite"));
+    let secrets = Arc::new(MemoryCredentialStore::default());
+    let ssh_id = insert_ssh(&sqlite, None, "term-ssh", "10.4.0.1", 0, None);
+
+    // Save an RDP profile with a distinct 1600x900 resolution so any 200x200
+    // clamp bug during startup restore (when surface_w/h == 0.0) fails loudly.
+    let rdp_conn = Connection::new(
+        ConnectionId::UNSAVED,
+        None,
+        "rdp-1600".to_owned(),
+        ConnectionKind::Rdp,
+        ConnectionSettings::Rdp(RdpSettings {
+            host: "10.4.0.2".to_owned(),
+            port: 3389,
+            username: Some("admin".to_owned()),
+            domain: None,
+            width: 1600,
+            height: 900,
+            color_depth: 32,
+        }),
+        Some(CredentialSource::Inline {
+            username: "admin".to_owned(),
+            domain: None,
+            has_secret: true,
+        }),
+        1,
+        0,
+        0,
+    )
+    .expect("valid RDP connection");
+    let rdp_id = sqlite.upsert_connection(&rdp_conn).expect("upsert RDP");
+    secrets
+        .store(
+            &CredentialRef::for_connection(rdp_id, CredentialPurpose::Password),
+            &Secret::from_string("rdp-pass".to_owned()),
+        )
+        .expect("store RDP password");
+
+    let snap = cm_core::SessionTabSnapshotV2 {
+        tabs: vec![TabLayoutSnapshot {
+            panes: PaneTreeSnapshot::Split {
+                dir: SplitDir::Right,
+                ratio: 0.5,
+                first: Box::new(PaneTreeSnapshot::Leaf(SessionTabEntry::Local)),
+                second: Box::new(PaneTreeSnapshot::Split {
+                    dir: SplitDir::Down,
+                    ratio: 0.5,
+                    first: Box::new(PaneTreeSnapshot::Leaf(SessionTabEntry::Connection(ssh_id))),
+                    second: Box::new(PaneTreeSnapshot::Leaf(SessionTabEntry::Connection(rdp_id))),
+                }),
+            },
+            focused: 0,
+        }],
+        active: 0,
+    };
+    AppStateService::new(sqlite.as_ref())
+        .save_session_tabs_v2(&snap)
+        .expect("save v2");
+
+    let config_store = new_restore_config_store();
+    let provider = MockSessionProvider::new(test_terminal_staging_budget());
+    // Startup restore runs inside `build_for_test` while `surface_w/h == 0.0`!
+    let _h = harness_from_parts_with_secrets(
+        sqlite,
+        config_store,
+        provider.clone(),
+        secrets,
+        false,
+        None,
+    );
+
+    let local_sizes = provider.local_spawn_sizes();
+    assert_eq!(local_sizes.len(), 1);
+    assert_eq!(
+        (local_sizes[0].cols, local_sizes[0].rows),
+        (80, 24),
+        "startup-restored local pane must spawn at 80x24 INITIAL_SIZE, not 1x1"
+    );
+    let ssh_sizes = provider.ssh_connect_sizes();
+    assert_eq!(ssh_sizes.len(), 1);
+    assert_eq!(
+        (ssh_sizes[0].cols, ssh_sizes[0].rows),
+        (80, 24),
+        "startup-restored SSH pane must spawn at 80x24 INITIAL_SIZE, not 1x1"
+    );
+    let rdp_res = provider.rdp_connect_resolutions();
+    assert_eq!(
+        rdp_res,
+        vec![(1600, 900)],
+        "startup-restored RDP pane must preserve saved 1600x900 profile resolution when viewport is 0x0"
+    );
+}
+
+fn single_pane_local_spawn_failure_toasts_and_clears_stale_remote_error_overlay() {
+    let sqlite = Arc::new(SqliteRepository::open_in_memory().expect("sqlite"));
+    let bad_ssh = insert_ssh(&sqlite, None, "broken-ssh", "10.5.0.1", 0, None);
+    let svc = AppStateService::new(sqlite.as_ref());
+    svc.save_named_layout(
+        NamedLayout {
+            name: "SingleLocal".to_owned(),
+            tab: TabLayoutSnapshot {
+                panes: PaneTreeSnapshot::Leaf(SessionTabEntry::Local),
+                focused: 0,
+            },
+        },
+        false,
+    )
+    .expect("save single-local layout");
+
+    let provider = MockSessionProvider::new(test_terminal_staging_budget());
+    provider.script_fail_ssh_host("10.5.0.1", "remote unreachable");
+    let h = harness_from_parts(
+        sqlite,
+        Arc::new(MemoryConfigStore::default()),
+        provider.clone(),
+        false,
+        None,
+    );
+    pump_ticks(1);
+
+    // 1. Open failing remote SSH tab so `overlay_error == true`.
+    h.ui.invoke_row_activated(0);
+    pump_ticks(1);
+    assert!(h.ui.get_overlay_error());
+    assert!(h.ui.get_error_reason().contains("remote unreachable"));
+    let _ = bad_ssh;
+
+    // 2. Now make local spawn fail synchronously and open the single-pane Local layout.
+    clear_toasts(&h.ui);
+    provider.script_fail_local_spawn(Some("shell binary not found".to_owned()));
+    h.ui.invoke_open_saved_layout("SingleLocal".into());
+    pump_ticks(1);
+
+    assert!(
+        !h.ui.get_overlay_error(),
+        "stale remote ErrorOverlay must NOT bleed onto the new Local tab"
+    );
+    assert!(!h.ui.get_overlay_connecting());
+    assert!(!h.ui.get_launchpad_open());
+    let toasts = toast_messages(&h.ui);
+    assert!(
+        toasts
+            .iter()
+            .any(|(kind, msg)| *kind == 3 && msg.contains("shell binary not found")),
+        "single-pane Local spawn failure must surface an error toast, got {toasts:?}"
+    );
 }

@@ -24,7 +24,8 @@ use cm_core::{
     SessionInput, SessionProvider, SettingsService, SshSettings, StagedArc, TelnetSettings,
 };
 use cm_session::{
-    CertDecision, HostKeyDecision, PaneGroup, RdpAuthInput, Session, SessionStatus, SshAuthInput,
+    CertDecision, CertInfo, HostKeyDecision, HostKeyInfo, PaneGroup, RdpAuthInput, Session,
+    SessionStatus, SshAuthInput,
 };
 use cm_update::{UpdateHandle, UpdateSnapshot};
 use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -896,7 +897,7 @@ struct State {
     /// reopen the command palette in split-picker mode without widening every
     /// shortcut/callback signature.
     hk_pending: HkQueue,
-    cert_pending: Arc<Mutex<Option<Sender<CertDecision>>>>,
+    cert_pending: CertQueue,
     kbd_pending: KbdQueue,
     palette_model: Rc<VecModel<PaletteAction>>,
     palette_payloads: Rc<RefCell<Vec<palette::PalettePayload>>>,
@@ -1115,20 +1116,43 @@ impl State {
     }
 }
 
-/// Per-connection reply queue for the host-key dialog.
+/// Per-connection FIFO queue for the SSH host-key dialog.
 ///
-/// Uses a `VecDeque<Sender>` so
-/// concurrent SSH connects each push their own sender; accept/reject pops the
-/// front, so no sender is ever clobbered by a subsequent connection.
-type HkQueue = Arc<Mutex<std::collections::VecDeque<Sender<HostKeyDecision>>>>;
+/// Stores `(HostKeyInfo, Sender<HostKeyDecision>)` tuples so concurrent SSH
+/// panes enqueue behind the currently displayed prompt without overwriting its
+/// UI fields; answering pops the front and immediately presents the next queued
+/// host key if one is waiting.
+type HkQueue = Arc<Mutex<std::collections::VecDeque<(HostKeyInfo, Sender<HostKeyDecision>)>>>;
 
-/// Per-connection reply queue for the keyboard-interactive dialog,
-/// modeled on [`HkQueue`]: each pending challenge round pushes its own
-/// sender; submit/cancel pops the front so no sender is ever clobbered by a
-/// subsequent round or connection. `None` means the user cancelled the
-/// prompt (aborts that auth attempt); `Some(answers)` carries one [`Secret`]
-/// per prompt, in order.
-type KbdQueue = Arc<Mutex<std::collections::VecDeque<Sender<Option<Vec<cm_core::Secret>>>>>>;
+/// Per-connection FIFO queue for the RDP certificate dialog, mirroring
+/// [`HkQueue`]: concurrent RDP panes never clobber an active certificate prompt
+/// or drop an unanswered sender.
+type CertQueue = Arc<Mutex<std::collections::VecDeque<(CertInfo, Sender<CertDecision>)>>>;
+
+/// Send-safe display payload for one queued SSH keyboard-interactive round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct KbdPromptPayload {
+    pub(super) id: u64,
+    pub(super) name: String,
+    pub(super) instructions: String,
+    pub(super) prompts: Vec<(String, bool)>,
+}
+
+/// Queue state for SSH keyboard-interactive prompts with a monotonic prompt ID
+/// and `active_id` tracking so enqueuing a second round never resets or clobbers
+/// the user's in-progress answers in the active prompt.
+#[derive(Debug, Default)]
+pub(super) struct KbdQueueState {
+    pub(super) next_id: u64,
+    pub(super) active_id: Option<u64>,
+    pub(super) queue:
+        std::collections::VecDeque<(KbdPromptPayload, Sender<Option<Vec<cm_core::Secret>>>)>,
+}
+
+/// Per-connection FIFO queue for the SSH keyboard-interactive dialog.
+/// `None` means the user cancelled the prompt (aborts that auth attempt);
+/// `Some(answers)` carries one [`cm_core::Secret`] per prompt, in order.
+type KbdQueue = Arc<Mutex<KbdQueueState>>;
 
 /// Bundles the handles every `wire_*` setup function needs: the live
 /// `AppWindow`, shared `State`, the Slint list models, the storage/secrets
@@ -1158,7 +1182,7 @@ pub(crate) struct Ctx {
     app_state: Arc<dyn cm_core::AppStateRepository>,
     secrets: Arc<dyn cm_core::CredentialStore>,
     hk_pending: HkQueue,
-    cert_pending: Arc<Mutex<Option<Sender<CertDecision>>>>,
+    cert_pending: CertQueue,
     kbd_pending: KbdQueue,
     resize_debounce: Rc<Timer>,
 }
@@ -1422,8 +1446,8 @@ fn assemble(
     };
 
     let hk_pending: HkQueue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-    let cert_pending: Arc<Mutex<Option<Sender<CertDecision>>>> = Arc::new(Mutex::new(None));
-    let kbd_pending: KbdQueue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let cert_pending: CertQueue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let kbd_pending: KbdQueue = Arc::new(Mutex::new(KbdQueueState::default()));
     let resize_debounce = Rc::new(Timer::default());
 
     let fonts = TerminalFontSystem::shared_fast_startup();

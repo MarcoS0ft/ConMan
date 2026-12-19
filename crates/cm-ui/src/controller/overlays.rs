@@ -174,6 +174,10 @@ pub(super) fn update_overlays_from_status(ui: &AppWindow, tab: &Tab, status: &Se
                 ui.set_error_is_failure(true);
                 ui.set_error_reason(SharedString::from(reason.as_str()));
                 ui.set_error_detail(SharedString::from(""));
+            } else {
+                ui.set_overlay_connecting(false);
+                ui.set_overlay_error(false);
+                ui.set_launchpad_open(false);
             }
             ui.set_session_status(SharedString::from("error"));
         }
@@ -197,6 +201,10 @@ pub(super) fn update_overlays_from_status(ui: &AppWindow, tab: &Tab, status: &Se
                 ui.set_error_is_failure(false);
                 ui.set_error_reason(SharedString::from("Session disconnected"));
                 ui.set_error_detail(SharedString::from(""));
+            } else {
+                ui.set_overlay_connecting(false);
+                ui.set_overlay_error(false);
+                ui.set_launchpad_open(false);
             }
             ui.set_session_status(SharedString::from("disconnected"));
         }
@@ -217,6 +225,10 @@ pub(super) fn update_overlays_from_status(ui: &AppWindow, tab: &Tab, status: &Se
                 } else {
                     "Non-zero exit code"
                 }));
+            } else {
+                ui.set_overlay_connecting(false);
+                ui.set_overlay_error(false);
+                ui.set_launchpad_open(false);
             }
             ui.set_session_status(SharedString::from("disconnected"));
         }
