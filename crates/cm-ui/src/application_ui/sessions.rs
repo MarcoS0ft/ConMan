@@ -1745,7 +1745,6 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             };
             if let Some(tab_index) = index {
                 select_session_tab(&ui, &shared, tab_index as i32);
-                refresh_session_colors(&ui, &shared);
             }
             let final_key = current_key(&shared);
             if final_key != Some(key) {
@@ -1763,6 +1762,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                     group.focused = pane;
                 }
             }
+            refresh_session_colors(&ui, &shared);
             if previous_key != final_key {
                 if let Some(outgoing) = previous_key {
                     repaint_terminal_frame(&ui, &shared, outgoing);
@@ -10944,5 +10944,123 @@ mod tests {
 
         ui.invoke_settings_terminal_theme_changed(0);
         assert_eq!(current_rgb(&ui), dark_rgb);
+    }
+
+    #[test]
+    fn pane_focus_rollback_keeps_settled_session_color() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
+
+        let first = open_test_ssh_session(&ui, &app, &shared, SessionId(901), 1);
+
+        let mut red_conn = cm_core::Connection::new(
+            ConnectionId::new(901),
+            None,
+            "Red Host".into(),
+            ConnectionKind::Ssh,
+            cm_core::ConnectionSettings::Ssh(cm_core::SshSettings::new(
+                "red.example.com",
+                22,
+                "alice",
+                cm_core::SshAuthMethod::Password,
+            )),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        red_conn.color = Some(cm_core::ColorLabel::Red);
+
+        let mut blue_conn = cm_core::Connection::new(
+            ConnectionId::new(902),
+            None,
+            "Blue Host".into(),
+            ConnectionKind::Ssh,
+            cm_core::ConnectionSettings::Ssh(cm_core::SshSettings::new(
+                "blue.example.com",
+                22,
+                "bob",
+                cm_core::SshAuthMethod::Password,
+            )),
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        blue_conn.color = Some(cm_core::ColorLabel::Blue);
+
+        shared.borrow_mut().workspace = Some(cm_core::application::WorkspaceDto {
+            recovery_required: Box::new([]),
+            revision: cm_core::application::WorkspaceRevision(1),
+            groups: Vec::new(),
+            connections: vec![red_conn.clone(), blue_conn.clone()],
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+        });
+
+        if let Some(view) = shared.borrow_mut().sessions.view_mut(first) {
+            view.saved_connection_id = Some(red_conn.id);
+        }
+        refresh_session_colors(&ui, &shared);
+
+        ui.invoke_connect_in_split_row("902".into());
+        let (open_request, _) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("split open request");
+        let second = SessionKey {
+            id: SessionId(902),
+            generation: 2,
+        };
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            open_request,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: second.id,
+                generation: second.generation,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(blue_conn.id),
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+        refresh_session_colors(&ui, &shared);
+
+        let red_idx = crate::tree::color_label_to_idx(Some(cm_core::ColorLabel::Red));
+        let blue_idx = crate::tree::color_label_to_idx(Some(cm_core::ColorLabel::Blue));
+        assert_eq!(current_key(&shared), Some(second));
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().color_label, blue_idx);
+
+        // Initiate close on pane 0 without completing it so select_session_tab
+        // rejects focusing pane 0 and on_pane_focused rolls back to pane 1.
+        ui.invoke_pane_disconnect(0);
+        let _ = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("pending pane close request");
+
+        ui.invoke_pane_focused(0);
+
+        assert_eq!(current_key(&shared), Some(second));
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().color_label,
+            blue_idx,
+            "rejected pane-focus rollback must keep the settled pane's tab colour, not the rejected pane's colour ({red_idx})"
+        );
+        assert_eq!(
+            ui.get_pane_cells().row_data(0).unwrap().color_label,
+            red_idx
+        );
+        assert_eq!(
+            ui.get_pane_cells().row_data(1).unwrap().color_label,
+            blue_idx
+        );
     }
 }
