@@ -183,6 +183,7 @@ fn wire_editor_tracking(ui: &crate::AppWindow, shared: &SharedUiState) {
                 .as_mut()
             {
                 editor.edit_generation = editor.edit_generation.wrapping_add(1);
+                editor.connect_after_save = false;
             }
             let Some(ui) = weak.upgrade() else { return };
             ui.set_profile_save_error(SharedString::default());
@@ -295,6 +296,7 @@ fn editor_ticket(
             kind,
             instance: e.instance,
             edit_generation: e.edit_generation,
+            connect_after_save: e.connect_after_save,
         })
 }
 
@@ -794,134 +796,148 @@ fn inherited_credential(mut group_id: GroupId, groups: &[Group]) -> Option<Crede
 }
 
 fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
-    let weak = ui.as_weak();
-    let state = shared.clone();
-    ui.on_profile_save(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        ui.set_profile_ssh_keepalive_error(SharedString::default());
-        ui.set_profile_ssh_startup_command_error(SharedString::default());
-        let mut form = ui.get_profile_form();
-        let Ok(id) = crate::domain_ui_id::parse_connection_form_id(form.id.as_str()) else {
-            super::push_toast(&ui, &state, "Invalid connection ID.");
-            return;
+    ui.set_profile_save_and_connect_available(true);
+    {
+        let weak = ui.as_weak();
+        let state = shared.clone();
+        ui.on_profile_save(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            submit_profile_save(&ui, &state, false);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = shared.clone();
+        ui.on_profile_save_and_connect(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            submit_profile_save(&ui, &state, true);
+        });
+    }
+}
+
+fn submit_profile_save(ui: &crate::AppWindow, state: &SharedUiState, connect_after_save: bool) {
+    ui.set_profile_ssh_keepalive_error(SharedString::default());
+    ui.set_profile_ssh_startup_command_error(SharedString::default());
+    let mut form = ui.get_profile_form();
+    let Ok(id) = crate::domain_ui_id::parse_connection_form_id(form.id.as_str()) else {
+        super::push_toast(ui, state, "Invalid connection ID.");
+        return;
+    };
+    let Ok(_raw_group) = crate::domain_ui_id::parse_optional_group_id(form.group_id.as_str())
+    else {
+        super::push_toast(ui, state, "Invalid group ID.");
+        return;
+    };
+    let workspace = state.borrow().workspace.clone();
+    let Some(workspace) = workspace else {
+        super::push_toast(ui, state, "The workspace is still loading.");
+        return;
+    };
+    let existing = workspace.connections.iter().find(|conn| conn.id == id);
+    let group_id = group_at_index(form.selected_group_idx, &workspace.groups);
+    if form.selected_group_idx > 0 && group_id.is_none() {
+        super::push_toast(ui, state, "The selected group no longer exists.");
+        return;
+    }
+    let kind = match form.kind {
+        1 => ConnectionKind::Rdp,
+        2 => ConnectionKind::Telnet,
+        3 => ConnectionKind::LocalTerminal,
+        _ => ConnectionKind::Ssh,
+    };
+    let is_keyboard_interactive = kind == ConnectionKind::Ssh && form.auth_method == 3;
+    if is_keyboard_interactive
+        && existing.is_some_and(|connection| {
+            matches!(
+                connection.credential_source.as_ref(),
+                Some(CredentialSource::Inline { .. })
+            )
+        })
+    {
+        ui.set_profile_save_error(
+            "This inline profile cannot be converted to Keyboard Interactive in the browser. Create a new keyboard-interactive connection instead."
+                .into(),
+        );
+        return;
+    }
+    if ui.get_shared_browser_credential_mode()
+        && matches!(kind, ConnectionKind::Ssh | ConnectionKind::Rdp)
+        && form.cred_mode == 1
+        && !is_keyboard_interactive
+    {
+        let message = if existing.is_some_and(|connection| {
+            matches!(
+                connection.credential_source.as_ref(),
+                Some(CredentialSource::Inline { .. })
+            )
+        }) {
+            "Inline credentials are unavailable in the browser. Create a new connection using Reference."
+        } else {
+            "Inline passwords are unavailable for SSH and RDP profiles in the browser. Create a Password credential and use Reference."
         };
-        let Ok(_raw_group) = crate::domain_ui_id::parse_optional_group_id(form.group_id.as_str())
-        else {
-            super::push_toast(&ui, &state, "Invalid group ID.");
-            return;
-        };
-        let workspace = state.borrow().workspace.clone();
-        let Some(workspace) = workspace else {
-            super::push_toast(&ui, &state, "The workspace is still loading.");
-            return;
-        };
-        let existing = workspace.connections.iter().find(|conn| conn.id == id);
-        let group_id = group_at_index(form.selected_group_idx, &workspace.groups);
-        if form.selected_group_idx > 0 && group_id.is_none() {
-            super::push_toast(&ui, &state, "The selected group no longer exists.");
-            return;
-        }
-        let kind = match form.kind {
-            1 => ConnectionKind::Rdp,
-            2 => ConnectionKind::Telnet,
-            3 => ConnectionKind::LocalTerminal,
-            _ => ConnectionKind::Ssh,
-        };
-        let is_keyboard_interactive = kind == ConnectionKind::Ssh && form.auth_method == 3;
-        if is_keyboard_interactive
-            && existing.is_some_and(|connection| {
-                matches!(
-                    connection.credential_source.as_ref(),
-                    Some(CredentialSource::Inline { .. })
-                )
-            })
-        {
+        ui.set_profile_save_error(message.into());
+        return;
+    }
+    let direct = credential_at_index(
+        form.selected_cred_idx,
+        &workspace.credentials,
+        &workspace.credential_folders,
+    );
+    let ssh_key_ref = if kind == ConnectionKind::Ssh && form.auth_method == 0 {
+        if form.cred_mode != 0 {
             ui.set_profile_save_error(
-                "This inline profile cannot be converted to Keyboard Interactive in the browser. Create a new keyboard-interactive connection instead."
+                "Public-key authentication requires a saved SSH-key credential in Reference mode."
                     .into(),
             );
             return;
         }
-        if ui.get_shared_browser_credential_mode()
-            && matches!(kind, ConnectionKind::Ssh | ConnectionKind::Rdp)
-            && form.cred_mode == 1
-            && !is_keyboard_interactive
-        {
-            let message = if existing.is_some_and(|connection| {
-                matches!(
-                    connection.credential_source.as_ref(),
-                    Some(CredentialSource::Inline { .. })
-                )
-            }) {
-                "Inline credentials are unavailable in the browser. Create a new connection using Reference."
-            } else {
-                "Inline passwords are unavailable for SSH and RDP profiles in the browser. Create a Password credential and use Reference."
-            };
-            ui.set_profile_save_error(message.into());
+        let effective_credential =
+            direct.or_else(|| group_id.and_then(|id| inherited_credential(id, &workspace.groups)));
+        let Some(credential_id) = effective_credential.filter(|id| {
+            workspace.credentials.iter().any(|credential| {
+                credential.id == *id
+                    && matches!(
+                        credential.kind,
+                        CredentialKind::SshKey | CredentialKind::SshKeyWithPassphrase
+                    )
+            })
+        }) else {
+            ui.set_profile_save_error(
+                "Select a saved SSH-key credential for public-key authentication.".into(),
+            );
+            return;
+        };
+        Some(cm_core::CredentialRef::new(
+            credential_id,
+            cm_core::CredentialPurpose::SshKey,
+        ))
+    } else {
+        None
+    };
+    let duplicate_settings = state.borrow().profile_duplicate_settings.clone();
+    let base_settings = existing
+        .map(|connection| &connection.settings)
+        .or(duplicate_settings.as_ref());
+    let settings = match profile_settings(&form, kind, base_settings, ssh_key_ref) {
+        Ok(value) => value,
+        Err(ProfileSettingsError::SshAdvanced(err)) => {
+            ui.set_profile_ssh_keepalive_error(err.keepalive_error.as_deref().unwrap_or("").into());
+            ui.set_profile_ssh_startup_command_error(
+                err.startup_command_error.as_deref().unwrap_or("").into(),
+            );
+            ui.set_profile_save_error(err.summary().into());
+            ui.set_profile_ssh_advanced_expanded(true);
             return;
         }
-        let direct = credential_at_index(
-            form.selected_cred_idx,
-            &workspace.credentials,
-            &workspace.credential_folders,
-        );
-        let ssh_key_ref = if kind == ConnectionKind::Ssh && form.auth_method == 0 {
-            if form.cred_mode != 0 {
-                ui.set_profile_save_error(
-                    "Public-key authentication requires a saved SSH-key credential in Reference mode."
-                        .into(),
-                );
-                return;
-            }
-            let effective_credential = direct.or_else(|| {
-                group_id.and_then(|id| inherited_credential(id, &workspace.groups))
-            });
-            let Some(credential_id) = effective_credential.filter(|id| {
-                workspace.credentials.iter().any(|credential| {
-                    credential.id == *id
-                        && matches!(
-                            credential.kind,
-                            CredentialKind::SshKey | CredentialKind::SshKeyWithPassphrase
-                        )
-                })
-            }) else {
-                ui.set_profile_save_error(
-                    "Select a saved SSH-key credential for public-key authentication.".into(),
-                );
-                return;
-            };
-            Some(cm_core::CredentialRef::new(
-                credential_id,
-                cm_core::CredentialPurpose::SshKey,
-            ))
-        } else {
-            None
-        };
-        let duplicate_settings = state.borrow().profile_duplicate_settings.clone();
-        let base_settings = existing
-            .map(|connection| &connection.settings)
-            .or(duplicate_settings.as_ref());
-        let settings = match profile_settings(&form, kind, base_settings, ssh_key_ref) {
-            Ok(value) => value,
-            Err(ProfileSettingsError::SshAdvanced(err)) => {
-                ui.set_profile_ssh_keepalive_error(
-                    err.keepalive_error.as_deref().unwrap_or("").into(),
-                );
-                ui.set_profile_ssh_startup_command_error(
-                    err.startup_command_error.as_deref().unwrap_or("").into(),
-                );
-                ui.set_profile_save_error(err.summary().into());
-                ui.set_profile_ssh_advanced_expanded(true);
-                return;
-            }
-            Err(ProfileSettingsError::General(error)) => {
-                super::push_toast(&ui, &state, &error);
-                return;
-            }
-        };
-        let source = if is_keyboard_interactive {
-            Some(CredentialSource::Prompt)
-        } else { match form.cred_mode {
+        Err(ProfileSettingsError::General(error)) => {
+            super::push_toast(ui, state, &error);
+            return;
+        }
+    };
+    let source = if is_keyboard_interactive {
+        Some(CredentialSource::Prompt)
+    } else {
+        match form.cred_mode {
             1 => Some(CredentialSource::Inline {
                 username: form.username.trim().to_owned(),
                 domain: if kind == ConnectionKind::Rdp && !form.rdp_domain.trim().is_empty() {
@@ -933,87 +949,101 @@ fn wire_profile_save(ui: &crate::AppWindow, shared: &SharedUiState) {
             }),
             2 => Some(CredentialSource::Prompt),
             _ => direct.map(CredentialSource::Object),
-        }};
-        let sort = if let Some(existing_sort) =
-            existing.filter(|connection| connection.group_id == group_id).map(|c| c.sort)
-        {
-            existing_sort
-        } else {
-            let sibling = workspace
-                .connections
-                .iter()
-                .filter(|c| c.group_id == group_id && c.id != id)
-                .map(|c| c.sort)
-                .max();
-            let Some(sort) = sibling.map_or(Some(0), |v| v.checked_add(1)) else {
-                super::push_toast(&ui, &state, "Connection ordering is exhausted.");
-                return;
-            };
-            sort
-        };
-        let now = now_secs();
-        let created = workspace
+        }
+    };
+    let sort = if let Some(existing_sort) = existing
+        .filter(|connection| connection.group_id == group_id)
+        .map(|c| c.sort)
+    {
+        existing_sort
+    } else {
+        let sibling = workspace
             .connections
             .iter()
-            .find(|c| c.id == id)
-            .map(|c| c.created_at)
-            .unwrap_or(now);
-        let color = crate::tree::color_label_from_idx(form.color);
-        let connection = match Connection::new(
-            id,
-            group_id,
-            form.name.to_string(),
-            kind,
-            settings,
-            source,
-            sort,
-            created,
-            now,
-        ) {
-            Ok(v) => v.with_color(color),
-            Err(e) => {
-                super::push_toast(&ui, &state, &format!("Invalid connection: {e}"));
-                return;
-            }
+            .filter(|c| c.group_id == group_id && c.id != id)
+            .map(|c| c.sort)
+            .max();
+        let Some(sort) = sibling.map_or(Some(0), |v| v.checked_add(1)) else {
+            super::push_toast(ui, state, "Connection ordering is exhausted.");
+            return;
         };
-        let password = if is_keyboard_interactive {
-            String::new()
-        } else {
-            form.inline_password.to_string()
-        };
-        let secret_intent = if !is_keyboard_interactive && !password.is_empty() {
-            InlineSecretIntent::Replace(cm_core::Secret::from_string(password))
-        } else if id == ConnectionId::UNSAVED && connection.credential_source.is_none() {
-            // Clear is valid only for a genuinely source-less new profile.
-            // Object-backed profiles have no inline secret to clear.
-            InlineSecretIntent::Clear
-        } else {
-            InlineSecretIntent::Keep
-        };
-        let correlation = editor_ticket(&state, super::state::EditorKind::Profile);
-        let accepted = submit_editor_mutation(
-            &ui,
-            &state,
-            WorkspaceMutation::UpsertConnection {
-                value: connection,
-                secret_intent,
-                local_settings_intent: if id == ConnectionId::UNSAVED
-                    && duplicate_settings
-                        .as_ref()
-                        .is_some_and(|settings| matches!(settings, ConnectionSettings::Local(_)))
-                {
-                    LocalSettingsIntent::Replace
-                } else {
-                    local_settings_intent(kind)
-                },
-            },
-            correlation,
-        );
-        if accepted.is_some() {
-            form.inline_password = SharedString::default();
-            ui.set_profile_form(form);
+        sort
+    };
+    let now = now_secs();
+    let created = workspace
+        .connections
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.created_at)
+        .unwrap_or(now);
+    let color = crate::tree::color_label_from_idx(form.color);
+    let connection = match Connection::new(
+        id,
+        group_id,
+        form.name.to_string(),
+        kind,
+        settings,
+        source,
+        sort,
+        created,
+        now,
+    ) {
+        Ok(v) => v.with_color(color),
+        Err(e) => {
+            super::push_toast(ui, state, &format!("Invalid connection: {e}"));
+            return;
         }
-    });
+    };
+    let password = if is_keyboard_interactive {
+        String::new()
+    } else {
+        form.inline_password.to_string()
+    };
+    let secret_intent = if !is_keyboard_interactive && !password.is_empty() {
+        InlineSecretIntent::Replace(cm_core::Secret::from_string(password))
+    } else if id == ConnectionId::UNSAVED && connection.credential_source.is_none() {
+        // Clear is valid only for a genuinely source-less new profile.
+        // Object-backed profiles have no inline secret to clear.
+        InlineSecretIntent::Clear
+    } else {
+        InlineSecretIntent::Keep
+    };
+    if let Some(editor) = state
+        .borrow_mut()
+        .editor_mut(super::state::EditorKind::Profile)
+        .as_mut()
+    {
+        editor.connect_after_save = connect_after_save;
+    }
+    let correlation = editor_ticket(state, super::state::EditorKind::Profile);
+    let accepted = submit_editor_mutation(
+        ui,
+        state,
+        WorkspaceMutation::UpsertConnection {
+            value: connection,
+            secret_intent,
+            local_settings_intent: if id == ConnectionId::UNSAVED
+                && duplicate_settings
+                    .as_ref()
+                    .is_some_and(|settings| matches!(settings, ConnectionSettings::Local(_)))
+            {
+                LocalSettingsIntent::Replace
+            } else {
+                local_settings_intent(kind)
+            },
+        },
+        correlation,
+    );
+    if accepted.is_some() {
+        form.inline_password = SharedString::default();
+        ui.set_profile_form(form);
+    } else if let Some(editor) = state
+        .borrow_mut()
+        .editor_mut(super::state::EditorKind::Profile)
+        .as_mut()
+    {
+        editor.connect_after_save = false;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3512,5 +3542,288 @@ mod tests {
             }
             other => panic!("expected UpsertGroup, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn browser_profile_save_and_connect_launches_after_post_save_reconciliation() {
+        use cm_core::application::ApplicationControl;
+        i_slint_backend_testing::init_no_event_loop();
+        let application = Rc::new(TestApplication::default());
+        let ui = crate::AppWindow::new().expect("AppWindow");
+        let mut controller = crate::application_ui::attach_application_ui(
+            &ui,
+            crate::application_ui::CommonApplicationUiConfig {
+                application: application.clone(),
+                native_local_terminal_available: false,
+                terminal_presentation_observer: Rc::new(
+                    crate::application_ui::state::NoopTerminalPresentationObserver,
+                ),
+                rdp_presentation_observer: Rc::new(
+                    crate::application_ui::NoopRdpPresentationObserver,
+                ),
+                rdp_geometry_observer: None,
+                browser_clipboard: None,
+                browser_import_export: None,
+                stream_staging_budget: cm_core::StreamStagingBudget::browser(),
+                build_identity: crate::BuildIdentity::default(),
+            },
+        )
+        .expect("attach");
+
+        assert!(ui.get_profile_save_and_connect_available());
+
+        let (bootstrap_req, _) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("bootstrap");
+        let _ = bootstrap_req;
+        let workspace = WorkspaceDto {
+            recovery_required: Box::new([]),
+            revision: cm_core::application::WorkspaceRevision(1),
+            groups: Vec::new(),
+            connections: Vec::new(),
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+        };
+        {
+            let mut state = controller.state.borrow_mut();
+            state.revision = Some(workspace.revision);
+            state.workspace = Some(workspace.clone());
+            state.control = Some(ApplicationControl::ControlledByThisApplication);
+            state.authority_observed = true;
+        }
+        install_workspace_models(&ui, &workspace);
+        ui.set_workspace_writable(true);
+
+        ui.invoke_new_connection("".into());
+        assert!(ui.get_profile_editor_open());
+        let mut form = ui.get_profile_form();
+        form.name = "App Host".into();
+        form.host = "app.example.com".into();
+        form.port = "22".into();
+        form.username = "ops".into();
+        form.cred_mode = 2; // Prompt
+        ui.set_profile_form(form);
+        ui.invoke_profile_form_edited();
+
+        ui.invoke_profile_save_and_connect();
+        let (save_req, cmd) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("UpsertConnection");
+        assert!(matches!(
+            cmd,
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::UpsertConnection { .. },
+                ..
+            }
+        ));
+
+        let saved_id = ConnectionId::new(77);
+        let saved_conn = Connection::new(
+            saved_id,
+            None,
+            "App Host".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings::new(
+                "app.example.com",
+                22,
+                "ops",
+                SshAuthMethod::Password,
+            )),
+            Some(CredentialSource::Prompt),
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+
+        application
+            .0
+            .borrow_mut()
+            .enqueue_completion(
+                save_req,
+                Ok(cm_core::application::AppResult::MutationOutcome(
+                    cm_core::application::MutationOutcome::Committed {
+                        revision: cm_core::application::WorkspaceRevision(2),
+                        result: cm_core::application::MutationResult::ConnectionId(saved_id),
+                    },
+                )),
+            )
+            .unwrap();
+        controller.poll();
+
+        // Post-save authoritative ListWorkspace refresh must run before launching.
+        let (refresh_req, refresh_cmd) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("ListWorkspace refresh");
+        assert!(matches!(refresh_cmd, AppCommand::ListWorkspace));
+        assert!(ui.get_profile_editor_open());
+
+        let updated_ws = WorkspaceDto {
+            recovery_required: Box::new([]),
+            revision: cm_core::application::WorkspaceRevision(2),
+            groups: Vec::new(),
+            connections: vec![saved_conn],
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+        };
+        application
+            .0
+            .borrow_mut()
+            .enqueue_completion(
+                refresh_req,
+                Ok(cm_core::application::AppResult::Workspace(updated_ws)),
+            )
+            .unwrap();
+        controller.poll();
+
+        assert!(!ui.get_profile_editor_open());
+        let (_, open_cmd) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("OpenSession after reconciliation");
+        assert!(matches!(
+            open_cmd,
+            AppCommand::OpenSession {
+                target: cm_core::application::SessionTarget::Saved(id),
+                ..
+            } if id == saved_id
+        ));
+    }
+
+    #[test]
+    fn browser_profile_save_and_connect_suppresses_launch_on_intervening_edit() {
+        use cm_core::application::ApplicationControl;
+        i_slint_backend_testing::init_no_event_loop();
+        let application = Rc::new(TestApplication::default());
+        let ui = crate::AppWindow::new().expect("AppWindow");
+        let mut controller = crate::application_ui::attach_application_ui(
+            &ui,
+            crate::application_ui::CommonApplicationUiConfig {
+                application: application.clone(),
+                native_local_terminal_available: false,
+                terminal_presentation_observer: Rc::new(
+                    crate::application_ui::state::NoopTerminalPresentationObserver,
+                ),
+                rdp_presentation_observer: Rc::new(
+                    crate::application_ui::NoopRdpPresentationObserver,
+                ),
+                rdp_geometry_observer: None,
+                browser_clipboard: None,
+                browser_import_export: None,
+                stream_staging_budget: cm_core::StreamStagingBudget::browser(),
+                build_identity: crate::BuildIdentity::default(),
+            },
+        )
+        .expect("attach");
+        let _ = application.0.borrow_mut().take_command();
+        let workspace = WorkspaceDto {
+            recovery_required: Box::new([]),
+            revision: cm_core::application::WorkspaceRevision(1),
+            groups: Vec::new(),
+            connections: Vec::new(),
+            credentials: Vec::new(),
+            credential_folders: Vec::new(),
+        };
+        {
+            let mut state = controller.state.borrow_mut();
+            state.revision = Some(workspace.revision);
+            state.workspace = Some(workspace.clone());
+            state.control = Some(ApplicationControl::ControlledByThisApplication);
+            state.authority_observed = true;
+        }
+        install_workspace_models(&ui, &workspace);
+        ui.set_workspace_writable(true);
+
+        ui.invoke_new_connection("".into());
+        let mut form = ui.get_profile_form();
+        form.name = "Draft Host".into();
+        form.host = "draft.example.com".into();
+        form.port = "22".into();
+        form.username = "ops".into();
+        form.cred_mode = 2;
+        ui.set_profile_form(form);
+        ui.invoke_profile_form_edited();
+        ui.invoke_profile_save_and_connect();
+
+        let (save_req, _) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("UpsertConnection");
+
+        // User makes an intervening edit while the save is in flight.
+        ui.invoke_profile_form_edited();
+
+        let saved_id = ConnectionId::new(78);
+        let saved_conn = Connection::new(
+            saved_id,
+            None,
+            "Draft Host".into(),
+            ConnectionKind::Ssh,
+            ConnectionSettings::Ssh(SshSettings::new(
+                "draft.example.com",
+                22,
+                "ops",
+                SshAuthMethod::Password,
+            )),
+            Some(CredentialSource::Prompt),
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+
+        application
+            .0
+            .borrow_mut()
+            .enqueue_completion(
+                save_req,
+                Ok(cm_core::application::AppResult::MutationOutcome(
+                    cm_core::application::MutationOutcome::Committed {
+                        revision: cm_core::application::WorkspaceRevision(2),
+                        result: cm_core::application::MutationResult::ConnectionId(saved_id),
+                    },
+                )),
+            )
+            .unwrap();
+        controller.poll();
+
+        let (refresh_req, _) = application
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("ListWorkspace");
+        application
+            .0
+            .borrow_mut()
+            .enqueue_completion(
+                refresh_req,
+                Ok(cm_core::application::AppResult::Workspace(WorkspaceDto {
+                    recovery_required: Box::new([]),
+                    revision: cm_core::application::WorkspaceRevision(2),
+                    groups: Vec::new(),
+                    connections: vec![saved_conn],
+                    credentials: Vec::new(),
+                    credential_folders: Vec::new(),
+                })),
+            )
+            .unwrap();
+        controller.poll();
+
+        assert!(
+            ui.get_profile_editor_open(),
+            "editor must remain open when user edited during save"
+        );
+        assert!(
+            application.0.borrow_mut().take_command().is_none(),
+            "intervening edit must suppress post-save OpenSession launch"
+        );
     }
 }

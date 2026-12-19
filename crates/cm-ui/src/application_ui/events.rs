@@ -442,6 +442,7 @@ fn commit_mutation(
                     request_id,
                     ticket: Some(ticket),
                     result,
+                    connect_after_save: ticket.connect_after_save,
                 },
             );
         }
@@ -538,6 +539,7 @@ fn settle_editor_failure(
                 if active.instance == ticket.instance && active.pending == Some(request_id) =>
             {
                 active.pending = None;
+                active.connect_after_save = false;
                 Some(active.edit_generation)
             }
             _ => None,
@@ -750,11 +752,26 @@ fn reconcile_one_committed_editor(
     super::set_editor_pending(ui, ticket.kind, false);
     let identity_matches = apply_committed_identity(ui, ticket.kind, &committed.result);
     if identity_matches && active.edit_generation == ticket.edit_generation {
+        let connect_id = if committed.connect_after_save
+            && active.connect_after_save
+            && ticket.kind == super::state::EditorKind::Profile
+        {
+            match committed.result {
+                MutationResult::ConnectionId(id) => Some(id),
+                _ => None,
+            }
+        } else {
+            None
+        };
         if ticket.kind == super::state::EditorKind::Profile {
             state.profile_duplicate_settings = None;
         }
         *state.editor_mut(ticket.kind) = None;
         close_editor(ui, ticket.kind);
+        drop(state);
+        if let Some(saved_id) = connect_id {
+            super::sessions::open_saved_connection_new_tab(ui, shared, saved_id);
+        }
     } else if !identity_matches {
         super::set_editor_error(
             ui,

@@ -290,6 +290,7 @@ pub(super) struct CommittedEditor {
     pub request_id: RequestId,
     pub ticket: Option<EditorCorrelation>,
     pub result: cm_core::application::MutationResult,
+    pub connect_after_save: bool,
 }
 
 /// Keeps the shared port state and Toast model alive for a window.

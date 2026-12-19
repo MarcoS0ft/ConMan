@@ -23,6 +23,7 @@ pub(crate) struct EditorCorrelation {
     pub kind: EditorKind,
     pub instance: u64,
     pub edit_generation: u64,
+    pub connect_after_save: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub(crate) struct EditorState {
     pub instance: u64,
     pub edit_generation: u64,
     pub pending: Option<RequestId>,
+    pub connect_after_save: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,12 +246,14 @@ impl UiState {
             instance,
             edit_generation: 0,
             pending: None,
+            connect_after_save: false,
         };
         *self.editor_mut(kind) = Some(editor);
         EditorCorrelation {
             kind,
             instance,
             edit_generation: 0,
+            connect_after_save: false,
         }
     }
 
