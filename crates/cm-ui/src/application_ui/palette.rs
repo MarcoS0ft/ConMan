@@ -9,11 +9,11 @@ use cm_core::pane::{FocusDir, MAX_PANES, PaneLayout, Side};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::palette::{
-    DEFAULT_PALETTE_PLACEHOLDER, FocusedSessionKind, PaletteActiveTabContext, PaletteCapabilities,
-    PaletteCommand, PaletteMode, PalettePayload, PaletteTabEntry,
-    SAVED_CONNECTIONS_PALETTE_PLACEHOLDER, SPLIT_PALETTE_PLACEHOLDER, SavedConnectionEntry,
-    filter_palette_entries_for, filter_saved_connections_entries, filter_split_picker_entries,
-    ordered_palette_connections,
+    DEFAULT_PALETTE_PLACEHOLDER, FocusedSessionKind, MOVE_PANE_PALETTE_PLACEHOLDER,
+    PaletteActiveTabContext, PaletteCapabilities, PaletteCommand, PaletteMode, PalettePayload,
+    PaletteTabEntry, SAVED_CONNECTIONS_PALETTE_PLACEHOLDER, SPLIT_PALETTE_PLACEHOLDER,
+    SavedConnectionEntry, filter_move_pane_picker_entries, filter_palette_entries_for,
+    filter_saved_connections_entries, filter_split_picker_entries, ordered_palette_connections,
 };
 use crate::pane_split::SplitPickerReason;
 use crate::{AppWindow, PaletteAction};
@@ -246,6 +246,61 @@ pub(super) fn open_split_picker(
     }
 }
 
+/// Open the browser command palette in move-pane target picker mode
+/// ("Move pane to tab…") listing "Right of <title>" and "Below <title>" for
+/// every other live session tab below [`MAX_PANES`].
+pub(super) fn open_move_pane_picker(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    src_tab: usize,
+    src_pane: usize,
+) {
+    let ready = {
+        let mut state = shared.borrow_mut();
+        if ui.get_launchpad_open() || ui.get_settings_page_open() {
+            return;
+        }
+        let tabs = super::sessions::palette_tabs(ui, &state);
+        let Some(src_entry) = tabs.get(src_tab) else {
+            return;
+        };
+        if src_pane >= src_entry.pane_count {
+            return;
+        }
+        let src_tab_id = src_entry.tab_id;
+        let has_target = tabs
+            .iter()
+            .any(|t| t.tab_id != src_tab_id && !t.is_home && t.pane_count < MAX_PANES);
+        if !has_target {
+            return;
+        }
+        state.palette_mode = PaletteMode::MovePaneTarget {
+            src_tab_id,
+            src_pane,
+        };
+        (
+            state.palette_model.clone(),
+            state.palette_payloads.clone(),
+            src_tab_id,
+            tabs,
+        )
+    };
+    let (pal_model, pal_payloads, src_tab_id, tabs) = ready;
+    apply_palette_entries(
+        &pal_model,
+        &pal_payloads,
+        filter_move_pane_picker_entries("", src_tab_id, src_pane, &tabs),
+    );
+    ui.set_session_actions_open(false);
+    ui.set_tab_list_open(false);
+    ui.set_palette_placeholder(SharedString::from(MOVE_PANE_PALETTE_PLACEHOLDER));
+    ui.set_palette_hint(SharedString::default());
+    ui.set_palette_query(SharedString::default());
+    ui.set_palette_selected(0);
+    ui.set_palette_open(true);
+    ui.set_palette_open_revision(ui.get_palette_open_revision().wrapping_add(1));
+}
+
 fn wire_palette_closed(ui: &AppWindow, shared: &SharedUiState) {
     let weak = ui.as_weak();
     let shared = shared.clone();
@@ -315,7 +370,24 @@ fn wire_palette_edited(ui: &AppWindow, shared: &SharedUiState) {
                     filter_split_picker_entries(query.as_str(), layout, local_available, &saved),
                 );
             }
-            PaletteMode::MovePaneTarget { .. } => {}
+            PaletteMode::MovePaneTarget {
+                src_tab_id,
+                src_pane,
+            } => {
+                let (pal_model, pal_payloads, tabs) = {
+                    let state = shared.borrow();
+                    (
+                        state.palette_model.clone(),
+                        state.palette_payloads.clone(),
+                        super::sessions::palette_tabs(&ui, &state),
+                    )
+                };
+                apply_palette_entries(
+                    &pal_model,
+                    &pal_payloads,
+                    filter_move_pane_picker_entries(query.as_str(), src_tab_id, src_pane, &tabs),
+                );
+            }
         }
         ui.set_palette_query(query);
         ui.set_palette_selected(0);
@@ -538,21 +610,56 @@ fn dispatch_palette_payload(ui: &AppWindow, shared: &SharedUiState, payload: Pal
                 super::sessions::swap_browser_pane_dir(ui, shared, FocusDir::Down);
             }
         }
-        // Unwired yet or permanently hidden in browser (gated behind capability flags that stay `false`).
+        PalettePayload::Command(PaletteCommand::MovePaneToNewTab) => {
+            if ui.get_pane_move_available() {
+                super::sessions::move_focused_browser_pane_to_new_tab(ui, shared);
+            }
+        }
+        PalettePayload::JoinTab(dst_tab_id) => {
+            if ui.get_pane_move_available() {
+                super::sessions::join_active_browser_tab_into_tab_id(
+                    ui,
+                    shared,
+                    dst_tab_id,
+                    PaneLayout::HSplit,
+                    Side::After,
+                );
+            }
+        }
+        PalettePayload::MovePaneToTab {
+            src_tab_id,
+            src_pane,
+            dst_tab_id,
+            layout,
+        } => {
+            shared.borrow_mut().palette_mode = PaletteMode::Normal;
+            ui.set_palette_open(false);
+            ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
+            ui.set_palette_hint(SharedString::default());
+            if ui.get_pane_move_available() {
+                super::sessions::move_browser_pane_by_tab_id(
+                    ui,
+                    shared,
+                    src_tab_id,
+                    src_pane,
+                    dst_tab_id,
+                    layout,
+                    Side::After,
+                );
+            }
+        }
+        // Permanently hidden in browser (gated behind capability flags that stay `false`).
         PalettePayload::Command(
-            PaletteCommand::MovePaneToNewTab
-            | PaletteCommand::SaveLayoutAs
+            PaletteCommand::SaveLayoutAs
             | PaletteCommand::DetachSession
             | PaletteCommand::ToggleBroadcast
             | PaletteCommand::BroadcastTarget,
         )
-        | PalettePayload::JoinTab(_)
         | PalettePayload::ReattachDetached(_)
         | PalettePayload::ReattachInSplit(_)
         | PalettePayload::OpenLayout(_)
         | PalettePayload::RenameLayout(_)
-        | PalettePayload::DeleteLayout(_)
-        | PalettePayload::MovePaneToTab { .. } => {}
+        | PalettePayload::DeleteLayout(_) => {}
     }
 }
 
@@ -762,7 +869,7 @@ mod tests {
         assert!(ui.get_pane_split_available());
         assert!(ui.get_pane_manip_available());
         assert!(!ui.get_session_drag_available());
-        assert!(!ui.get_pane_move_available());
+        assert!(ui.get_pane_move_available());
         assert!(!ui.get_pane_detach_available());
         assert!(!ui.get_pane_broadcast_available());
         assert!(!ui.get_layouts_available());

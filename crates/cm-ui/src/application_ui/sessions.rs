@@ -810,6 +810,7 @@ pub(super) fn reconcile_bootstrap_roster(
     if let Some(index) = active_index {
         ui.set_active_tab(index as i32);
     }
+    refresh_browser_pane_move_targets(ui, shared);
     let current = {
         let state = shared.borrow();
         state
@@ -1743,6 +1744,7 @@ fn close_session_view(ui: &AppWindow, shared: &SharedUiState, key: SessionKey) {
         }
         rebuild_browser_pane_cells(ui, shared);
     }
+    refresh_browser_pane_move_targets(ui, shared);
     refresh_session_actions(ui, shared);
 }
 
@@ -1915,6 +1917,7 @@ fn select_session_tab(ui: &AppWindow, shared: &SharedUiState, index: i32) {
     super::browser_clipboard::refresh(ui, shared);
     activate_pending_challenge(ui, shared, key);
     rebuild_browser_pane_cells(ui, shared);
+    refresh_browser_pane_move_targets(ui, shared);
     refresh_session_actions(ui, shared);
     refresh_recents(ui, shared);
 }
@@ -1991,6 +1994,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     ui.set_tab_management_available(true);
     ui.set_pane_split_available(true);
     ui.set_pane_manip_available(true);
+    ui.set_pane_move_available(true);
     ui.set_session_drag_available(false);
     ui.set_max_panes(MAX_PANES as i32);
     ui.set_min_split_ratio(MIN_SPLIT_RATIO);
@@ -2004,6 +2008,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     wire_new_tab_and_home(ui, shared);
     wire_split_actions(ui, shared);
     wire_pane_manipulation(ui, shared);
+    wire_pane_move(ui, shared);
     wire_global_ctrl_shift_key(ui, shared);
     #[cfg(target_arch = "wasm32")]
     wire_browser_quick_connect(ui, shared);
@@ -2765,6 +2770,7 @@ fn wire_tab_management(ui: &AppWindow, shared: &SharedUiState) {
             if let Some(active) = new_active {
                 ui.set_active_tab(active as i32);
             }
+            refresh_browser_pane_move_targets(&ui, &shared);
         }
     });
 
@@ -2831,6 +2837,7 @@ fn wire_tab_management(ui: &AppWindow, shared: &SharedUiState) {
                 row.title = SharedString::from(title);
                 ui.get_tabs().set_row_data(idx, row);
             }
+            refresh_browser_pane_move_targets(&ui, &shared);
             defer_focus_active_session(&ui);
         }
     });
@@ -3853,6 +3860,691 @@ fn keyboard_resize_browser_pane(ui: &AppWindow, shared: &SharedUiState, dir: Foc
     changed
 }
 
+fn refresh_browser_pane_move_targets(ui: &AppWindow, shared: &SharedUiState) {
+    let tabs_model = ui.get_tabs();
+    let (has_move_target, per_row_targets) = {
+        let state = shared.borrow();
+        let active_idx = if ui.get_launchpad_open() || ui.get_settings_page_open() {
+            None
+        } else {
+            usize::try_from(ui.get_active_tab()).ok()
+        };
+        let has_move_target = active_idx.is_some_and(|active| {
+            state
+                .sessions
+                .tab_order
+                .iter()
+                .enumerate()
+                .any(|(idx, gid)| {
+                    idx != active
+                        && state
+                            .sessions
+                            .pane_groups
+                            .get(gid)
+                            .is_some_and(|group| group.panes.len() < MAX_PANES)
+                })
+        });
+        let summaries: Vec<(i32, usize, String)> = state
+            .sessions
+            .tab_order
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, gid)| {
+                let group = state.sessions.pane_groups.get(gid)?;
+                let title = tabs_model
+                    .row_data(idx)
+                    .map(|row| row.title.to_string())
+                    .unwrap_or_else(|| group.effective_title(&state.sessions));
+                Some((group.row_id, group.panes.len(), title))
+            })
+            .collect();
+        let mut per_row = Vec::with_capacity(summaries.len());
+        for (src_idx, &(_, src_count, _)) in summaries.iter().enumerate() {
+            let mut desired = Vec::new();
+            if src_count == 1 {
+                for (dst_idx, (dst_row_id, dst_count, dst_title)) in summaries.iter().enumerate() {
+                    if dst_idx == src_idx || *dst_count >= MAX_PANES {
+                        continue;
+                    }
+                    desired.push(crate::generated_ui::PaneMoveTarget {
+                        tab_id: *dst_row_id,
+                        label: SharedString::from(format!("Right of {dst_title}")),
+                        is_vertical: false,
+                    });
+                    desired.push(crate::generated_ui::PaneMoveTarget {
+                        tab_id: *dst_row_id,
+                        label: SharedString::from(format!("Below {dst_title}")),
+                        is_vertical: true,
+                    });
+                }
+            }
+            per_row.push((src_idx, desired));
+        }
+        (has_move_target, per_row)
+    };
+    if ui.get_has_move_target_tabs() != has_move_target {
+        ui.set_has_move_target_tabs(has_move_target);
+    }
+    for (src_idx, desired) in per_row_targets {
+        let Some(mut row) = tabs_model.row_data(src_idx) else {
+            continue;
+        };
+        let unchanged = row.move_targets.row_count() == desired.len()
+            && desired.iter().enumerate().all(|(i, target)| {
+                row.move_targets.row_data(i).is_some_and(|existing| {
+                    existing.tab_id == target.tab_id
+                        && existing.label == target.label
+                        && existing.is_vertical == target.is_vertical
+                })
+            });
+        if !unchanged {
+            row.move_targets = ModelRc::from(Rc::new(VecModel::from(desired)));
+            tabs_model.set_row_data(src_idx, row);
+        }
+    }
+}
+
+fn rebuild_browser_tab_rows(ui: &AppWindow, shared: &SharedUiState) {
+    let rows = {
+        let state = shared.borrow();
+        state
+            .sessions
+            .tab_order
+            .iter()
+            .filter_map(|gid| {
+                let group = state.sessions.pane_groups.get(gid)?;
+                let key = group.focused_key()?;
+                let view = state.sessions.view(key)?;
+                let image = if view.kind == ConnectionKind::Rdp {
+                    view.rdp_frame
+                        .as_ref()
+                        .map_or_else(Image::default, |frame| frame.rendered.image.clone())
+                } else {
+                    view.frame
+                        .as_ref()
+                        .map_or_else(Image::default, |frame| frame.image.clone())
+                };
+                Some(TabItem {
+                    title: group.effective_title(&state.sessions).into(),
+                    id: group.row_id,
+                    status: view.status.clone().into(),
+                    image,
+                    pane_count: group.panes.len() as i32,
+                    is_home: false,
+                    can_duplicate: false,
+                    move_targets: Default::default(),
+                    color_label: session_color_label(&state, view),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(rows))));
+    refresh_browser_pane_move_targets(ui, shared);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BrowserPaneMoveSpec {
+    src_tab: usize,
+    src_pane: usize,
+    dst_tab: usize,
+    dst_pane: usize,
+    layout: PaneLayout,
+    side: Side,
+}
+
+fn move_browser_pane_to_tab(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    spec: BrowserPaneMoveSpec,
+) -> bool {
+    let BrowserPaneMoveSpec {
+        src_tab,
+        src_pane,
+        dst_tab,
+        dst_pane,
+        layout,
+        side,
+    } = spec;
+    enum MoveCheck {
+        Ready {
+            src_group_id: TabGroupId,
+            dst_group_id: TabGroupId,
+            src_key: SessionKey,
+            old_current: Option<(SessionKey, ConnectionKind)>,
+        },
+        AtLimit,
+        Invalid,
+    }
+
+    let check = {
+        let state = shared.borrow();
+        if src_tab == dst_tab {
+            MoveCheck::Invalid
+        } else if let (Some(&src_group_id), Some(&dst_group_id)) = (
+            state.sessions.tab_order.get(src_tab),
+            state.sessions.tab_order.get(dst_tab),
+        ) && let (Some(src_group), Some(dst_group)) = (
+            state.sessions.pane_groups.get(&src_group_id),
+            state.sessions.pane_groups.get(&dst_group_id),
+        ) && let Some(&src_key) = src_group.panes.get(src_pane)
+            && dst_pane < dst_group.panes.len()
+        {
+            if dst_group.panes.len() >= MAX_PANES {
+                MoveCheck::AtLimit
+            } else if state.sessions.pending.values().any(
+                |action| matches!(action, SessionAction::Close(pending) if *pending == src_key),
+            ) {
+                MoveCheck::Invalid
+            } else {
+                let old_current = state
+                    .sessions
+                    .current
+                    .as_ref()
+                    .map(|view| (view.key, view.kind));
+                MoveCheck::Ready {
+                    src_group_id,
+                    dst_group_id,
+                    src_key,
+                    old_current,
+                }
+            }
+        } else {
+            MoveCheck::Invalid
+        }
+    };
+
+    let (src_group_id, dst_group_id, src_key, old_current) = match check {
+        MoveCheck::Ready {
+            src_group_id,
+            dst_group_id,
+            src_key,
+            old_current,
+        } => (src_group_id, dst_group_id, src_key, old_current),
+        MoveCheck::AtLimit => {
+            super::push_toast(
+                ui,
+                shared,
+                &format!("This tab already has the maximum of {MAX_PANES} panes."),
+            );
+            return false;
+        }
+        MoveCheck::Invalid => return false,
+    };
+
+    if let Some((old_key, old_kind)) = old_current
+        && old_key != src_key
+    {
+        if old_kind == ConnectionKind::Rdp {
+            if !release_session_inputs(ui, shared, old_key) {
+                super::push_toast(
+                    ui,
+                    shared,
+                    "Release held remote input before switching sessions.",
+                );
+                return false;
+            }
+            let _ = flush_rdp_input_batch(ui, shared, old_key);
+        }
+        cancel_terminal_pointer_capture(ui, shared, old_key);
+    }
+
+    if shared
+        .borrow()
+        .sessions
+        .terminal_search
+        .target
+        .is_some_and(|target| target.key != src_key)
+    {
+        close_terminal_search(ui, shared);
+    }
+    invalidate_rdp_geometry(shared);
+
+    let outcome = {
+        let mut state = shared.borrow_mut();
+        let src_single = state
+            .sessions
+            .pane_groups
+            .get(&src_group_id)
+            .is_some_and(|group| group.panes.len() <= 1);
+        let removed_key = if src_single {
+            state.sessions.pane_groups.remove(&src_group_id);
+            state.sessions.tab_order.retain(|id| *id != src_group_id);
+            Some(src_key)
+        } else if let Some(src_group) = state.sessions.pane_groups.get_mut(&src_group_id) {
+            src_group.zoomed_pane = None;
+            src_group.remove_pane(src_pane)
+        } else {
+            None
+        };
+        if removed_key != Some(src_key) {
+            return false;
+        }
+        let Some(dst_group) = state.sessions.pane_groups.get_mut(&dst_group_id) else {
+            return false;
+        };
+        dst_group.zoomed_pane = None;
+        let Some(new_pane_id) = dst_group.split_at(dst_pane, layout, side, src_key) else {
+            return false;
+        };
+        dst_group.set_focused(new_pane_id);
+        let final_dst_tab = state
+            .sessions
+            .tab_order
+            .iter()
+            .position(|id| *id == dst_group_id)
+            .unwrap_or(0);
+        if state
+            .sessions
+            .current
+            .as_ref()
+            .is_none_or(|view| view.key != src_key)
+            && let Some(next_view) = state.sessions.background.remove(&src_key)
+            && let Some(prev_view) = state.sessions.current.replace(next_view)
+        {
+            state.sessions.background.insert(prev_view.key, prev_view);
+        }
+        (final_dst_tab, new_pane_id, !src_single)
+    };
+
+    let (final_dst_tab, new_pane_id, src_survived) = outcome;
+    if src_survived {
+        catch_up_zoom_deferred_panes(ui, shared, src_group_id);
+    }
+    catch_up_zoom_deferred_panes(ui, shared, dst_group_id);
+    ui.set_active_tab(final_dst_tab as i32);
+    ui.set_active_pane(new_pane_id as i32);
+    ui.set_launchpad_open(false);
+    {
+        let state = shared.borrow();
+        if let Some(view) = state.sessions.current.as_ref() {
+            ui.set_session_identity(view.title.clone().into());
+            ui.set_session_status(view.status.clone().into());
+            ui.set_overlay_connecting(view.status == "connecting");
+            ui.set_overlay_error(view.status == "error");
+            set_rdp_surface_key(ui, view.key);
+        }
+    }
+    if let Some((old_key, _)) = old_current
+        && old_key != src_key
+    {
+        super::browser_clipboard::retire(
+            ui,
+            shared,
+            super::BrowserClipboardSessionKey {
+                session_id: old_key.id,
+                generation: old_key.generation,
+            },
+        );
+        repaint_terminal_frame(ui, shared, old_key);
+    }
+    repaint_terminal_frame(ui, shared, src_key);
+    rebuild_browser_tab_rows(ui, shared);
+    rebuild_browser_pane_cells(ui, shared);
+    super::browser_clipboard::refresh(ui, shared);
+    activate_pending_challenge(ui, shared, src_key);
+    refresh_session_actions(ui, shared);
+    defer_focus_active_session(ui);
+    true
+}
+
+fn move_browser_pane_to_new_tab(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    src_tab: usize,
+    src_pane: usize,
+) -> bool {
+    enum SeparateCheck {
+        Ready {
+            src_group_id: TabGroupId,
+            src_key: SessionKey,
+            old_current: Option<(SessionKey, ConnectionKind)>,
+        },
+        SinglePane,
+        Invalid,
+    }
+
+    let check = {
+        let state = shared.borrow();
+        if let Some(&src_group_id) = state.sessions.tab_order.get(src_tab)
+            && let Some(src_group) = state.sessions.pane_groups.get(&src_group_id)
+        {
+            if src_group.panes.len() <= 1 {
+                SeparateCheck::SinglePane
+            } else if let Some(&src_key) = src_group.panes.get(src_pane) {
+                if state.sessions.pending.values().any(
+                    |action| matches!(action, SessionAction::Close(pending) if *pending == src_key),
+                ) {
+                    SeparateCheck::Invalid
+                } else {
+                    let old_current = state
+                        .sessions
+                        .current
+                        .as_ref()
+                        .map(|view| (view.key, view.kind));
+                    SeparateCheck::Ready {
+                        src_group_id,
+                        src_key,
+                        old_current,
+                    }
+                }
+            } else {
+                SeparateCheck::Invalid
+            }
+        } else {
+            SeparateCheck::Invalid
+        }
+    };
+
+    let (src_group_id, src_key, old_current) = match check {
+        SeparateCheck::Ready {
+            src_group_id,
+            src_key,
+            old_current,
+        } => (src_group_id, src_key, old_current),
+        SeparateCheck::SinglePane => {
+            super::push_toast(ui, shared, "This tab only has one pane.");
+            return false;
+        }
+        SeparateCheck::Invalid => return false,
+    };
+
+    if let Some((old_key, old_kind)) = old_current
+        && old_key != src_key
+    {
+        if old_kind == ConnectionKind::Rdp {
+            if !release_session_inputs(ui, shared, old_key) {
+                super::push_toast(
+                    ui,
+                    shared,
+                    "Release held remote input before switching sessions.",
+                );
+                return false;
+            }
+            let _ = flush_rdp_input_batch(ui, shared, old_key);
+        }
+        cancel_terminal_pointer_capture(ui, shared, old_key);
+    }
+
+    if shared
+        .borrow()
+        .sessions
+        .terminal_search
+        .target
+        .is_some_and(|target| target.key != src_key)
+    {
+        close_terminal_search(ui, shared);
+    }
+    invalidate_rdp_geometry(shared);
+
+    let used_ids: HashSet<i32> = ui.get_tabs().iter().map(|row| row.id).collect();
+    let insert_idx = {
+        let mut state = shared.borrow_mut();
+        let Some(src_group) = state.sessions.pane_groups.get_mut(&src_group_id) else {
+            return false;
+        };
+        src_group.zoomed_pane = None;
+        if src_group.remove_pane(src_pane) != Some(src_key) {
+            return false;
+        }
+        let row_id = state.sessions.allocate_tab_row_id(&used_ids);
+        state.sessions.next_group_id = state.sessions.next_group_id.wrapping_add(1).max(1);
+        let new_group_id = TabGroupId(state.sessions.next_group_id);
+        state
+            .sessions
+            .pane_groups
+            .insert(new_group_id, SessionPaneGroup::single(row_id, src_key));
+        let insert_idx = (src_tab + 1).min(state.sessions.tab_order.len());
+        state.sessions.tab_order.insert(insert_idx, new_group_id);
+        if state
+            .sessions
+            .current
+            .as_ref()
+            .is_none_or(|view| view.key != src_key)
+            && let Some(next_view) = state.sessions.background.remove(&src_key)
+            && let Some(prev_view) = state.sessions.current.replace(next_view)
+        {
+            state.sessions.background.insert(prev_view.key, prev_view);
+        }
+        insert_idx
+    };
+
+    catch_up_zoom_deferred_panes(ui, shared, src_group_id);
+    ui.set_active_tab(insert_idx as i32);
+    ui.set_active_pane(0);
+    ui.set_launchpad_open(false);
+    {
+        let state = shared.borrow();
+        if let Some(view) = state.sessions.current.as_ref() {
+            ui.set_frame(
+                view.frame
+                    .as_ref()
+                    .map_or_else(Image::default, |frame| frame.image.clone()),
+            );
+            ui.set_rdp_frame(
+                view.rdp_frame
+                    .as_ref()
+                    .map_or_else(Image::default, |frame| frame.rendered.image.clone()),
+            );
+            ui.set_rdp_active(view.kind == ConnectionKind::Rdp);
+            ui.set_session_identity(view.title.clone().into());
+            ui.set_session_status(view.status.clone().into());
+            ui.set_overlay_connecting(view.status == "connecting");
+            ui.set_overlay_error(view.status == "error");
+            set_rdp_surface_key(ui, view.key);
+        }
+    }
+    if let Some((old_key, _)) = old_current
+        && old_key != src_key
+    {
+        super::browser_clipboard::retire(
+            ui,
+            shared,
+            super::BrowserClipboardSessionKey {
+                session_id: old_key.id,
+                generation: old_key.generation,
+            },
+        );
+        repaint_terminal_frame(ui, shared, old_key);
+    }
+    repaint_terminal_frame(ui, shared, src_key);
+    rebuild_browser_tab_rows(ui, shared);
+    rebuild_browser_pane_cells(ui, shared);
+    super::browser_clipboard::refresh(ui, shared);
+    activate_pending_challenge(ui, shared, src_key);
+    refresh_session_actions(ui, shared);
+    defer_focus_active_session(ui);
+    true
+}
+
+pub(super) fn move_focused_browser_pane_to_new_tab(ui: &AppWindow, shared: &SharedUiState) {
+    let target = {
+        let state = shared.borrow();
+        let Some(group_id) = active_session_group_id(ui, &state) else {
+            return;
+        };
+        let Some(src_tab) = state
+            .sessions
+            .tab_order
+            .iter()
+            .position(|gid| *gid == group_id)
+        else {
+            return;
+        };
+        let Some(group) = state.sessions.pane_groups.get(&group_id) else {
+            return;
+        };
+        (src_tab, group.focused())
+    };
+    let _ = move_browser_pane_to_new_tab(ui, shared, target.0, target.1);
+}
+
+pub(super) fn join_active_browser_tab_into_tab_id(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    dst_tab_id: u32,
+    layout: PaneLayout,
+    side: Side,
+) {
+    let resolved = {
+        let state = shared.borrow();
+        let Some(src_gid) = active_session_group_id(ui, &state) else {
+            return;
+        };
+        let Some(src_tab) = state
+            .sessions
+            .tab_order
+            .iter()
+            .position(|gid| *gid == src_gid)
+        else {
+            return;
+        };
+        let Some((dst_tab, dst_pane)) =
+            state
+                .sessions
+                .tab_order
+                .iter()
+                .enumerate()
+                .find_map(|(idx, gid)| {
+                    let group = state.sessions.pane_groups.get(gid)?;
+                    (u32::try_from(group.row_id).ok() == Some(dst_tab_id))
+                        .then_some((idx, group.focused()))
+                })
+        else {
+            return;
+        };
+        (src_tab, dst_tab, dst_pane)
+    };
+    let _ = move_browser_pane_to_tab(
+        ui,
+        shared,
+        BrowserPaneMoveSpec {
+            src_tab: resolved.0,
+            src_pane: 0,
+            dst_tab: resolved.1,
+            dst_pane: resolved.2,
+            layout,
+            side,
+        },
+    );
+}
+
+pub(super) fn move_browser_pane_by_tab_id(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    src_tab_id: u32,
+    src_pane: usize,
+    dst_tab_id: u32,
+    layout: PaneLayout,
+    side: Side,
+) {
+    let resolved = {
+        let state = shared.borrow();
+        let src_tab = state.sessions.tab_order.iter().position(|gid| {
+            state
+                .sessions
+                .pane_groups
+                .get(gid)
+                .is_some_and(|g| u32::try_from(g.row_id).ok() == Some(src_tab_id))
+        });
+        let dst = state
+            .sessions
+            .tab_order
+            .iter()
+            .enumerate()
+            .find_map(|(idx, gid)| {
+                let group = state.sessions.pane_groups.get(gid)?;
+                (u32::try_from(group.row_id).ok() == Some(dst_tab_id))
+                    .then_some((idx, group.focused()))
+            });
+        match (src_tab, dst) {
+            (Some(s), Some((d, dst_pane))) => Some((s, d, dst_pane)),
+            _ => None,
+        }
+    };
+    if let Some((src_tab, dst_tab, dst_pane)) = resolved {
+        let _ = move_browser_pane_to_tab(
+            ui,
+            shared,
+            BrowserPaneMoveSpec {
+                src_tab,
+                src_pane,
+                dst_tab,
+                dst_pane,
+                layout,
+                side,
+            },
+        );
+    }
+}
+
+fn wire_pane_move(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_tab_move_into_split({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |src_tab_id, dst_tab_id, layout_int| {
+            let Some(ui) = weak.upgrade() else { return };
+            let layout = match layout_int {
+                1 => PaneLayout::HSplit,
+                2 => PaneLayout::VSplit,
+                _ => return,
+            };
+            let (Ok(src_id), Ok(dst_id)) = (u32::try_from(src_tab_id), u32::try_from(dst_tab_id))
+            else {
+                return;
+            };
+            move_browser_pane_by_tab_id(&ui, &shared, src_id, 0, dst_id, layout, Side::After);
+        }
+    });
+
+    ui.on_pane_move_to_new_tab({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |pane_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(pane_id) = usize::try_from(pane_id) else {
+                return;
+            };
+            let active_tab = {
+                let state = shared.borrow();
+                active_session_group_id(&ui, &state).and_then(|gid| {
+                    state
+                        .sessions
+                        .tab_order
+                        .iter()
+                        .position(|candidate| *candidate == gid)
+                })
+            };
+            if let Some(src_tab) = active_tab {
+                let _ = move_browser_pane_to_new_tab(&ui, &shared, src_tab, pane_id);
+            }
+        }
+    });
+
+    ui.on_open_move_pane_to_tab({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |pane_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(pane_id) = usize::try_from(pane_id) else {
+                return;
+            };
+            let active_tab = {
+                let state = shared.borrow();
+                active_session_group_id(&ui, &state).and_then(|gid| {
+                    state
+                        .sessions
+                        .tab_order
+                        .iter()
+                        .position(|candidate| *candidate == gid)
+                })
+            };
+            if let Some(src_tab) = active_tab {
+                super::palette::open_move_pane_picker(&ui, &shared, src_tab, pane_id);
+            }
+        }
+    });
+}
+
 fn wire_pane_manipulation(ui: &AppWindow, shared: &SharedUiState) {
     ui.on_equalize_panes({
         let weak = ui.as_weak();
@@ -4178,6 +4870,7 @@ fn wire_session_actions(ui: &AppWindow, shared: &SharedUiState) {
                 ui.set_session_actions_open(false);
                 return;
             }
+            refresh_browser_pane_move_targets(&ui, &shared);
             refresh_session_actions(&ui, &shared);
             let (has_session_tab, has_multiple_panes, authority_ok) = {
                 let state = shared.borrow();
@@ -7400,6 +8093,7 @@ pub(super) fn handle_completion(
                 }
                 rebuild_browser_pane_cells(ui, shared);
             }
+            refresh_browser_pane_move_targets(ui, shared);
             refresh_session_actions(ui, shared);
             if session.kind != ConnectionKind::Rdp {
                 // A service can publish the first full grid before its open
@@ -13334,11 +14028,11 @@ mod tests {
         let (ui, app, shared) = rdp_test_ui(observer);
         shared.borrow_mut().bootstrap = Some(test_bootstrap_limits(8, 2));
 
-        // Split & manip capabilities are wired; drag/move/deferred flags remain false in Commit 12.
+        // Split, manip, and move capabilities are wired; drag & deferred flags remain false in Commit 13.
         assert!(ui.get_pane_split_available());
         assert!(ui.get_pane_manip_available());
+        assert!(ui.get_pane_move_available());
         assert!(!ui.get_session_drag_available());
-        assert!(!ui.get_pane_move_available());
         assert!(!ui.get_pane_detach_available());
         assert!(!ui.get_pane_broadcast_available());
         assert!(!ui.get_qc_save_available());
@@ -13695,8 +14389,8 @@ mod tests {
         assert!(ui.get_new_tab_available());
         assert!(ui.get_pane_split_available());
         assert!(ui.get_pane_manip_available());
+        assert!(ui.get_pane_move_available());
         assert!(!ui.get_session_drag_available());
-        assert!(!ui.get_pane_move_available());
         assert!(!ui.get_pane_detach_available());
         assert!(!ui.get_pane_broadcast_available());
         assert!(!ui.get_qc_save_available());
@@ -14857,5 +15551,255 @@ mod tests {
             .find(|c| c.pane == 1)
             .unwrap();
         assert!((cell1_back.x - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn browser_pane_join_and_separate_across_tabs_preserve_live_sessions_and_enforce_guards() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        crate::application_ui::palette::wire(&ui, &shared);
+
+        assert!(ui.get_pane_move_available());
+        assert!(!ui.get_session_drag_available());
+
+        let mut c1 = test_ssh_conn(2601, "Alpha SSH");
+        c1.color = Some(cm_core::ColorLabel::Red);
+        let mut c2 = test_ssh_conn(2602, "Beta SSH");
+        c2.color = Some(cm_core::ColorLabel::Blue);
+        let c3 = test_rdp_conn(2603, "Gamma RDP");
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap.workspace.connections = vec![c1, c2, c3];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+
+        // Open 3 tabs: Tab 0 (Alpha SSH), Tab 1 (Beta SSH), Tab 2 (Gamma RDP).
+        let open_tab = |conn_id: i64, sid: u64, kind: ConnectionKind| {
+            open_saved_connection(
+                &ui,
+                &shared,
+                ConnectionId::new(conn_id),
+                OpenPlacement::NewTab,
+            );
+            let (req, _) = app.0.borrow_mut().take_command().expect("open tab");
+            let key = SessionKey {
+                id: SessionId(sid),
+                generation: 1,
+            };
+            assert!(handle_completion(
+                &ui,
+                &shared,
+                req,
+                &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: key.id,
+                    generation: key.generation,
+                    kind,
+                    status: cm_core::application::ApplicationSessionStatus::Connected,
+                    saved_connection_id: Some(ConnectionId::new(conn_id)),
+                    rdp_resize_ready: kind == ConnectionKind::Rdp,
+                }))
+            ));
+            while app.0.borrow_mut().take_command().is_some() {}
+            key
+        };
+
+        let k0 = open_tab(2601, 2601, ConnectionKind::Ssh);
+        let k1 = open_tab(2602, 2602, ConnectionKind::Ssh);
+        let k2 = open_tab(2603, 2603, ConnectionKind::Rdp);
+
+        // Give Tab 1 a terminal snapshot + active text selection, and Tab 2 an RDP frame.
+        let beta_snap = terminal_search_surface(42, 0);
+        present_terminal_surface(&ui, &shared, k1, &beta_snap);
+        {
+            let mut state = shared.borrow_mut();
+            let now = LocalInstant::now();
+            let view = state.sessions.view_mut(k1).unwrap();
+            let _ = view
+                .selection
+                .on_pointer(1, 1, (0, 0), Some(&beta_snap), now);
+            let _ = view
+                .selection
+                .on_pointer(1, 3, (0, 1), Some(&beta_snap), now);
+            let _ = view
+                .selection
+                .on_pointer(1, 2, (0, 1), Some(&beta_snap), now);
+            assert!(view.selection.selection().is_some());
+        }
+        present_rdp_frame(&ui, &shared, k2, &rdp_frame(2, 2, vec![0x55; 16]));
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        assert_eq!(ui.get_tabs().row_count(), 3);
+        assert!(ui.get_has_move_target_tabs());
+        let tab0_id = ui.get_tabs().row_data(0).unwrap().id;
+        let tab1_id = ui.get_tabs().row_data(1).unwrap().id;
+        let tab2_id = ui.get_tabs().row_data(2).unwrap().id;
+        assert_eq!(
+            ui.get_tabs().row_data(1).unwrap().move_targets.row_count(),
+            4
+        );
+
+        // 1. Join Tab 1 (Beta SSH) into Tab 0 (Alpha SSH) via tab-move-into-split (HSplit).
+        ui.invoke_tab_move_into_split(tab1_id, tab0_id, 1);
+        assert!(
+            app.0.borrow_mut().take_command().is_none(),
+            "client-side join must submit zero gateway commands"
+        );
+        assert_eq!(ui.get_tabs().row_count(), 2);
+        assert_eq!(ui.get_active_tab(), 0);
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().pane_count, 2);
+        assert_eq!(ui.get_pane_cells().row_count(), 2);
+        assert_eq!(current_key(&shared), Some(k1));
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().move_targets.row_count(),
+            0,
+            "multi-pane tab has no Move into split submenu targets"
+        );
+        // Preserved live snapshot, selection, and colour on moved Beta pane.
+        {
+            let state = shared.borrow();
+            let view = state.sessions.view(k1).unwrap();
+            assert_eq!(view.latest.as_ref().unwrap().scrollback_len, 42);
+            assert!(view.selection.selection().is_some());
+            assert_eq!(
+                session_color_label(&state, view),
+                crate::tree::color_label_to_idx(Some(cm_core::ColorLabel::Blue))
+            );
+        }
+
+        // 2. Move pane 1 (Beta) into Tab 1 (Gamma RDP) via MovePaneTarget palette picker!
+        ui.invoke_open_move_pane_to_tab(1);
+        assert!(ui.get_palette_open());
+        assert_eq!(
+            ui.get_palette_placeholder().as_str(),
+            crate::palette::MOVE_PANE_PALETTE_PLACEHOLDER
+        );
+        ui.invoke_palette_edited("below gamma".into());
+        assert_eq!(ui.get_palette_actions().row_count(), 1);
+        assert_eq!(
+            ui.get_palette_actions().row_data(0).unwrap().label.as_str(),
+            "Below Gamma RDP"
+        );
+        ui.invoke_palette_activated(0);
+        assert!(
+            app.0.borrow_mut().take_command().is_none(),
+            "MovePaneToTab must submit zero gateway commands"
+        );
+        assert_eq!(ui.get_tabs().row_count(), 2);
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().pane_count, 1);
+        assert_eq!(ui.get_tabs().row_data(1).unwrap().pane_count, 2);
+        assert_eq!(ui.get_active_tab(), 1);
+        assert_eq!(ui.get_pane_layout(), 2); // VSplit
+        // RDP sibling frame remained intact.
+        assert!(
+            shared
+                .borrow()
+                .sessions
+                .view(k2)
+                .unwrap()
+                .rdp_frame
+                .is_some()
+        );
+
+        // 3. Separate focused pane 1 (Beta) back to its own new tab via on_pane_move_to_new_tab.
+        ui.invoke_pane_move_to_new_tab(1);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert_eq!(ui.get_tabs().row_count(), 3);
+        assert_eq!(ui.get_active_tab(), 2); // inserted immediately after source tab 1
+        assert_eq!(current_key(&shared), Some(k1));
+        assert_eq!(ui.get_pane_cells().row_count(), 0);
+
+        // 4. Separating a single-pane tab is refused with exact toast.
+        let toasts_before = shared.borrow().toast_model.row_count();
+        ui.invoke_pane_move_to_new_tab(0);
+        assert_eq!(ui.get_tabs().row_count(), 3);
+        assert_eq!(shared.borrow().toast_model.row_count(), toasts_before + 1);
+        assert_eq!(
+            shared
+                .borrow()
+                .toast_model
+                .row_data(toasts_before)
+                .unwrap()
+                .message
+                .as_str(),
+            "This tab only has one pane."
+        );
+
+        // 5. Palette JoinTab joins active single-pane tab (Beta) into Gamma RDP.
+        join_active_browser_tab_into_tab_id(
+            &ui,
+            &shared,
+            tab2_id as u32,
+            PaneLayout::HSplit,
+            Side::After,
+        );
+        assert_eq!(ui.get_tabs().row_count(), 2);
+        assert_eq!(ui.get_tabs().row_data(1).unwrap().pane_count, 2);
+        assert_eq!(current_key(&shared), Some(k1));
+
+        // 6. Enforces MAX_PANES when destination is already full.
+        for extra in 1..=(MAX_PANES - 2) {
+            let sid = 2610 + extra as u64;
+            open_saved_connection_in_split(
+                &ui,
+                &shared,
+                ConnectionId::new(2601),
+                PaneLayout::HSplit,
+                Side::After,
+            );
+            let (req, _) = app.0.borrow_mut().take_command().expect("fill dst tab");
+            assert!(handle_completion(
+                &ui,
+                &shared,
+                req,
+                &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: SessionId(sid),
+                    generation: 1,
+                    kind: ConnectionKind::Ssh,
+                    status: cm_core::application::ApplicationSessionStatus::Connected,
+                    saved_connection_id: Some(ConnectionId::new(2601)),
+                    rdp_resize_ready: false,
+                }))
+            ));
+            while app.0.borrow_mut().take_command().is_some() {}
+        }
+        assert_eq!(
+            ui.get_tabs().row_data(1).unwrap().pane_count,
+            MAX_PANES as i32
+        );
+        assert_eq!(
+            ui.get_tabs().row_data(0).unwrap().move_targets.row_count(),
+            0,
+            "full destination tab must be excluded from move_targets"
+        );
+        let toasts_before_full = shared.borrow().toast_model.row_count();
+        assert!(!move_browser_pane_to_tab(
+            &ui,
+            &shared,
+            BrowserPaneMoveSpec {
+                src_tab: 0,
+                src_pane: 0,
+                dst_tab: 1,
+                dst_pane: 0,
+                layout: PaneLayout::HSplit,
+                side: Side::After,
+            },
+        ));
+        assert_eq!(
+            shared.borrow().toast_model.row_count(),
+            toasts_before_full + 1
+        );
+        assert_eq!(
+            shared
+                .borrow()
+                .toast_model
+                .row_data(toasts_before_full)
+                .unwrap()
+                .message
+                .as_str(),
+            "This tab already has the maximum of 6 panes."
+        );
+        assert_eq!(k0.id, SessionId(2601));
     }
 }
