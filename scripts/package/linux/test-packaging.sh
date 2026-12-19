@@ -293,7 +293,7 @@ grep -Fq "${WORK}/runner-stage/conmanctl --version" "${WORK}/runner.log" || \
 if grep -rn -- '--allow-untrusted' "${REPO_ROOT}/packaging" >/dev/null 2>&1; then
     die "Containerfiles must never pass --allow-untrusted to apk"
 fi
-grep -q -- '--keys-dir /etc/apk/keys' "${REPO_ROOT}/packaging/linux/Containerfile.musl"
+grep -q -- '--keys-dir /usr/share/apk/keys/aarch64' "${REPO_ROOT}/packaging/linux/Containerfile.musl"
 for container_script in \
     "${REPO_ROOT}/scripts/package/linux/check-arch-container.sh" \
     "${REPO_ROOT}/scripts/package/linux/build-portable-container.sh" \
