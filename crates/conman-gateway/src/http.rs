@@ -8679,15 +8679,11 @@ mod authority_tests {
     }
 
     fn test_auth() -> AuthManager {
-        use argon2::{
-            Algorithm, Argon2, Params, Version,
-            password_hash::{PasswordHasher, SaltString},
-        };
+        use argon2::{Algorithm, Argon2, Params, Version, password_hash::PasswordHasher};
         let params = Params::new(65_536, 3, 4, Some(32)).unwrap();
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let salt = SaltString::encode_b64(b"0123456789abcdef").unwrap();
         let phc = argon2
-            .hash_password(b"test only", &salt)
+            .hash_password_with_salt(b"test only", b"0123456789abcdef")
             .unwrap()
             .to_string();
         AuthManager::new(crate::auth::PasswordVerifier::parse(&phc).unwrap())

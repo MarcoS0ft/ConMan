@@ -6,12 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# mRemoteNG decryption uses RustCrypto (MIT/Apache-2.0). Pinned to
-# `=0.11.0-rc.4` to match the exact pre-release
-# `ironrdp-connector`'s vendored `picky` already locks the workspace to
-# (Cargo.lock) — any other version range fails resolution (two `aes-gcm`
-# majors can't coexist here) and this avoids a second copy of the crate.
-aes-gcm = "=0.11.0-rc.4"
+# mRemoteNG decryption uses RustCrypto (MIT/Apache-2.0).
+aes-gcm = "0.11"
 # Decodes the base64 blob wrapping salt|nonce|ciphertext+tag. Already in the
 # workspace tree at this version (transitively) — matched, not a new copy.
 base64 = "0.22.1"

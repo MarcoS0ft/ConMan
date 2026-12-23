@@ -12,19 +12,22 @@
 //! - Text clipboard redirection uses the CLIPRDR static virtual channel;
 //!   both remote→local and local→remote text transfers are implemented.
 //!
-//! IronRDP crate versions (verified 2026-06-28 against crates.io):
-//! ironrdp-connector 0.9.0 (vendored, CredSSP feature ON —)
-//! ironrdp-async 0.9.0 (vendored, CredSSP feature ON —)
-//! ironrdp-session 0.10.0
-//! ironrdp-tokio 0.9.0
-//! ironrdp-graphics 0.8.1
-//! ironrdp-pdu 0.8.0
-//! ironrdp-input 0.6.0 (neutral→FastPath input encoding)
-//! ironrdp-cliprdr 0.6.0
-//! ironrdp-tls 0.2.1 (rustls + ring backend)
+//! IronRDP crate versions (Dependency Upgrade Wave 2):
+//! ironrdp-connector 0.14.0 (stock crates.io, CredSSP built in via sspi 0.24.0)
+//! ironrdp-async 0.14.0 (transitive via ironrdp-tokio 0.14.0)
+//! ironrdp-session 0.15.0 (vendored minimal budgeted-SVC patch)
+//! ironrdp-svc 0.11.0 (vendored minimal budgeted-SVC patch)
+//! ironrdp-tokio 0.14.0
+//! ironrdp-graphics 0.12.0
+//! ironrdp-pdu 0.12.0
+//! ironrdp-input 0.10.0 (neutral→FastPath input encoding)
+//! ironrdp-cliprdr 0.10.0
+//! ironrdp-dvc 0.11.0
+//! ironrdp-displaycontrol 0.12.0
+//! ironrdp-tls 0.3.2 (`rustls-ring` feature, no aws-lc-rs)
 //!
-//! TLS backend: `rustls` with the `ring` crypto provider, avoiding the
-//! `aws-lc-rs` NASM/MSVC build requirement.
+//! TLS backend: `rustls` with the `ring` crypto provider (`rustls-ring`),
+//! avoiding `aws-lc-rs` across Linux, Windows, and macOS targets.
 //!
 //! CredSSP / NLA: `enable_credssp: true` — the connector advertises
 //! TLS|CredSSP. The server picks; `ClientConnector::should_perform_credssp`
@@ -32,12 +35,10 @@
 //! e.g. win11-target, xrdp `security_layer=tls`) remain supported. Auth
 //! mechanism is **NTLM only** (username/password, optional domain — see
 //! [`RdpAuthInput`]); Kerberos scaffolding exists upstream but remains
-//! disabled (`kerberos_config: None`). Smartcard CredSSP is not supported;
-//! the vendored `sspi` build disables `scard` to avoid a crypto-bigint conflict
-//! with russh.
+//! disabled (`kerberos_config: None`).
 //!
-//! The RustCrypto pre-release versions remain pinned together to avoid
-//! duplicate or incompatible transitive versions.
+//! Stock `sspi 0.24.0`, `ironrdp-connector 0.14.0`, and `russh 0.67.1` unify
+//! on stable RustCrypto crates without `[patch.crates-io]`.
 //!
 //! Server-side TLS requirement: ConMan's IronRDP connector only advertises
 //! and accepts enhanced-security protocols (TLS / CredSSP); legacy Standard
@@ -88,11 +89,11 @@ use std::thread::{self, JoinHandle};
 
 use ironrdp_cliprdr::{CliprdrClient, CliprdrSvcMessages};
 use ironrdp_connector::connection_activation::{
-    ConnectionActivationSequence, ConnectionActivationState,
+    ConnectionActivationFactory, ConnectionActivationState,
 };
 use ironrdp_connector::{
-    ClientConnector, Config, ConnectionResult, ConnectorError, ConnectorErrorKind, Credentials,
-    DesktopSize, Sequence as _,
+    AudioPlaybackMode, ClientConnector, Config, ConnectionOutcome, ConnectionResult,
+    ConnectorError, ConnectorErrorKind, Credentials, DesktopSize, Sequence as _,
 };
 use ironrdp_core::WriteBuf;
 use ironrdp_displaycontrol::client::DisplayControlClient;
@@ -104,7 +105,7 @@ use ironrdp_input::{
 };
 use ironrdp_pdu::Action;
 use ironrdp_session::image::DecodedImage;
-use ironrdp_session::{ActiveStage, ActiveStageOutput, fast_path};
+use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::{
     TokioFramed, connect_begin, connect_finalize, mark_as_upgraded, single_sequence_step,
 };
@@ -1071,7 +1072,7 @@ struct DriveCtx {
 #[derive(Debug)]
 struct NtlmOnlyNetworkClient;
 
-impl ironrdp_async::NetworkClient for NtlmOnlyNetworkClient {
+impl ironrdp_tokio::NetworkClient for NtlmOnlyNetworkClient {
     async fn send(
         &mut self,
         _network_request: &ironrdp_connector::sspi::generator::NetworkRequest,
@@ -1216,18 +1217,26 @@ async fn drive_inner(
     // Password exposed only here, at the IronRDP boundary, then moved.
     let password = String::from_utf8_lossy(auth.password.expose()).into_owned();
     let (enable_server_pointer, pointer_software_rendering) = ctx.pointer_policy.ironrdp_config();
+    #[allow(deprecated)]
     let connector_config = Config {
         desktop_size: DesktopSize {
             width: cfg.width,
             height: cfg.height,
         },
+        monitor_layout: None,
         desktop_scale_factor: 0,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
         enable_tls: true,
         // advertise TLS|CredSSP. `should_perform_credssp` (checked
         // below, after negotiation) is true only when the server actually
         // selects HYBRID, so TLS-only servers are unaffected — this is the
         // backward-compat guarantee for the pre-existing plain-TLS path.
         enable_credssp: true,
+        enable_standard_rdp_security: false,
         credentials: Credentials::UsernamePassword {
             username: auth.username.clone(),
             password,
@@ -1235,28 +1244,37 @@ async fn drive_inner(
         domain: auth.domain.clone().or_else(|| cfg.domain.clone()),
         client_build: 0,
         client_name: "conman".to_owned(),
-        keyboard_type: ironrdp_pdu::gcc::KeyboardType::IbmEnhanced,
+        keyboard_type: ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_functional_keys_count: 12,
         keyboard_layout: 0x0409, // en-US
+        connection_type: ironrdp_pdu::gcc::ConnectionType::Lan,
         ime_file_name: String::new(),
         bitmap: None,
         dig_product_id: String::new(),
         client_dir: String::new(),
         alternate_shell: String::new(),
         work_dir: String::new(),
+        remote_application_mode: false,
+        rail_support_level: ironrdp_pdu::rdp::capability_sets::RailSupportLevel::empty(),
         platform: ironrdp_pdu::rdp::capability_sets::MajorPlatformType::UNSPECIFIED,
         hardware_id: None,
         request_data: None,
         autologon: !auth.username.is_empty(),
         enable_audio_playback: false,
+        enable_audio_capture: false,
+        redirect_multiple_audio_devices: false,
+        audio_playback_mode: Some(AudioPlaybackMode::Disabled),
         performance_flags: ironrdp_pdu::rdp::client_info::PerformanceFlags::default(),
         license_cache: None,
         timezone_info: ironrdp_pdu::rdp::client_info::TimezoneInfo::default(),
+        dynamic_time_zone: None,
         compression_type: None,
         enable_server_pointer,
         pointer_software_rendering,
         multitransport_flags: None,
+        support_dyn_vc_gfx_protocol: false,
+        rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
     };
 
     // 3. Build connector with the CLIPRDR and DRDYNVC static channels
@@ -1453,21 +1471,23 @@ async fn drive_inner(
     )
     .await
     {
-        Ok(result) => result.map_err(|e| {
-            // B7: `map_finalize_error` stays pure/testable (no host/username
-            // in scope); log the actionable, operator-facing event here where
-            // they're available. `map_finalize_error` still separately logs the
-            // raw ironrdp error at `debug` for deep diagnosis -
-            // this ERROR line is the "what happened, to whom" summary.
-            if matches!(e.kind(), ConnectorErrorKind::Credssp(_)) {
-                tracing::error!(
-                    host = %cfg.host,
-                    username = %auth.username,
-                    "rdp: CredSSP/NTLM auth rejected"
-                );
-            }
-            map_finalize_error(e)
-        })?,
+        Ok(result) => result
+            .and_then(ConnectionOutcome::into_connected)
+            .map_err(|e| {
+                // B7: `map_finalize_error` stays pure/testable (no host/username
+                // in scope); log the actionable, operator-facing event here where
+                // they're available. `map_finalize_error` still separately logs the
+                // raw ironrdp error at `debug` for deep diagnosis -
+                // this ERROR line is the "what happened, to whom" summary.
+                if matches!(e.kind(), ConnectorErrorKind::Credssp(_)) {
+                    tracing::error!(
+                        host = %cfg.host,
+                        username = %auth.username,
+                        "rdp: CredSSP/NTLM auth rejected"
+                    );
+                }
+                map_finalize_error(e)
+            })?,
         Err(_elapsed) => {
             tracing::warn!(
                 host = %cfg.host,
@@ -1511,7 +1531,18 @@ async fn drive_inner(
         "rdp: connected (active stage)"
     );
 
-    let mut active_stage = ActiveStage::new(connection_result);
+    let activation_factory = connection_result.activation_factory;
+    let mut active_stage = ActiveStageBuilder {
+        static_channels: connection_result.static_channels,
+        user_channel_id: connection_result.user_channel_id,
+        io_channel_id: connection_result.io_channel_id,
+        message_channel_id: connection_result.message_channel_id,
+        share_id: connection_result.share_id,
+        compression_type: connection_result.compression_type,
+        enable_server_pointer: connection_result.enable_server_pointer,
+        pointer_software_rendering: connection_result.pointer_software_rendering,
+    }
+    .build();
     let (mut image, mut image_credit) = budgeted_decoded_image(
         desktop_size.width,
         desktop_size.height,
@@ -1523,6 +1554,7 @@ async fn drive_inner(
     active_loop(
         &mut framed,
         &mut active_stage,
+        &activation_factory,
         &mut image,
         &mut image_credit,
         &mut input_db,
@@ -1563,7 +1595,7 @@ fn verify_cert(
     let fingerprint = sha256_fingerprint(&der);
 
     // Extract subject (best-effort; use empty string on parse failure).
-    let subject = cert.tbs_certificate.subject.to_string();
+    let subject = cert.tbs_certificate().subject().to_string();
 
     // Extract server public key (needed by connect_finalize).
     let public_key = ironrdp_tls::extract_tls_server_public_key(cert)
@@ -1713,7 +1745,7 @@ enum PduOutcome {
     Terminated,
     /// The server sent [`ActiveStageOutput::DeactivateAll`]; the caller
     /// drives the Deactivation-Reactivation Sequence (`reactivate_session`).
-    Reactivate(Box<ConnectionActivationSequence>),
+    Reactivate,
 }
 
 /// Outcome of handling one [`RdpCmd`] ([`handle_rdp_cmd`]).
@@ -1727,6 +1759,7 @@ enum CmdOutcome {
 async fn active_loop<S>(
     framed: &mut TokioFramed<S>,
     active_stage: &mut ActiveStage,
+    activation_factory: &ConnectionActivationFactory,
     image: &mut DecodedImage,
     image_credit: &mut StagingCredit,
     input_db: &mut InputDatabase,
@@ -1850,14 +1883,14 @@ where
                         }
                     }
                     PduOutcome::Terminated => return Ok(()),
-                    PduOutcome::Reactivate(cas) => {
+                    PduOutcome::Reactivate => {
                         // Deactivation-Reactivation Sequence (MS-RDPBCGR
                         // §1.3.1.3). See the module doc comment +
                         // `reactivate_session`'s own doc for the full design
                         // (dual-target disambiguation, the §4 rebuild
                         // resolution, framebuffer realloc).
                         if let ReactivationOutcome::Terminated = reactivate_session(
-                            *cas,
+                            activation_factory,
                             framed,
                             active_stage,
                             image,
@@ -1976,11 +2009,11 @@ where
     use ironrdp_tokio::FramedWrite as _;
 
     let outputs = active_stage
-        .process(image, action, frame)
+        .process(image, action, frame, framed.last_read_at())
         .map_err(|e| e.to_string())?;
 
     let mut dirty = false;
-    let mut reactivate: Option<Box<ConnectionActivationSequence>> = None;
+    let mut reactivate = false;
     for output in outputs {
         cursor.process(&output);
         match output {
@@ -1998,29 +2031,47 @@ where
                 set_status(status, SessionStatus::Disconnected);
                 return Ok(PduOutcome::Terminated);
             }
-            ActiveStageOutput::DeactivateAll(cas) => {
+            ActiveStageOutput::DeactivateAll => {
                 // Matches the original code's behavior of continuing to
                 // drain the rest of this PDU's outputs (e.g. a trailing
                 // GraphicsUpdate) before acting on the reactivation.
-                reactivate = Some(cas);
+                reactivate = true;
+            }
+            ActiveStageOutput::ServerRedirection(_) => {
+                // Fail closed: ConMan never follows server-supplied redirect
+                // destinations (would bypass network target approval).
+                return Err("server redirection rejected".to_owned());
             }
             // Cursor shapes are published independently above. Position updates
-            // do not move the local pointer; other protocol events are unused.
+            // do not move the local pointer; other informational protocol events
+            // are unused.
             ActiveStageOutput::PointerDefault
             | ActiveStageOutput::PointerHidden
             | ActiveStageOutput::PointerPosition { .. }
             | ActiveStageOutput::PointerBitmap(_)
             | ActiveStageOutput::AutoDetect(_)
-            | ActiveStageOutput::MultitransportRequest(_) => {}
+            | ActiveStageOutput::MultitransportRequest(_)
+            | ActiveStageOutput::MonitorLayout(_)
+            | ActiveStageOutput::WindowingOrders(_)
+            | ActiveStageOutput::WindowSurfaceUpdates(_)
+            | ActiveStageOutput::SaveSessionInfo { .. }
+            | ActiveStageOutput::SessionId(_)
+            | ActiveStageOutput::AutoReconnectCookie(_)
+            | ActiveStageOutput::LogonErrors(_)
+            | ActiveStageOutput::AutoReconnectFailed
+            | ActiveStageOutput::KeyboardIndicators(_)
+            | ActiveStageOutput::KeyboardImeStatus(_)
+            | ActiveStageOutput::PlaySound(_)
+            | ActiveStageOutput::ServerStatus(_) => {}
         }
     }
 
-    if let Some(cas) = reactivate {
+    if reactivate {
         // Matches the original `if should_reactivate { continue; }`: skip
         // the dirty/publish/clipboard handling below for this PDU - the
         // reactivation is driven by the caller, and the next real content
         // frame is handled on its own next iteration.
-        return Ok(PduOutcome::Reactivate(cas));
+        return Ok(PduOutcome::Reactivate);
     }
 
     if dirty {
@@ -2597,7 +2648,7 @@ enum ReactivationOutcome {
 ///   neither processor stores pixel dimensions.
 #[allow(clippy::too_many_arguments)]
 async fn reactivate_session<S>(
-    cas: ConnectionActivationSequence,
+    activation_factory: &ConnectionActivationFactory,
     framed: &mut TokioFramed<S>,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
@@ -2646,15 +2697,15 @@ where
             // fallback read is not driven further here (astronomically
             // unlikely immediately after an already-ignored resize) - fall
             // through to Continue rather than recurse unboundedly.
-            PduOutcome::Continue | PduOutcome::Reactivate(_) => Ok(ReactivationOutcome::Continue),
+            PduOutcome::Continue | PduOutcome::Reactivate => Ok(ReactivationOutcome::Continue),
         };
     }
 
     // Compliant path: `first_frame` is (or leads into) the ServerDemandActive.
-    let mut cas = cas;
+    let mut cas = activation_factory.create();
     let mut buf = WriteBuf::new();
     let written = cas
-        .step(&first_frame, &mut buf)
+        .step(&first_frame, framed.last_read_at(), &mut buf)
         .map_err(|e| e.to_string())?;
     // Mirrors `ironrdp_async::framed::single_sequence_step_write` (private to
     // that crate) - `cas.step`'s first call already produced the response
@@ -2669,61 +2720,65 @@ where
 
     let deadline = std::time::Instant::now() + reactivation_timeout();
     loop {
-        if let ConnectionActivationState::Finalized {
-            desktop_size,
-            share_id,
-            io_channel_id,
-            user_channel_id,
-            enable_server_pointer,
-            pointer_software_rendering,
-        } = cas.connection_activation_state()
-        {
-            resize_diagnostics.server_finalized(
-                (
-                    u32::from(desktop_size.width),
-                    u32::from(desktop_size.height),
-                ),
-                std::time::Instant::now(),
-            );
-            resize_diagnostics.emit_if_complete();
-            // §4: in-place mutation via the existing public setters - no
-            // `ActiveStage` rebuild, `static_channels` untouched.
-            active_stage.set_share_id(share_id);
-            active_stage.set_fastpath_processor(
-                fast_path::ProcessorBuilder {
-                    io_channel_id,
-                    user_channel_id,
+        match cas.connection_activation_state() {
+            ConnectionActivationState::Redirected { .. } => {
+                // Fail closed: never follow server redirections during reactivation.
+                return Err("server redirection rejected".to_owned());
+            }
+            ConnectionActivationState::Finalized {
+                desktop_size,
+                share_id,
+                static_channel_chunk_size,
+                enable_server_pointer,
+                pointer_software_rendering,
+                ..
+            } => {
+                resize_diagnostics.server_finalized(
+                    (
+                        u32::from(desktop_size.width),
+                        u32::from(desktop_size.height),
+                    ),
+                    std::time::Instant::now(),
+                );
+                resize_diagnostics.emit_if_complete();
+                if !active_stage.reactivate(
+                    activation_factory.io_channel_id(),
+                    activation_factory.user_channel_id(),
                     share_id,
                     enable_server_pointer,
                     pointer_software_rendering,
-                    bulk_decompressor: None,
+                    static_channel_chunk_size,
+                ) {
+                    return Err(
+                        "reactivation negotiated invalid static channel chunk size".to_owned()
+                    );
                 }
-                .build(),
-            );
 
-            // §6: framebuffer realloc. A reactivation legitimately starts
-            // blank again - reuse the existing `image_has_content` guard so
-            // the first new-size frame publishes once real content arrives.
-            let (next_image, next_credit) = budgeted_decoded_image(
-                desktop_size.width,
-                desktop_size.height,
-                stream_staging,
-                framebuffer_limits,
-            )
-            .map_err(|error| {
-                set_status(status, SessionStatus::ResourceLimit);
-                error.to_string()
-            })?;
-            *image = next_image;
-            *image_credit = next_credit;
-            *image_has_content = false;
+                // §6: framebuffer realloc. A reactivation legitimately starts
+                // blank again - reuse the existing `image_has_content` guard so
+                // the first new-size frame publishes once real content arrives.
+                let (next_image, next_credit) = budgeted_decoded_image(
+                    desktop_size.width,
+                    desktop_size.height,
+                    stream_staging,
+                    framebuffer_limits,
+                )
+                .map_err(|error| {
+                    set_status(status, SessionStatus::ResourceLimit);
+                    error.to_string()
+                })?;
+                *image = next_image;
+                *image_credit = next_credit;
+                *image_has_content = false;
 
-            tracing::info!(
-                width = desktop_size.width,
-                height = desktop_size.height,
-                "rdp: reactivated at new size"
-            );
-            return Ok(ReactivationOutcome::Continue);
+                tracing::info!(
+                    width = desktop_size.width,
+                    height = desktop_size.height,
+                    "rdp: reactivated at new size"
+                );
+                return Ok(ReactivationOutcome::Continue);
+            }
+            _ => {}
         }
 
         // review: the deadline must bound the *step itself*, not
@@ -3932,15 +3987,23 @@ mod tests {
     /// `enable_tls`/`enable_credssp` don't matter here — the drift-guard
     /// test below force-sets `connector.state` directly rather than letting
     /// the connector negotiate it, so nothing else in `Config` is read.
+    #[allow(deprecated)]
     fn test_connector_config() -> Config {
         Config {
             desktop_size: DesktopSize {
                 width: 800,
                 height: 600,
             },
+            monitor_layout: None,
             desktop_scale_factor: 0,
+            desktop_physical_size: None,
+            desktop_orientation: None,
+            device_scale_factor: None,
+            monitor_extended_layout: None,
+            relative_mouse_input: false,
             enable_tls: true,
             enable_credssp: true,
+            enable_standard_rdp_security: false,
             credentials: Credentials::UsernamePassword {
                 username: "tester".to_owned(),
                 password: "hunter2".to_owned(),
@@ -3948,28 +4011,37 @@ mod tests {
             domain: None,
             client_build: 0,
             client_name: "conman-test".to_owned(),
-            keyboard_type: ironrdp_pdu::gcc::KeyboardType::IbmEnhanced,
+            keyboard_type: ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED,
             keyboard_subtype: 0,
             keyboard_functional_keys_count: 12,
             keyboard_layout: 0x0409,
+            connection_type: ironrdp_pdu::gcc::ConnectionType::Lan,
             ime_file_name: String::new(),
             bitmap: None,
             dig_product_id: String::new(),
             client_dir: String::new(),
             alternate_shell: String::new(),
             work_dir: String::new(),
+            remote_application_mode: false,
+            rail_support_level: ironrdp_pdu::rdp::capability_sets::RailSupportLevel::empty(),
             platform: ironrdp_pdu::rdp::capability_sets::MajorPlatformType::UNSPECIFIED,
             hardware_id: None,
             request_data: None,
             autologon: true,
             enable_audio_playback: false,
+            enable_audio_capture: false,
+            redirect_multiple_audio_devices: false,
+            audio_playback_mode: Some(AudioPlaybackMode::Disabled),
             performance_flags: ironrdp_pdu::rdp::client_info::PerformanceFlags::default(),
             license_cache: None,
             timezone_info: ironrdp_pdu::rdp::client_info::TimezoneInfo::default(),
+            dynamic_time_zone: None,
             compression_type: None,
             enable_server_pointer: true,
             pointer_software_rendering: false,
             multitransport_flags: None,
+            support_dyn_vc_gfx_protocol: false,
+            rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
         }
     }
 

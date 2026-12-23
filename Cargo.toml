@@ -20,7 +20,7 @@ members = [
 ]
 # Throwaway spike crates live here, standalone (own Cargo.lock), excluded from the
 # workspace so an alpha/experimental dependency never touches the real lockfile.
-exclude = ["spikes/", "vendor/ironrdp-pdu"]
+exclude = ["spikes/"]
 
 [workspace.package]
 version = "0.3.0"
@@ -47,21 +47,9 @@ lto = "thin"
 strip = true
 codegen-units = 1
 
-# The vendored IronRDP connector, async adapter, and SSPI crates keep their
-# pre-release RustCrypto versions aligned with russh. CredSSP remains enabled
-# for RDP Network Level Authentication.
-[patch.crates-io]
 # Preserve password input purpose in Slint's WebAssembly DOM input helper.
+[patch.crates-io]
 i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }
-ironrdp-connector = { path = "vendor/ironrdp-connector" }
-ironrdp-async = { path = "vendor/ironrdp-async" }
-ironrdp-pdu = { path = "vendor/ironrdp-pdu" }
 # Encode clipboard responses into caller-owned, budgeted buffers.
 ironrdp-svc = { path = "vendor/ironrdp-svc" }
 ironrdp-session = { path = "vendor/ironrdp-session" }
-# Vendor sspi 0.21.0 with its exact RustCrypto RC pins re-aligned to the
-# snapshot russh 0.61.2 uses (picky rc.24 / rsa rc.18 / ecdsa rc.18 / p256-p521
-# rc.10). Stock sspi 0.21.0 pins picky=rc.23+rsa=rc.17 and sspi 0.21.1 pins
-# picky=rc.25 (ecdsa rc.22 / p256 rc.14) — neither unifies with russh's exact
-# pins.
-sspi = { path = "vendor/sspi" }

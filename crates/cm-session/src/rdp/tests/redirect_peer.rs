@@ -89,14 +89,11 @@ fn redirect_fixture_has_valid_tls_mcs_and_server_redirect_lengths() {
     assert_eq!(&redirect[16..], expected_address);
     assert_eq!(payload[payload.len() - 1], 0, "optional pad1");
 
-    let decode_error = decode::<ShareControlHeader>(payload)
-        .expect_err("the pinned vendor ShareControl decoder intentionally rejects ServerRedirect");
+    let decoded = decode::<ShareControlHeader>(payload)
+        .expect("ironrdp-pdu 0.12 decodes ServerRedirection PDUs");
     assert!(matches!(
-        decode_error.kind(),
-        ironrdp_core::DecodeErrorKind::InvalidField {
-            field: "share_type",
-            reason: "unexpected share control PDU type"
-        }
+        decoded.share_control_pdu,
+        ShareControlPdu::ServerRedirect(_)
     ));
 }
 
@@ -228,8 +225,8 @@ async fn active_tls_redirect_fails_closed_without_second_dial() {
         )
     });
     assert!(
-        failure.contains("Session error: [connector error"),
-        "expected a protocol/connector failure after the isolated redirect, not EOF, I/O, or timeout: {failure}"
+        failure.contains("server redirection rejected"),
+        "expected an explicit fail-closed server redirection rejection, not EOF, I/O, or timeout: {failure}"
     );
     let report = timeout(PEER_STEP_TIMEOUT + Duration::from_secs(1), peer)
         .await

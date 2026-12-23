@@ -17,7 +17,21 @@ zeroize = "=1.9.2"
 
 [dev-dependencies]
 cm-session = { path = "../cm-session", features = ["engine-libghostty"] }
-russh = { version = "0.61", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time"] }
 
 [lints]

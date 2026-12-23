@@ -4,10 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use argon2::{
-    Algorithm, Argon2, Params, Version,
-    password_hash::{PasswordHasher, SaltString},
-};
+use argon2::{Algorithm, Argon2, Params, Version, password_hash::PasswordHasher};
 use conman_gateway::{
     auth::{MAX_PASSWORD_BYTES, PasswordVerifier},
     config::GatewayConfig,
@@ -90,10 +87,8 @@ fn provision_owner(path: &Path) -> Result<(), String> {
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut salt_bytes = [0u8; 16];
     getrandom::fill(&mut salt_bytes).map_err(|_| "could not create owner verifier".to_owned())?;
-    let salt = SaltString::encode_b64(&salt_bytes)
-        .map_err(|_| "could not create owner verifier".to_owned())?;
     let hash = argon2
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password_with_salt(password.as_bytes(), &salt_bytes)
         .map_err(|_| "could not create owner verifier".to_owned())?;
     password.zeroize();
     let phc = hash.to_string();

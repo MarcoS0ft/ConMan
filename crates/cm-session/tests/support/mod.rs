@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use cm_core::{CredentialError, CredentialRef, CredentialStore, Secret};
 use russh::keys::PrivateKey;
-use russh::keys::ssh_key::{HashAlg, PublicKey};
+use russh::keys::ssh_key::HashAlg;
 use russh::server::{
-    Auth, Handler, Msg, Response, RunningServerHandle, Server as ServerTrait,
-    Session as ServerSession,
+    Auth, ChannelOpenHandle, Handler, Msg, Response, RunningServerHandle, Server as ServerTrait,
+    Session as ServerSession, VerifiedPublicKey,
 };
 use russh::{ChannelId, Pty};
 use std::borrow::Cow;
@@ -184,13 +184,12 @@ impl LoopbackSshServer {
                     .expect("build tokio runtime");
                 rt.block_on(async move {
                     let listener = TcpListener::from_std(std_listener).expect("tokio listener");
-                    let config = Arc::new(russh::server::Config {
-                        keys: vec![cfg.host_key.clone()],
-                        auth_rejection_time: Duration::from_millis(10),
-                        auth_rejection_time_initial: Some(Duration::from_millis(0)),
-                        inactivity_timeout: cfg.inactivity_timeout,
-                        ..Default::default()
-                    });
+                    let mut config = russh::server::Config::default();
+                    config.keys = vec![cfg.host_key.clone()];
+                    config.auth_rejection_time = Duration::from_millis(10);
+                    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
+                    config.inactivity_timeout = cfg.inactivity_timeout;
+                    let config = Arc::new(config);
                     let mut server = TestServer { cfg };
                     let running = server.run_on_socket(config, &listener);
                     let handle = running.handle();
@@ -282,14 +281,18 @@ impl Handler for TestHandler {
         }
     }
 
-    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
         if let Some(observed) = &self.cfg.observed_publickey_usernames {
             observed
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(user.to_owned());
         }
-        let fp = key.fingerprint(HashAlg::Sha256).to_string();
+        let fp = key.public_key.fingerprint(HashAlg::Sha256).to_string();
         match &self.cfg.accept_pubkey_fingerprint {
             Some(expected) if *expected == fp => Ok(Auth::Accept),
             _ => Ok(Auth::reject()),
@@ -335,9 +338,11 @@ impl Handler for TestHandler {
     async fn channel_open_session(
         &mut self,
         _channel: russh::Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut ServerSession,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(

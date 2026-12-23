@@ -8,7 +8,7 @@ use ironrdp_graphics::rectangle_processing::Region;
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use tracing::{debug, trace};
 
-use crate::{SessionResult, custom_err};
+use crate::{SessionError, SessionErrorExt as _, SessionErrorKind, SessionResult, custom_err};
 
 const TILE_SIZE: u16 = 64;
 
@@ -200,9 +200,83 @@ impl DecodedImage {
         self.height
     }
 
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    pub(crate) fn reset_preserving_pointer(&mut self, width: u16, height: u16) -> SessionResult<()> {
+        let len = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|pixels| pixels.checked_mul(usize::from(self.pixel_format.bytes_per_pixel())))
+            .ok_or_else(|| SessionError::general("reset graphics framebuffer dimensions overflow"))?;
+        let additional = len.saturating_sub(self.data.len());
+        self.data
+            .try_reserve_exact(additional)
+            .map_err(|error| SessionError::custom("allocate reset graphics framebuffer", error))?;
+        // `clear` drops the length (keeping capacity) so the following `resize` zero-fills the
+        // whole buffer in one pass, instead of zero-filling the grown tail and then the entire
+        // buffer again.
+        self.data.clear();
+        self.data.resize(len, 0);
+        self.width = width;
+        self.height = height;
+        self.pointer_src_rect = InclusiveRectangle::empty();
+        self.pointer_draw_x = 0;
+        self.pointer_draw_y = 0;
+        self.pointer_backbuffer.clear();
+        self.pointer_visible_on_screen = true;
+
+        if self.pointer.is_some() {
+            let show_pointer = self.show_pointer;
+            self.show_pointer = true;
+            self.recalculate_pointer_geometry();
+            self.show_pointer = show_pointer;
+            if show_pointer {
+                self.apply_pointer_layer(PointerLayer::Pointer)?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// Returns `true` if the rectangle fits entirely within the image bounds.
-    fn rect_fits(&self, rect: &InclusiveRectangle) -> bool {
-        rect.right < self.width && rect.bottom < self.height
+    pub(crate) fn rect_fits(&self, rect: &InclusiveRectangle) -> bool {
+        rect.left <= rect.right
+            && rect.top <= rect.bottom
+            && rect.left < self.width
+            && rect.top < self.height
+            && rect.right < self.width
+            && rect.bottom < self.height
+    }
+
+    fn require_bitmap_data_size(
+        data: &[u8],
+        update_rectangle: &InclusiveRectangle,
+        source_width: u16,
+        bytes_per_pixel: usize,
+    ) -> SessionResult<()> {
+        let pixel_count = usize::from(source_width)
+            .checked_mul(usize::from(update_rectangle.height()))
+            .ok_or_else(|| SessionError::general("bitmap rectangle dimensions overflow"))?;
+        let expected_length = pixel_count
+            .checked_mul(bytes_per_pixel)
+            .ok_or_else(|| SessionError::general("bitmap source dimensions overflow"))?;
+
+        if data.len() != expected_length {
+            return Err(SessionError::new(
+                "ApplyBitmap",
+                SessionErrorKind::InvalidBitmapSourceLength,
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn bitmap_destination(
+        &self,
+        update_rectangle: &InclusiveRectangle,
+        width: u16,
+        height: u16,
+    ) -> Option<InclusiveRectangle> {
+        (self.rect_fits(update_rectangle) && width >= update_rectangle.width() && update_rectangle.height() == height)
+            .then_some(update_rectangle.clone())
     }
 
     fn apply_pointer_layer(&mut self, layer: PointerLayer) -> SessionResult<Option<InclusiveRectangle>> {
@@ -305,6 +379,7 @@ impl DecodedImage {
         Ok(Some(dest_rect))
     }
 
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn show_pointer(&mut self) -> SessionResult<Option<InclusiveRectangle>> {
         if !self.show_pointer {
             self.show_pointer = true;
@@ -314,6 +389,7 @@ impl DecodedImage {
         }
     }
 
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn hide_pointer(&mut self) -> SessionResult<Option<InclusiveRectangle>> {
         if self.show_pointer {
             self.show_pointer = false;
@@ -334,8 +410,6 @@ impl DecodedImage {
 
         let left_virtual = i32::from(x) - i32::from(pointer.hotspot_x);
         let top_virtual = i32::from(y) - i32::from(pointer.hotspot_y);
-        let right_virtual = left_virtual + i32::from(pointer.width) - 1;
-        let bottom_virtual = top_virtual + i32::from(pointer.height) - 1;
 
         let (left, draw_x) = if left_virtual < 0 {
             // Cut left side if required
@@ -351,30 +425,25 @@ impl DecodedImage {
             (0, y - pointer.hotspot_y)
         };
 
-        // Cut right side if required
-        let right = if right_virtual >= i32::from(self.width - 1) {
-            if draw_x + 1 >= self.width {
-                // Pointer is completely out of bounds horizontally
-                self.pointer_visible_on_screen = false;
-                return;
-            } else {
-                self.width - (draw_x + 1)
-            }
-        } else {
-            pointer.width - 1
+        let Some(visible_width) = pointer
+            .width
+            .checked_sub(left)
+            .filter(|_| draw_x < self.width)
+            .map(|width| width.min(self.width - draw_x))
+            .filter(|width| *width != 0)
+        else {
+            self.pointer_visible_on_screen = false;
+            return;
         };
-
-        // Cut bottom side if required
-        let bottom = if bottom_virtual >= i32::from(self.height - 1) {
-            if (draw_y + 1) >= self.height {
-                // Pointer is completely out of bounds vertically
-                self.pointer_visible_on_screen = false;
-                return;
-            } else {
-                self.height - (draw_y + 1)
-            }
-        } else {
-            pointer.height - 1
+        let Some(visible_height) = pointer
+            .height
+            .checked_sub(top)
+            .filter(|_| draw_y < self.height)
+            .map(|height| height.min(self.height - draw_y))
+            .filter(|height| *height != 0)
+        else {
+            self.pointer_visible_on_screen = false;
+            return;
         };
 
         self.pointer_visible_on_screen = true;
@@ -382,8 +451,8 @@ impl DecodedImage {
         let pointer_src_rect = InclusiveRectangle {
             left,
             top,
-            right,
-            bottom,
+            right: left + visible_width - 1,
+            bottom: top + visible_height - 1,
         };
 
         self.pointer_src_rect = pointer_src_rect;
@@ -391,6 +460,7 @@ impl DecodedImage {
         self.pointer_draw_y = draw_y;
     }
 
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn move_pointer(&mut self, x: u16, y: u16) -> SessionResult<Option<InclusiveRectangle>> {
         self.pointer_x = x;
         self.pointer_y = y;
@@ -411,16 +481,17 @@ impl DecodedImage {
         }
     }
 
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn update_pointer(&mut self, pointer: Arc<DecodedPointer>) -> SessionResult<Option<InclusiveRectangle>> {
-        self.show_pointer = true;
-
         // Remove old pointer from frame buffer
-        let old_rect = if self.pointer.is_some() {
+        // INVARIANT: The background layer is applied while `self.show_pointer` still reflects the previous pointer state.
+        let old_rect = if self.show_pointer {
             self.apply_pointer_layer(PointerLayer::Background)?
         } else {
             None
         };
 
+        self.show_pointer = true;
         self.pointer = Some(pointer);
         self.recalculate_pointer_geometry();
 
@@ -492,6 +563,22 @@ impl DecodedImage {
     // To apply the buffer, we need to un-apply previously drawn cursor, and then apply it again
     // in other position.
 
+    /// Lets `draw` change the framebuffer within `extent`, with the software pointer erased there.
+    ///
+    /// `draw` receives the pixel data, the width and the height.
+    /// Returns its result and the area the pointer was erased from and redrawn on, which also
+    /// needs repainting.
+    pub(crate) fn draw_with_pointer<R>(
+        &mut self,
+        extent: &InclusiveRectangle,
+        draw: impl FnOnce(&mut [u8], usize, usize) -> R,
+    ) -> SessionResult<(R, InclusiveRectangle)> {
+        let pointer_rendering_state = self.pointer_rendering_begin(extent)?;
+        let result = draw(&mut self.data, usize::from(self.width), usize::from(self.height));
+        let redrawn = self.pointer_rendering_end(pointer_rendering_state)?;
+        Ok((result, redrawn))
+    }
+
     pub(crate) fn apply_tile(
         &mut self,
         tile_output: &[u8],
@@ -552,6 +639,7 @@ impl DecodedImage {
         &mut self,
         rgb16: &[u8],
         update_rectangle: &InclusiveRectangle,
+        source_width: u16,
     ) -> SessionResult<InclusiveRectangle> {
         if !self.rect_fits(update_rectangle) {
             debug!(
@@ -564,8 +652,12 @@ impl DecodedImage {
         const SRC_COLOR_DEPTH: usize = 2;
         const DST_COLOR_DEPTH: usize = 4;
 
+        Self::require_bitmap_data_size(rgb16, update_rectangle, source_width, SRC_COLOR_DEPTH)?;
+
         let image_width = usize::from(self.width);
         let rectangle_width = usize::from(update_rectangle.width());
+        let source_width = usize::from(source_width);
+        let rectangle_height = usize::from(update_rectangle.height());
         let top = usize::from(update_rectangle.top);
         let left = usize::from(update_rectangle.left);
         let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
@@ -573,11 +665,13 @@ impl DecodedImage {
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
         rgb16
-            .chunks_exact(rectangle_width * SRC_COLOR_DEPTH)
+            .chunks_exact(source_width * SRC_COLOR_DEPTH)
             .rev()
+            .take(rectangle_height)
             .enumerate()
             .for_each(|(row_idx, row)| {
                 row.chunks_exact(SRC_COLOR_DEPTH)
+                    .take(rectangle_width)
                     .enumerate()
                     .for_each(|(col_idx, src_pixel)| {
                         let rgb16_value = u16::from_le_bytes(
@@ -605,6 +699,7 @@ impl DecodedImage {
         &mut self,
         rgb15: &[u8],
         update_rectangle: &InclusiveRectangle,
+        source_width: u16,
     ) -> SessionResult<InclusiveRectangle> {
         if !self.rect_fits(update_rectangle) {
             debug!(
@@ -617,8 +712,12 @@ impl DecodedImage {
         const SRC_COLOR_DEPTH: usize = 2;
         const DST_COLOR_DEPTH: usize = 4;
 
+        Self::require_bitmap_data_size(rgb15, update_rectangle, source_width, SRC_COLOR_DEPTH)?;
+
         let image_width = usize::from(self.width);
         let rectangle_width = usize::from(update_rectangle.width());
+        let source_width = usize::from(source_width);
+        let rectangle_height = usize::from(update_rectangle.height());
         let top = usize::from(update_rectangle.top);
         let left = usize::from(update_rectangle.left);
         let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
@@ -626,11 +725,13 @@ impl DecodedImage {
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
         rgb15
-            .chunks_exact(rectangle_width * SRC_COLOR_DEPTH)
+            .chunks_exact(source_width * SRC_COLOR_DEPTH)
             .rev()
+            .take(rectangle_height)
             .enumerate()
             .for_each(|(row_idx, row)| {
                 row.chunks_exact(SRC_COLOR_DEPTH)
+                    .take(rectangle_width)
                     .enumerate()
                     .for_each(|(col_idx, src_pixel)| {
                         let rgb15_value = u16::from_le_bytes(
@@ -660,6 +761,7 @@ impl DecodedImage {
         &mut self,
         bgr24: &[u8],
         update_rectangle: &InclusiveRectangle,
+        source_width: u16,
     ) -> SessionResult<InclusiveRectangle> {
         if !self.rect_fits(update_rectangle) {
             debug!(
@@ -672,8 +774,12 @@ impl DecodedImage {
         const SRC_COLOR_DEPTH: usize = 3;
         const DST_COLOR_DEPTH: usize = 4;
 
+        Self::require_bitmap_data_size(bgr24, update_rectangle, source_width, SRC_COLOR_DEPTH)?;
+
         let image_width = usize::from(self.width);
         let rectangle_width = usize::from(update_rectangle.width());
+        let source_width = usize::from(source_width);
+        let rectangle_height = usize::from(update_rectangle.height());
         let top = usize::from(update_rectangle.top);
         let left = usize::from(update_rectangle.left);
         let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
@@ -681,11 +787,13 @@ impl DecodedImage {
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
         bgr24
-            .chunks_exact(rectangle_width * SRC_COLOR_DEPTH)
+            .chunks_exact(source_width * SRC_COLOR_DEPTH)
             .rev()
+            .take(rectangle_height)
             .enumerate()
             .for_each(|(row_idx, row)| {
                 row.chunks_exact(SRC_COLOR_DEPTH)
+                    .take(rectangle_width)
                     .enumerate()
                     .for_each(|(col_idx, src_pixel)| {
                         let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
@@ -710,6 +818,7 @@ impl DecodedImage {
         indexed: &[u8],
         update_rectangle: &InclusiveRectangle,
         palette: &[[u8; 3]; 256],
+        source_width: u16,
     ) -> SessionResult<InclusiveRectangle> {
         if !self.rect_fits(update_rectangle) {
             debug!(
@@ -719,10 +828,15 @@ impl DecodedImage {
             return Ok(InclusiveRectangle::empty());
         }
 
+        const SRC_COLOR_DEPTH: usize = 1;
         const DST_COLOR_DEPTH: usize = 4;
+
+        Self::require_bitmap_data_size(indexed, update_rectangle, source_width, SRC_COLOR_DEPTH)?;
 
         let image_width = usize::from(self.width);
         let rectangle_width = usize::from(update_rectangle.width());
+        let source_width = usize::from(source_width);
+        let rectangle_height = usize::from(update_rectangle.height());
         let top = usize::from(update_rectangle.top);
         let left = usize::from(update_rectangle.left);
         let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
@@ -730,18 +844,22 @@ impl DecodedImage {
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
         indexed
-            .chunks_exact(rectangle_width)
+            .chunks_exact(source_width)
             .rev()
+            .take(rectangle_height)
             .enumerate()
             .for_each(|(row_idx, row)| {
-                row.iter().enumerate().for_each(|(col_idx, &index)| {
-                    let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
-                    let [r, g, b] = palette[usize::from(index)];
-                    self.data[dst_idx + ri] = r;
-                    self.data[dst_idx + gi] = g;
-                    self.data[dst_idx + bi] = b;
-                    self.data[dst_idx + ai] = 0xff;
-                })
+                row.iter()
+                    .take(rectangle_width)
+                    .enumerate()
+                    .for_each(|(col_idx, &index)| {
+                        let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
+                        let [r, g, b] = palette[usize::from(index)];
+                        self.data[dst_idx + ri] = r;
+                        self.data[dst_idx + gi] = g;
+                        self.data[dst_idx + bi] = b;
+                        self.data[dst_idx + ai] = 0xff;
+                    })
             });
 
         let update_rectangle = self.pointer_rendering_end(pointer_rendering_state)?;
@@ -777,6 +895,7 @@ impl DecodedImage {
 
         rgb24.enumerate().for_each(|(row_idx, row)| {
             row.chunks_exact(SRC_COLOR_DEPTH)
+                .take(usize::from(update_rectangle.width()))
                 .enumerate()
                 .for_each(|(col_idx, src_pixel)| {
                     let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
@@ -797,19 +916,28 @@ impl DecodedImage {
         &mut self,
         rgb24: &[u8],
         update_rectangle: &InclusiveRectangle,
+        source_width: u16,
         flip: bool,
     ) -> SessionResult<InclusiveRectangle> {
         const SRC_COLOR_DEPTH: usize = 3;
-        let rectangle_width = usize::from(update_rectangle.width());
-        let lines = rgb24.chunks_exact(rectangle_width * SRC_COLOR_DEPTH);
+        if !self.rect_fits(update_rectangle) {
+            debug!(
+                "Skipping rgb24 update {:?} outside image bounds {}x{}",
+                update_rectangle, self.width, self.height,
+            );
+            return Ok(InclusiveRectangle::empty());
+        }
+        Self::require_bitmap_data_size(rgb24, update_rectangle, source_width, SRC_COLOR_DEPTH)?;
+        let source_width = usize::from(source_width);
+        let rectangle_height = usize::from(update_rectangle.height());
+        let lines = rgb24.chunks_exact(source_width * SRC_COLOR_DEPTH);
         if flip {
-            self.apply_rgb24_iter(lines.rev(), update_rectangle)
+            self.apply_rgb24_iter(lines.rev().take(rectangle_height), update_rectangle)
         } else {
-            self.apply_rgb24_iter(lines, update_rectangle)
+            self.apply_rgb24_iter(lines.take(rectangle_height), update_rectangle)
         }
     }
 
-    #[cfg(feature = "qoi")]
     fn apply_rgba32_iter<'a, I>(
         &mut self,
         rgba32: I,
@@ -836,25 +964,42 @@ impl DecodedImage {
 
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
-        rgba32.enumerate().for_each(|(row_idx, row)| {
-            row.chunks_exact(SRC_COLOR_DEPTH)
-                .enumerate()
-                .for_each(|(col_idx, src_pixel)| {
-                    let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
-
-                    self.data[dst_idx + ri] = src_pixel[0];
-                    self.data[dst_idx + gi] = src_pixel[1];
-                    self.data[dst_idx + bi] = src_pixel[2];
-                    self.data[dst_idx + ai] = src_pixel[3];
-                })
-        });
+        // Row by row, with the channel order fixed per loop so the copy can
+        // be vectorized: a plain copy for RGBA images, a swap of R and B for
+        // BGRA images (the usual layouts), and the general reorder for others.
+        for (row_idx, row) in rgba32.enumerate() {
+            let start = ((top + row_idx) * image_width + left) * DST_COLOR_DEPTH;
+            let dst = &mut self.data[start..start + row.len()];
+            match [ri, gi, bi, ai] {
+                [0, 1, 2, 3] => dst.copy_from_slice(row),
+                [2, 1, 0, 3] => {
+                    for (dst, src) in dst
+                        .chunks_exact_mut(DST_COLOR_DEPTH)
+                        .zip(row.chunks_exact(SRC_COLOR_DEPTH))
+                    {
+                        dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+                    }
+                }
+                _ => {
+                    for (dst, src) in dst
+                        .chunks_exact_mut(DST_COLOR_DEPTH)
+                        .zip(row.chunks_exact(SRC_COLOR_DEPTH))
+                    {
+                        dst[ri] = src[0];
+                        dst[gi] = src[1];
+                        dst[bi] = src[2];
+                        dst[ai] = src[3];
+                    }
+                }
+            }
+        }
 
         let update_rectangle = self.pointer_rendering_end(pointer_rendering_state)?;
 
         Ok(update_rectangle)
     }
 
-    #[cfg(feature = "qoi")]
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn apply_rgba32(
         &mut self,
         rgba32: &[u8],
@@ -862,6 +1007,14 @@ impl DecodedImage {
         flip: bool,
     ) -> SessionResult<InclusiveRectangle> {
         const SRC_COLOR_DEPTH: usize = 4;
+        if !self.rect_fits(update_rectangle) {
+            debug!(
+                "Skipping rgba32 update {:?} outside image bounds {}x{}",
+                update_rectangle, self.width, self.height,
+            );
+            return Ok(InclusiveRectangle::empty());
+        }
+        Self::require_bitmap_data_size(rgba32, update_rectangle, update_rectangle.width(), SRC_COLOR_DEPTH)?;
         let rectangle_width = usize::from(update_rectangle.width());
         let lines = rgba32.chunks_exact(rectangle_width * SRC_COLOR_DEPTH);
         if flip {
@@ -876,6 +1029,7 @@ impl DecodedImage {
         rgb32: &[u8],
         format: PixelFormat,
         update_rectangle: &InclusiveRectangle,
+        source_width: u16,
     ) -> SessionResult<InclusiveRectangle> {
         if !self.rect_fits(update_rectangle) {
             debug!(
@@ -888,8 +1042,12 @@ impl DecodedImage {
         const SRC_COLOR_DEPTH: usize = 4;
         const DST_COLOR_DEPTH: usize = 4;
 
+        Self::require_bitmap_data_size(rgb32, update_rectangle, source_width, SRC_COLOR_DEPTH)?;
+
         let image_width = usize::from(self.width);
         let rectangle_width = usize::from(update_rectangle.width());
+        let source_width = usize::from(source_width);
+        let rectangle_height = usize::from(update_rectangle.height());
         let top = usize::from(update_rectangle.top);
         let left = usize::from(update_rectangle.left);
 
@@ -897,11 +1055,13 @@ impl DecodedImage {
 
         if format == self.pixel_format {
             rgb32
-                .chunks_exact(rectangle_width * SRC_COLOR_DEPTH)
+                .chunks_exact(source_width * SRC_COLOR_DEPTH)
                 .rev()
+                .take(rectangle_height)
                 .enumerate()
                 .for_each(|(row_idx, row)| {
                     row.chunks_exact(SRC_COLOR_DEPTH)
+                        .take(rectangle_width)
                         .enumerate()
                         .for_each(|(col_idx, src_pixel)| {
                             let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
@@ -912,11 +1072,13 @@ impl DecodedImage {
         } else {
             let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
             rgb32
-                .chunks_exact(rectangle_width * SRC_COLOR_DEPTH)
+                .chunks_exact(source_width * SRC_COLOR_DEPTH)
                 .rev()
+                .take(rectangle_height)
                 .enumerate()
                 .try_for_each(|(row_idx, row)| {
                     row.chunks_exact(SRC_COLOR_DEPTH)
+                        .take(rectangle_width)
                         .enumerate()
                         .try_for_each(|(col_idx, src_pixel)| {
                             let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
@@ -940,5 +1102,95 @@ impl DecodedImage {
         let update_rectangle = self.pointer_rendering_end(pointer_rendering_state)?;
 
         Ok(update_rectangle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pixel(image: &DecodedImage, x: usize, y: usize) -> [u8; 4] {
+        let offset = (y * usize::from(image.width()) + x) * 4;
+        image.data()[offset..offset + 4]
+            .try_into()
+            .expect("pixel has four channels")
+    }
+
+    #[test]
+    fn bgr_bitmap_crops_source_stride_and_preserves_bottom_up_orientation() {
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 4, 3);
+        let rectangle = InclusiveRectangle {
+            left: 1,
+            top: 0,
+            right: 2,
+            bottom: 1,
+        };
+
+        // The wire data is bottom-up, with two extra source columns per row.
+        let bgr = [
+            3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10, // bottom row
+            15, 14, 13, 18, 17, 16, 21, 20, 19, 24, 23, 22, // top row
+        ];
+
+        image.apply_bgr24_bitmap(&bgr, &rectangle, 4).unwrap();
+
+        assert_eq!(pixel(&image, 1, 0), [13, 14, 15, 255]);
+        assert_eq!(pixel(&image, 2, 0), [16, 17, 18, 255]);
+        assert_eq!(pixel(&image, 1, 1), [1, 2, 3, 255]);
+        assert_eq!(pixel(&image, 2, 1), [4, 5, 6, 255]);
+        assert_eq!(pixel(&image, 3, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn rgb24_bitmap_crops_source_stride_and_preserves_top_down_orientation() {
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 4, 3);
+        let rectangle = InclusiveRectangle {
+            left: 1,
+            top: 0,
+            right: 2,
+            bottom: 1,
+        };
+
+        // RDP6 decoding produces row-major RGB data, so no row flip is required.
+        let rgb = [
+            1, 2, 3, 4, 5, 6, 90, 91, 92, 93, 94, 95, // top row
+            13, 14, 15, 16, 17, 18, 96, 97, 98, 99, 100, 101, // bottom row
+        ];
+
+        image.apply_rgb24(&rgb, &rectangle, 4, false).unwrap();
+
+        assert_eq!(pixel(&image, 1, 0), [1, 2, 3, 255]);
+        assert_eq!(pixel(&image, 2, 0), [4, 5, 6, 255]);
+        assert_eq!(pixel(&image, 1, 1), [13, 14, 15, 255]);
+        assert_eq!(pixel(&image, 2, 1), [16, 17, 18, 255]);
+        assert_eq!(pixel(&image, 3, 1), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn bitmap_application_rejects_invalid_rectangles_and_source_lengths() {
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 2, 2);
+        let invalid_rectangle = InclusiveRectangle {
+            left: 2,
+            top: 0,
+            right: 1,
+            bottom: 0,
+        };
+        assert_eq!(image.bitmap_destination(&invalid_rectangle, 1, 1), None);
+        assert_eq!(
+            image.apply_rgb16_bitmap(&[], &invalid_rectangle, 1).unwrap(),
+            InclusiveRectangle::empty()
+        );
+
+        let encoded_rectangle = InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        };
+        assert_eq!(image.bitmap_destination(&encoded_rectangle, 1, 1), None);
+        assert!(
+            image.apply_rgb16_bitmap(&[0; 6], &encoded_rectangle, 1).is_err(),
+            "oversized bitmap data must not be applied"
+        );
     }
 }

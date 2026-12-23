@@ -162,8 +162,8 @@ async fn send_license_request<T: AsyncWrite + Unpin>(tls: &mut T) {
         server_random: vec![0x43; 32],
         product_info: ProductInfo {
             version: 0x0006_0000,
-            company_name: "ConMan test peer".to_owned(),
-            product_id: "RDP-REDIRECT-TEST".to_owned(),
+            company_name: "ConMan test peer".to_owned().into(),
+            product_id: "RDP-REDIRECT-TEST".to_owned().into(),
         },
         server_certificate: Some(ServerCertificate {
             issued_permanently: true,

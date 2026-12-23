@@ -501,7 +501,21 @@ struct ClientHandler {
 impl russh::client::Handler for ClientHandler {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let key = match server_public_key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => key,
+            russh::keys::PublicKeyOrCertificate::Certificate(_) => {
+                *self
+                    .rejected
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some("host key certificate rejected (unsupported)".to_owned());
+                return Ok(false);
+            }
+        };
         if self
             .known_hosts
             .verify(&self.host, self.port, key, &*self.verifier)
@@ -2330,7 +2344,10 @@ mod tests {
         struct AcceptAllHandler;
         impl russh::client::Handler for AcceptAllHandler {
             type Error = russh::Error;
-            async fn check_server_key(&mut self, _: &PublicKey) -> Result<bool, Self::Error> {
+            async fn check_server_key(
+                &mut self,
+                _: &russh::keys::PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
                 Ok(true)
             }
         }

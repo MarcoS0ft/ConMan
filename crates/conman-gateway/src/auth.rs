@@ -10,7 +10,7 @@ use std::{
 
 use argon2::{
     Algorithm, Argon2, Params, Version,
-    password_hash::{PasswordHash, PasswordVerifier as PasswordVerifierTrait},
+    password_hash::{PasswordVerifier as PasswordVerifierTrait, phc::PasswordHash},
 };
 use cm_core::application::{OpenSessionCancelReason, OpenSessionRevocationHandle};
 use tokio::sync::{Semaphore, watch};
@@ -185,11 +185,7 @@ fn validate_phc_costs(phc: &PasswordHash) -> Result<(), AuthError> {
         return Err(AuthError::VerifierUnavailable);
     }
     let salt = phc.salt.ok_or(AuthError::VerifierUnavailable)?;
-    let mut decoded_salt = [0u8; 16];
-    let decoded_salt = salt
-        .decode_b64(&mut decoded_salt)
-        .map_err(|_| AuthError::VerifierUnavailable)?;
-    if decoded_salt.len() != 16 {
+    if salt.len() != 16 {
         return Err(AuthError::VerifierUnavailable);
     }
     let hash = phc.hash.ok_or(AuthError::VerifierUnavailable)?;
@@ -1018,7 +1014,7 @@ impl TokenBucket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::password_hash::PasswordHasher;
     use cm_core::application::OpenSessionDispatchAuthority;
 
     struct TestClock(Mutex<Instant>);
@@ -1039,9 +1035,8 @@ mod tests {
     fn test_verifier() -> PasswordVerifier {
         let params = Params::new(65_536, 3, 4, Some(32)).expect("valid parameters");
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let salt = SaltString::encode_b64(b"0123456789abcdef").expect("valid salt");
         let phc = argon2
-            .hash_password(b"correct horse", &salt)
+            .hash_password_with_salt(b"correct horse", b"0123456789abcdef")
             .expect("hash password");
         PasswordVerifier::parse(&phc.to_string()).expect("strict verifier")
     }
@@ -1574,9 +1569,8 @@ mod tests {
         assert!(good.verify("correct horse"));
         let params = Params::new(65_536, 3, 4, Some(32)).expect("params");
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let salt = SaltString::encode_b64(b"0123456789abcdef").expect("valid salt");
         let phc = argon2
-            .hash_password(b"correct horse", &salt)
+            .hash_password_with_salt(b"correct horse", b"0123456789abcdef")
             .expect("hash")
             .to_string();
         let bad_cost = phc.replace("m=65536,t=3,p=4", "m=65535,t=3,p=4");
@@ -1585,9 +1579,8 @@ mod tests {
             Some(AuthError::VerifierUnavailable)
         );
 
-        let short_salt = SaltString::encode_b64(b"0123456789abcde").expect("valid short salt");
         let bad_salt = argon2
-            .hash_password(b"correct horse", &short_salt)
+            .hash_password_with_salt(b"correct horse", b"0123456789abcde")
             .expect("hash with short salt")
             .to_string();
         assert_eq!(
@@ -1599,7 +1592,7 @@ mod tests {
         let short_output_argon2 =
             Argon2::new(Algorithm::Argon2id, Version::V0x13, short_output_params);
         let bad_output = short_output_argon2
-            .hash_password(b"correct horse", &salt)
+            .hash_password_with_salt(b"correct horse", b"0123456789abcdef")
             .expect("hash with short output")
             .to_string();
         assert_eq!(

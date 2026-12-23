@@ -1,7 +1,5 @@
 #![cfg_attr(doc, doc = include_str!("../README.md"))]
-#![doc(
-    html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg"
-)]
+#![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
 
 // TODO: #![warn(missing_docs)]
 
@@ -15,13 +13,15 @@ use std::borrow::Cow;
 
 use bitflags::bitflags;
 use ironrdp_core::{
-    AsAny, DecodeResult, Encode, EncodeError, EncodeResult, OtherErr, ReadCursor, WriteBuf,
-    WriteCursor, assert_obj_safe, decode_cursor, encode_buf,
+    AsAny, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf, WriteCursor, assert_obj_safe, decode_cursor,
+    encode_buf,
 };
 use ironrdp_pdu::gcc::{ChannelDef, ChannelName, ChannelOptions};
 use ironrdp_pdu::rdp::vc::ChannelControlFlags;
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{PduResult, decode_err, mcs};
+#[cfg(feature = "rdpsec")]
+use ironrdp_rdpsec::SharedSecurity;
 
 // Re-export ironrdp_pdu crate for convenience
 #[rustfmt::skip] // Do not re-order this pub use.
@@ -38,6 +38,9 @@ pub use ironrdp_core::impl_as_any;
 
 /// The integer type representing a static virtual channel ID.
 pub type StaticChannelId = u16;
+
+/// The maximum number of optional static virtual channels negotiated in one RDP session.
+pub const MAX_STATIC_CHANNELS: usize = 31;
 
 /// SVC data to be sent to the server. See [`SvcMessage`] for more information.
 /// Usually returned by the channel-specific methods.
@@ -94,6 +97,11 @@ impl fmt::Debug for SvcMessage {
 }
 
 impl SvcMessage {
+    /// Returns the encoded PDU size without SVC channel framing headers.
+    pub fn unframed_pdu_size(&self) -> usize {
+        self.pdu.size()
+    }
+
     /// Adds additional SVC header flags to the message.
     #[must_use]
     pub fn with_flags(mut self, flags: ChannelFlags) -> Self {
@@ -133,6 +141,9 @@ pub enum CompressionCondition {
     Always,
 }
 
+/// Callback that decompresses one static-channel chunk.
+type ChunkDecompressor<'a> = dyn FnMut(&[u8], ChannelControlFlags) -> Result<Vec<u8>, &'static str> + 'a;
+
 /// A static virtual channel.
 #[derive(Debug)]
 pub struct StaticVirtualChannel {
@@ -142,18 +153,30 @@ pub struct StaticVirtualChannel {
 
 impl StaticVirtualChannel {
     pub fn new<T: SvcProcessor + 'static>(channel_processor: T) -> Self {
-        Self {
+        let mut channel = Self {
             channel_processor: Box::new(channel_processor),
             chunk_processor: ChunkProcessor::new(),
-        }
+        };
+        channel.apply_set_max_message_size(None);
+        channel
     }
 
     pub fn channel_name(&self) -> ChannelName {
         self.channel_processor.channel_name()
     }
 
+    /// Bounds this channel's messages by `max_message_size` unless its processor sets a limit of its own.
+    fn apply_set_max_message_size(&mut self, max_message_size: Option<usize>) {
+        self.chunk_processor.max_message_size = self.channel_processor.max_message_size().or(max_message_size);
+    }
+
     pub fn compression_condition(&self) -> CompressionCondition {
         self.channel_processor.compression_condition()
+    }
+
+    /// Returns the channel options sent in the GCC Client Network Data block.
+    pub fn channel_options(&self) -> ChannelOptions {
+        self.channel_processor.channel_options()
     }
 
     pub fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
@@ -163,8 +186,34 @@ impl StaticVirtualChannel {
     /// Processes a payload received on the virtual channel. Returns a vector of PDUs to be sent back
     /// to the server. If no PDUs are to be sent, an empty vector is returned.
     pub fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-        if let Some(payload) = self.dechunkify(payload).map_err(|e| decode_err!(e))? {
-            return self.channel_processor.process(&payload);
+        self.process_inner(payload, None)
+    }
+
+    /// Processes a payload, decompressing each compressed or history-resetting chunk with
+    /// `decompress` before reassembly.
+    ///
+    /// `decompress` receives the chunk's bytes and its Channel PDU Header flags, and
+    /// returns the uncompressed chunk. It is called for chunks carrying
+    /// CHANNEL_PACKET_COMPRESSED or CHANNEL_PACKET_FLUSHED.
+    pub fn process_with_decompression<F>(&mut self, payload: &[u8], mut decompress: F) -> PduResult<Vec<SvcMessage>>
+    where
+        F: FnMut(&[u8], ChannelControlFlags) -> Result<Vec<u8>, &'static str>,
+    {
+        self.process_inner(payload, Some(&mut decompress))
+    }
+
+    fn process_inner(
+        &mut self,
+        payload: &[u8],
+        decompress: Option<&mut ChunkDecompressor<'_>>,
+    ) -> PduResult<Vec<SvcMessage>> {
+        let context = self.channel_processor.message_context();
+        if let Some((context, payload)) = self
+            .chunk_processor
+            .dechunkify(context, payload, decompress)
+            .map_err(|e| decode_err!(e))?
+        {
+            return self.channel_processor.process_with_context(context, &payload);
         }
 
         Ok(Vec::new())
@@ -174,16 +223,16 @@ impl StaticVirtualChannel {
         ChunkProcessor::chunkify(messages, CHANNEL_CHUNK_LENGTH)
     }
 
+    fn chunkify_with_max_chunk_len(messages: Vec<SvcMessage>, max_chunk_len: usize) -> EncodeResult<Vec<WriteBuf>> {
+        ChunkProcessor::chunkify(messages, max_chunk_len)
+    }
+
     pub fn channel_processor_downcast_ref<T: SvcProcessor + 'static>(&self) -> Option<&T> {
         self.channel_processor.as_any().downcast_ref()
     }
 
     pub fn channel_processor_downcast_mut<T: SvcProcessor + 'static>(&mut self) -> Option<&mut T> {
         self.channel_processor.as_any_mut().downcast_mut()
-    }
-
-    fn dechunkify(&mut self, payload: &[u8]) -> DecodeResult<Option<Vec<u8>>> {
-        self.chunk_processor.dechunkify(payload)
     }
 }
 
@@ -192,11 +241,12 @@ fn encode_svc_messages(
     channel_id: u16,
     initiator_id: u16,
     client: bool,
+    max_chunk_len: usize,
 ) -> EncodeResult<Vec<u8>> {
     let mut fully_encoded_responses = WriteBuf::new(); // TODO(perf): reuse this buffer using `clear` and `filled` as appropriate
 
     // For each response PDU, chunkify it and add appropriate static channel headers.
-    let chunks = StaticVirtualChannel::chunkify(messages)?;
+    let chunks = StaticVirtualChannel::chunkify_with_max_chunk_len(messages, max_chunk_len)?;
 
     // SendData is [`McsPdu`], which is [`x224Pdu`], which is [`Encode`]. [`Encode`] for [`x224Pdu`]
     // also takes care of adding the Tpkt header, so therefore we can just call `encode_buf` on each of these and
@@ -240,7 +290,17 @@ pub fn client_encode_svc_messages(
     channel_id: u16,
     initiator_id: u16,
 ) -> EncodeResult<Vec<u8>> {
-    encode_svc_messages(messages, channel_id, initiator_id, true)
+    client_encode_svc_messages_with_max_chunk_len(messages, channel_id, initiator_id, CHANNEL_CHUNK_LENGTH)
+}
+
+/// Encodes static virtual channel messages with the negotiated maximum chunk payload length.
+pub fn client_encode_svc_messages_with_max_chunk_len(
+    messages: Vec<SvcMessage>,
+    channel_id: u16,
+    initiator_id: u16,
+    max_chunk_len: usize,
+) -> EncodeResult<Vec<u8>> {
+    encode_svc_messages(messages, channel_id, initiator_id, true, max_chunk_len)
 }
 
 /// Encodes client SVC messages into caller-owned buffers without allocating
@@ -254,25 +314,33 @@ pub fn client_encode_svc_messages_into(
     messages: Vec<SvcMessage>,
     channel_id: u16,
     initiator_id: u16,
+    max_chunk_len: usize,
     pdu_scratch: &mut Vec<u8>,
     serialized: &mut Vec<u8>,
 ) -> EncodeResult<usize> {
-    let mut max_pdu = 0usize;
-    let mut output_bound = 0usize;
+    if !(CHANNEL_CHUNK_LENGTH..=MAX_CHANNEL_CHUNK_LENGTH).contains(&max_chunk_len) {
+        return Err(ironrdp_core::invalid_field_err!(
+            "max_chunk_len",
+            "static channel chunk length is outside the permitted range"
+        ));
+    }
+
+    let mut max_pdu: usize = 0;
+    let mut output_bound: usize = 0;
     for message in &messages {
         let len = message.pdu.size();
         max_pdu = max_pdu.max(len);
-        let chunks = len.max(1).div_ceil(CHANNEL_CHUNK_LENGTH);
+        let chunks = len.max(1).div_ceil(max_chunk_len);
         output_bound = output_bound
             .checked_add(len)
             .and_then(|n| n.checked_add(chunks.checked_mul(23)?))
-            .ok_or_else(|| EncodeError::other("SVC", "framed output size overflow"))?;
+            .ok_or_else(|| ironrdp_core::other_err("SVC", "framed output size overflow"))?;
     }
     let scratch_bound = max_pdu
         .checked_add(8)
-        .ok_or_else(|| EncodeError::other("SVC", "scratch size overflow"))?;
+        .ok_or_else(|| ironrdp_core::other_err("SVC", "scratch size overflow"))?;
     if pdu_scratch.capacity() < scratch_bound || serialized.capacity() < output_bound {
-        return Err(EncodeError::other(
+        return Err(ironrdp_core::other_err(
             "SVC",
             "caller buffers are smaller than the encoded output bound",
         ));
@@ -283,21 +351,23 @@ pub fn client_encode_svc_messages_into(
     let mut output = WriteBuf::from_vec(core::mem::take(serialized));
     for message in messages {
         let pdu_len = message.pdu.size();
-        pdu_scratch.resize(pdu_len + 8, 0);
+        let scratch_len = pdu_len
+            .checked_add(8)
+            .ok_or_else(|| ironrdp_core::other_err("SVC", "scratch size overflow"))?;
+        pdu_scratch.resize(scratch_len, 0);
         let encoded = ironrdp_core::encode(message.pdu.as_ref(), &mut pdu_scratch[8..])?;
         if encoded != pdu_len {
-            return Err(EncodeError::other(
-                "SVC",
-                "inner PDU encoded length changed",
-            ));
+            return Err(ironrdp_core::other_err("SVC", "inner PDU encoded length changed"));
         }
         let total_len = pdu_len;
-        let chunks = total_len.max(1).div_ceil(CHANNEL_CHUNK_LENGTH);
+        let chunks = total_len.max(1).div_ceil(max_chunk_len);
         for chunk_index in 0..chunks {
-            let start = chunk_index * CHANNEL_CHUNK_LENGTH;
-            let end = core::cmp::min(total_len, start + CHANNEL_CHUNK_LENGTH);
+            let start = chunk_index
+                .checked_mul(max_chunk_len)
+                .ok_or_else(|| ironrdp_core::other_err("SVC", "chunk offset overflow"))?;
+            let end = core::cmp::min(total_len, start.saturating_add(max_chunk_len));
             let first = chunk_index == 0;
-            let last = chunk_index + 1 == chunks;
+            let last = chunk_index.saturating_add(1) == chunks;
             let mut flags = message.flags;
             if first {
                 flags |= ChannelFlags::FIRST;
@@ -305,23 +375,23 @@ pub fn client_encode_svc_messages_into(
             if last {
                 flags |= ChannelFlags::LAST;
             }
-            let length = u32::try_from(total_len)
-                .map_err(|_| EncodeError::other("SVC", "inner PDU exceeds channel length"))?;
+            let length: u32 = ironrdp_core::cast_int!(ChannelPduHeader::NAME, "length", total_len)?;
             let channel_header = ChannelPduHeader { length, flags };
-            pdu_scratch.copy_within(8 + start..8 + end, 8);
+            let chunk_len = end.saturating_sub(start);
+            pdu_scratch.copy_within(start.saturating_add(8)..end.saturating_add(8), 8);
             pdu_scratch[..4].copy_from_slice(&channel_header.length.to_le_bytes());
             pdu_scratch[4..8].copy_from_slice(&channel_header.flags.bits().to_le_bytes());
             let frame = X224(mcs::SendDataRequest {
                 initiator_id,
                 channel_id,
-                user_data: Cow::Borrowed(&pdu_scratch[..8 + end - start]),
+                user_data: Cow::Borrowed(&pdu_scratch[..chunk_len.saturating_add(8)]),
             });
             let next_len = output
                 .filled_len()
                 .checked_add(frame.size())
-                .ok_or_else(|| EncodeError::other("SVC", "framed output size overflow"))?;
+                .ok_or_else(|| ironrdp_core::other_err("SVC", "framed output size overflow"))?;
             if next_len > output_bound {
-                return Err(EncodeError::other(
+                return Err(ironrdp_core::other_err(
                     "SVC",
                     "framed output exceeded its reserved bound",
                 ));
@@ -346,7 +416,7 @@ pub fn server_encode_svc_messages(
     channel_id: u16,
     initiator_id: u16,
 ) -> EncodeResult<Vec<u8>> {
-    encode_svc_messages(messages, channel_id, initiator_id, false)
+    encode_svc_messages(messages, channel_id, initiator_id, false, CHANNEL_CHUNK_LENGTH)
 }
 
 /// A type that is a Static Virtual Channel
@@ -364,6 +434,39 @@ pub trait SvcProcessor: AsAny + fmt::Debug + Send {
         CompressionCondition::Never
     }
 
+    /// Defines the channel options sent in the GCC Client Network Data block.
+    ///
+    /// The default preserves the legacy compression-only configuration. Processors that need
+    /// additional static-channel options can override this method.
+    fn channel_options(&self) -> ChannelOptions {
+        match self.compression_condition() {
+            CompressionCondition::Never => ChannelOptions::empty(),
+            CompressionCondition::WhenRdpDataIsCompressed => ChannelOptions::COMPRESS_RDP,
+            CompressionCondition::Always => ChannelOptions::COMPRESS,
+        }
+    }
+
+    /// Limits inbound message bytes before static-channel fragments are retained.
+    ///
+    /// The limit excludes the channel PDU header and applies to both the advertised
+    /// plaintext length and accumulated wire bytes, including compressed messages.
+    /// It is captured when the static channel is constructed, and again when a static channel set's limit is applied.
+    /// The default preserves channels without a configured limit.
+    fn max_message_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// Identifies the current recipient of a message, or returns `None` to discard incoming data.
+    /// Any change permanently discards the in-flight message, even if the original value returns.
+    /// Discarded fragments still undergo [3.1.5.2.2.1] Reassembly of Chunked Virtual Channel Data validation.
+    /// Only an unchanged `Some` value across all fragments delivers a message, so each recipient needs a unique value.
+    /// The default keeps all messages in the same context.
+    ///
+    /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
+    fn message_context(&self) -> Option<u64> {
+        Some(0)
+    }
+
     /// Start a channel, after the connection is established and the channel is joined.
     ///
     /// Returns a list of PDUs to be sent back.
@@ -376,6 +479,15 @@ pub trait SvcProcessor: AsAny + fmt::Debug + Send {
     ///
     /// Returns a list of PDUs to be sent back.
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>>;
+
+    /// Processes a complete message in the context captured at its first fragment ([3.1.5.2.2.1]).
+    /// Processors with concurrently replaceable recipients must check the context again when delivering.
+    /// The default forwards to [`Self::process`].
+    ///
+    /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
+    fn process_with_context(&mut self, _context: u64, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        self.process(payload)
+    }
 }
 
 assert_obj_safe!(SvcProcessor);
@@ -391,15 +503,31 @@ assert_obj_safe!(SvcServerProcessor);
 /// ChunkProcessor is used to chunkify/de-chunkify static virtual channel PDUs.
 #[derive(Debug)]
 struct ChunkProcessor {
+    max_message_size: Option<usize>,
     /// Buffer for de-chunkification of clipboard PDUs. Everything bigger than ~1600 bytes is
     /// usually chunked when transferred over svc.
     chunked_pdu: Vec<u8>,
+    /// Declared total length of the current chunk sequence.
+    expected_length: Option<usize>,
+    /// Bytes accepted in the current sequence, including fragments whose payload was discarded.
+    ///
+    /// INVARIANT: This counts every fragment byte accepted since `expected_length` was set,
+    /// whether or not those bytes were retained in `chunked_pdu`.
+    received_length: usize,
+    /// Recipient captured at the first fragment, or `None` after that recipient was invalidated.
+    ///
+    /// INVARIANT: `chunked_pdu` is empty whenever this is `None`.
+    message_context: Option<u64>,
 }
 
 impl ChunkProcessor {
     fn new() -> Self {
         Self {
+            max_message_size: None,
             chunked_pdu: Vec::new(),
+            expected_length: None,
+            received_length: 0,
+            message_context: None,
         }
     }
 
@@ -407,6 +535,13 @@ impl ChunkProcessor {
     ///
     /// Each chunk is at most `max_chunk_len` bytes long (not including the Channel PDU Header).
     fn chunkify(messages: Vec<SvcMessage>, max_chunk_len: usize) -> EncodeResult<Vec<WriteBuf>> {
+        if !(CHANNEL_CHUNK_LENGTH..=MAX_CHANNEL_CHUNK_LENGTH).contains(&max_chunk_len) {
+            return Err(ironrdp_core::invalid_field_err!(
+                "max_chunk_len",
+                "static channel chunk length is outside the permitted range"
+            ));
+        }
+
         let mut results = Vec::new();
         for message in messages {
             results.extend(Self::chunkify_one(message, max_chunk_len)?);
@@ -414,35 +549,157 @@ impl ChunkProcessor {
         Ok(results)
     }
 
-    /// Dechunkify a payload received on the virtual channel.
+    /// [3.1.5.2.2.1] Reassembly of Chunked Virtual Channel Data
     ///
-    /// If the payload is not chunked, returns the payload as-is.
-    /// For chunked payloads, returns `Ok(None)` until the last chunk is received, at which point
-    /// it returns `Ok(Some(payload))`.
-    fn dechunkify(&mut self, payload: &[u8]) -> DecodeResult<Option<Vec<u8>>> {
+    /// Reassembles a message for the context captured at its first fragment.
+    /// Returns `None` until complete, or when discarding an invalidated context.
+    ///
+    /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
+    fn dechunkify(
+        &mut self,
+        context: Option<u64>,
+        payload: &[u8],
+        mut decompress: Option<&mut ChunkDecompressor<'_>>,
+    ) -> DecodeResult<Option<(u64, Vec<u8>)>> {
         let mut cursor = ReadCursor::new(payload);
-        let last = Self::process_header(&mut cursor)?;
+        let header: ironrdp_pdu::rdp::vc::ChannelPduHeader = decode_cursor(&mut cursor)?;
+        let chunk = cursor.remaining();
+        let compressed = header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED);
+        let flush = header.flags.contains(ChannelControlFlags::PACKET_FLUSHED);
+        let decompress_applied = (compressed || flush) && decompress.is_some();
+        let chunk = if decompress_applied {
+            let decompress = decompress.as_mut().expect("decompressor presence checked");
+            Cow::Owned(decompress(chunk, header.flags).map_err(|description| {
+                self.clear_sequence();
+                ironrdp_core::other_err!(description)
+            })?)
+        } else {
+            Cow::Borrowed(chunk)
+        };
+        let chunk = chunk.as_ref();
+        let expected_length = usize::try_from(header.length)
+            .map_err(|_| ironrdp_core::invalid_field_err!("length", "channel data length is too large", in: cursor))?;
+        let first = header.flags.contains(ChannelControlFlags::FLAG_FIRST);
+        let last = header.flags.contains(ChannelControlFlags::FLAG_LAST);
 
-        // Extend the chunked_pdu buffer with the payload
-        self.chunked_pdu.extend_from_slice(cursor.remaining());
-
-        // If this was an unchunked message, or the last in a series of chunks, return the payload
-        if last {
-            // Take the chunked_pdu buffer and replace it with an empty one
-            return Ok(Some(core::mem::take(&mut self.chunked_pdu)));
+        if self
+            .max_message_size
+            .is_some_and(|limit| limit < expected_length || limit < chunk.len())
+        {
+            self.clear_sequence();
+            return Err(ironrdp_core::invalid_field_err!(
+                "length",
+                "static channel message exceeds configured maximum size",
+                in: cursor
+            ));
         }
 
-        // This was an intermediate chunk, return None
-        Ok(None)
+        if !first && !last && self.expected_length.is_none() {
+            if (!compressed || decompress_applied) && chunk.len() != expected_length {
+                return Err(ironrdp_core::invalid_field_err!(
+                    "length",
+                    "unfragmented channel data does not match its declared length",
+                    in: cursor
+                ));
+            }
+
+            return Ok(context.map(|context| (context, chunk.to_vec())));
+        }
+
+        if first {
+            if self.expected_length.is_some() {
+                self.clear_sequence();
+                return Err(ironrdp_core::invalid_field_err!(
+                    "flags",
+                    "received an initial channel fragment before completing the previous sequence",
+                    in: cursor
+                ));
+            }
+
+            self.expected_length = Some(expected_length);
+            self.message_context = context;
+        } else if self.expected_length != Some(expected_length) {
+            self.clear_sequence();
+            return Err(ironrdp_core::invalid_field_err!(
+                "length",
+                "received a channel fragment without a matching initial fragment",
+                in: cursor
+            ));
+        }
+
+        let Some(received_length) = self.received_length.checked_add(chunk.len()) else {
+            self.clear_sequence();
+            return Err(ironrdp_core::invalid_field_err!(
+                "length",
+                "static channel message size overflow",
+                in: cursor
+            ));
+        };
+        if self.max_message_size.is_some_and(|limit| limit < received_length) {
+            self.clear_sequence();
+            return Err(ironrdp_core::invalid_field_err!(
+                "length",
+                "static channel message exceeds configured maximum size",
+                in: cursor
+            ));
+        }
+        if expected_length < received_length {
+            self.clear_sequence();
+            return Err(ironrdp_core::invalid_field_err!(
+                "length",
+                "channel fragment sequence exceeds its declared length",
+                in: cursor
+            ));
+        }
+
+        self.received_length = received_length;
+        if self.message_context != context {
+            self.discard_partial_message();
+        }
+        if self.message_context.is_some() {
+            self.chunked_pdu.extend_from_slice(chunk);
+        }
+
+        if !last {
+            return Ok(None);
+        }
+
+        let Some(sequence_length) = self.expected_length else {
+            return Err(ironrdp_core::invalid_field_err!(
+                "flags",
+                "received a terminal channel fragment without an initial fragment",
+                in: cursor
+            ));
+        };
+
+        if (!compressed || decompress_applied) && self.received_length != sequence_length {
+            self.clear_sequence();
+            return Err(ironrdp_core::invalid_field_err!(
+                "length",
+                "terminal channel fragment does not match its declared length",
+                in: cursor
+            ));
+        }
+
+        self.expected_length = None;
+        self.received_length = 0;
+        Ok(self
+            .message_context
+            .take()
+            .map(|context| (context, core::mem::take(&mut self.chunked_pdu))))
     }
 
-    /// Returns whether this was the last chunk based on the flags in the channel header.
-    fn process_header(payload: &mut ReadCursor<'_>) -> DecodeResult<bool> {
-        let channel_header: ironrdp_pdu::rdp::vc::ChannelPduHeader = decode_cursor(payload)?;
+    fn discard_partial_message(&mut self) {
+        // UNTESTED: Release capacity when discarding a sequence so it cannot pin reassembly memory.
+        // Check retained allocation, not just buffer length, when changing this reset.
+        self.chunked_pdu = Vec::new();
+        self.message_context = None;
+    }
 
-        Ok(channel_header
-            .flags
-            .contains(ChannelControlFlags::FLAG_LAST))
+    fn clear_sequence(&mut self) {
+        self.discard_partial_message();
+        self.expected_length = None;
+        self.received_length = 0;
     }
 
     /// Takes a single PDU and breaks it into chunks prefixed with a [`ChannelPduHeader`].
@@ -483,6 +740,11 @@ impl ChunkProcessor {
                     flags |= ChannelFlags::LAST;
                 }
 
+                // CHANNEL_FLAG_SHOW_PROTOCOL only comes from the message, which carries it when the
+                // channel was defined with CHANNEL_OPTION_SHOW_PROTOCOL, as FreeRDP does. MS-RDPBCGR
+                // 3.1.5.2.1 asks for it on every chunked PDU, but the flag also makes the server pass
+                // the Channel PDU Header to the endpoint, and Windows then drops multi-chunk RDPDR
+                // PDUs such as printer announcements with cached configuration.
                 flags |= message.flags;
 
                 ChannelPduHeader {
@@ -505,8 +767,7 @@ impl ChunkProcessor {
 
             // Otherwise, update the chunk start and end indices for the next iteration.
             chunk_start_index = chunk_end_index;
-            chunk_end_index =
-                core::cmp::min(total_len, chunk_end_index.saturating_add(max_chunk_len));
+            chunk_end_index = core::cmp::min(total_len, chunk_end_index.saturating_add(max_chunk_len));
         }
 
         Ok(chunks)
@@ -521,11 +782,7 @@ impl Default for ChunkProcessor {
 
 /// Builds the [`ChannelOptions`] bitfield to be used in the [`ChannelDef`] structure.
 pub fn make_channel_options(channel: &StaticVirtualChannel) -> ChannelOptions {
-    match channel.compression_condition() {
-        CompressionCondition::Never => ChannelOptions::empty(),
-        CompressionCondition::WhenRdpDataIsCompressed => ChannelOptions::COMPRESS_RDP,
-        CompressionCondition::Always => ChannelOptions::COMPRESS,
-    }
+    channel.channel_processor.channel_options()
 }
 
 /// Builds the [`ChannelDef`] structure containing information for this channel.
@@ -535,12 +792,22 @@ pub fn make_channel_definition(channel: &StaticVirtualChannel) -> ChannelDef {
     ChannelDef { name, options }
 }
 
-/// A set holding at most one [`StaticVirtualChannel`] for any given type
-/// implementing [`SvcProcessor`].
+/// A key identifying a static virtual channel in a [`StaticChannelSet`].
 ///
-/// To ensure uniqueness, each trait object is associated to the [`TypeId`] of it’s original type.
-/// Once joined, channels may have their ID attached using [`Self::attach_channel_id()`], effectively
-/// associating them together.
+/// Typed channels retain their historical [`TypeId`]-based identity. Runtime-defined channel
+/// instances receive a unique dynamic key, allowing multiple instances of one processor type.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum StaticChannelKey {
+    Typed(TypeId),
+    Dynamic(u64),
+}
+
+/// A set holding static virtual channels.
+///
+/// Typed processors are associated with their [`TypeId`], preserving the existing typed lookup
+/// API. Runtime-defined processor instances receive unique keys through [`Self::insert_dynamic`].
+/// Once joined, channels may have their ID attached using [`Self::attach_channel_id()`] or
+/// [`Self::attach_channel_id_by_key`], effectively associating them together.
 ///
 /// At this point, it’s possible to retrieve the trait object using either
 /// the type ID ([`Self::get_by_type_id()`]), the original type ([`Self::get_by_type()`]) or
@@ -550,9 +817,15 @@ pub fn make_channel_definition(channel: &StaticVirtualChannel) -> ChannelDef {
 /// since all [`SvcProcessor`]s are also implementing the [`AsAny`] trait.
 #[derive(Debug)]
 pub struct StaticChannelSet {
-    channels: BTreeMap<TypeId, StaticVirtualChannel>,
-    to_channel_id: BTreeMap<TypeId, StaticChannelId>,
-    to_type_id: BTreeMap<StaticChannelId, TypeId>,
+    channels: BTreeMap<StaticChannelKey, StaticVirtualChannel>,
+    to_channel_id: BTreeMap<StaticChannelKey, StaticChannelId>,
+    to_channel_key: BTreeMap<StaticChannelId, StaticChannelKey>,
+    next_dynamic_key: u64,
+    maximum_chunk_size: usize,
+    /// The message limit of a channel whose processor sets none.
+    max_message_size: Option<usize>,
+    #[cfg(feature = "rdpsec")]
+    rdp_security: Option<SharedSecurity>,
 }
 
 impl StaticChannelSet {
@@ -561,26 +834,93 @@ impl StaticChannelSet {
         Self {
             channels: BTreeMap::new(),
             to_channel_id: BTreeMap::new(),
-            to_type_id: BTreeMap::new(),
+            to_channel_key: BTreeMap::new(),
+            next_dynamic_key: 0,
+            maximum_chunk_size: CHANNEL_CHUNK_LENGTH,
+            max_message_size: None,
+            #[cfg(feature = "rdpsec")]
+            rdp_security: None,
         }
+    }
+
+    /// Carries the connection's cipher streams to the session even when no static channels were joined.
+    #[cfg(feature = "rdpsec")]
+    #[must_use]
+    pub fn with_rdp_security(mut self, security: Option<SharedSecurity>) -> Self {
+        self.rdp_security = security;
+        self
+    }
+
+    /// Transfers the negotiated cipher streams to the active session.
+    #[cfg(feature = "rdpsec")]
+    pub fn take_rdp_security(&mut self) -> Option<SharedSecurity> {
+        self.rdp_security.take()
+    }
+
+    /// Bounds the messages of each static channel whose processor sets no limit of its own, in the channels already in
+    /// this set and those inserted later.
+    /// A message over the limit, declared or received, makes [`StaticVirtualChannel::process`] fail.
+    pub fn set_max_message_size(&mut self, max_message_size: usize) {
+        self.max_message_size = Some(max_message_size);
+        for channel in self.channels.values_mut() {
+            channel.apply_set_max_message_size(self.max_message_size);
+        }
+    }
+
+    fn new_channel<T: SvcProcessor + 'static>(&self, val: T) -> StaticVirtualChannel {
+        let mut channel = StaticVirtualChannel::new(val);
+        channel.apply_set_max_message_size(self.max_message_size);
+        channel
     }
 
     /// Inserts a [`StaticVirtualChannel`] into this [`StaticChannelSet`].
     ///
-    /// If a static virtual channel of this type already exists, it is returned.
+    /// If a static virtual channel of this type already exists, it is returned. A new channel is
+    /// not inserted after reaching [`MAX_STATIC_CHANNELS`].
     pub fn insert<T: SvcProcessor + 'static>(&mut self, val: T) -> Option<StaticVirtualChannel> {
-        self.channels
-            .insert(TypeId::of::<T>(), StaticVirtualChannel::new(val))
+        let key = StaticChannelKey::Typed(TypeId::of::<T>());
+        if !self.channels.contains_key(&key) && self.len() >= MAX_STATIC_CHANNELS {
+            return None;
+        }
+
+        self.channels.insert(key, self.new_channel(val))
+    }
+
+    /// Inserts a runtime-defined static virtual channel.
+    ///
+    /// Unlike [`Self::insert`], this never replaces an existing processor of the same Rust type.
+    /// `None` indicates that the static-channel limit or dynamic key space was exhausted.
+    pub fn insert_dynamic<T: SvcProcessor + 'static>(&mut self, val: T) -> Option<StaticChannelKey> {
+        if self.len() >= MAX_STATIC_CHANNELS {
+            return None;
+        }
+
+        let next_dynamic_key = self.next_dynamic_key.checked_add(1)?;
+        let key = StaticChannelKey::Dynamic(self.next_dynamic_key);
+        self.next_dynamic_key = next_dynamic_key;
+        let replaced = self.channels.insert(key, self.new_channel(val));
+        debug_assert!(replaced.is_none());
+        Some(key)
     }
 
     /// Gets a reference to a [`StaticVirtualChannel`] by looking up its internal [`SvcProcessor`]'s [`TypeId`].
     pub fn get_by_type_id(&self, type_id: TypeId) -> Option<&StaticVirtualChannel> {
-        self.channels.get(&type_id)
+        self.channels.get(&StaticChannelKey::Typed(type_id))
     }
 
     /// Gets a mutable reference to a [`StaticVirtualChannel`] by looking up its internal [`SvcProcessor`]'s [`TypeId`].
     pub fn get_by_type_id_mut(&mut self, type_id: TypeId) -> Option<&mut StaticVirtualChannel> {
-        self.channels.get_mut(&type_id)
+        self.channels.get_mut(&StaticChannelKey::Typed(type_id))
+    }
+
+    /// Gets a reference to a static virtual channel by its key.
+    pub fn get_by_key(&self, key: StaticChannelKey) -> Option<&StaticVirtualChannel> {
+        self.channels.get(&key)
+    }
+
+    /// Gets a mutable reference to a static virtual channel by its key.
+    pub fn get_by_key_mut(&mut self, key: StaticChannelKey) -> Option<&mut StaticVirtualChannel> {
+        self.channels.get_mut(&key)
     }
 
     /// Gets a reference to a [`StaticVirtualChannel`] by looking up its internal [`SvcProcessor`]'s [`TypeId`].
@@ -589,43 +929,41 @@ impl StaticChannelSet {
     }
 
     /// Gets a mutable reference to a [`StaticVirtualChannel`] by looking up its internal [`SvcProcessor`]'s [`TypeId`].
-    pub fn get_by_type_mut<T: SvcProcessor + 'static>(
-        &mut self,
-    ) -> Option<&mut StaticVirtualChannel> {
+    pub fn get_by_type_mut<T: SvcProcessor + 'static>(&mut self) -> Option<&mut StaticVirtualChannel> {
         self.get_by_type_id_mut(TypeId::of::<T>())
     }
 
     /// Gets a reference to a [`StaticVirtualChannel`] by looking up its channel name.
-    pub fn get_by_channel_name(
-        &self,
-        name: &ChannelName,
-    ) -> Option<(TypeId, &StaticVirtualChannel)> {
-        self.iter()
+    pub fn get_by_channel_name(&self, name: &ChannelName) -> Option<(TypeId, &StaticVirtualChannel)> {
+        self.iter().find(|(_, x)| x.channel_processor.channel_name() == *name)
+    }
+
+    /// Gets a reference to a static virtual channel by name, including runtime-defined channels.
+    pub fn get_by_channel_name_key(&self, name: &ChannelName) -> Option<(StaticChannelKey, &StaticVirtualChannel)> {
+        self.iter_by_key()
             .find(|(_, x)| x.channel_processor.channel_name() == *name)
     }
 
     /// Gets a reference to a [`StaticVirtualChannel`] by looking up its channel ID.
     pub fn get_by_channel_id(&self, channel_id: StaticChannelId) -> Option<&StaticVirtualChannel> {
-        self.get_type_id_by_channel_id(channel_id)
-            .and_then(|type_id| self.get_by_type_id(type_id))
+        self.get_key_by_channel_id(channel_id)
+            .and_then(|key| self.get_by_key(key))
     }
 
     /// Gets a mutable reference to a [`StaticVirtualChannel`] by looking up its channel ID.
-    pub fn get_by_channel_id_mut(
-        &mut self,
-        channel_id: StaticChannelId,
-    ) -> Option<&mut StaticVirtualChannel> {
-        self.get_type_id_by_channel_id(channel_id)
-            .and_then(|type_id| self.get_by_type_id_mut(type_id))
+    pub fn get_by_channel_id_mut(&mut self, channel_id: StaticChannelId) -> Option<&mut StaticVirtualChannel> {
+        self.get_key_by_channel_id(channel_id)
+            .and_then(|key| self.get_by_key_mut(key))
     }
 
     /// Removes a [`StaticVirtualChannel`] from this [`StaticChannelSet`].
     ///
     /// If a static virtual channel of this type existed, it will be returned.
     pub fn remove_by_type_id(&mut self, type_id: TypeId) -> Option<StaticVirtualChannel> {
-        let svc = self.channels.remove(&type_id);
-        if let Some(channel_id) = self.to_channel_id.remove(&type_id) {
-            self.to_type_id.remove(&channel_id);
+        let key = StaticChannelKey::Typed(type_id);
+        let svc = self.channels.remove(&key);
+        if let Some(channel_id) = self.to_channel_id.remove(&key) {
+            self.to_channel_key.remove(&channel_id);
         }
         svc
     }
@@ -641,18 +979,39 @@ impl StaticChannelSet {
     /// Attaches a channel ID to a static virtual channel.
     ///
     /// If a channel ID was already attached, it will be returned.
-    pub fn attach_channel_id(
+    pub fn attach_channel_id(&mut self, type_id: TypeId, channel_id: StaticChannelId) -> Option<StaticChannelId> {
+        self.attach_channel_id_by_key(StaticChannelKey::Typed(type_id), channel_id)
+    }
+
+    /// Attaches a channel ID to a static virtual channel identified by its key.
+    ///
+    /// If a channel ID was already attached, it will be returned.
+    pub fn attach_channel_id_by_key(
         &mut self,
-        type_id: TypeId,
+        key: StaticChannelKey,
         channel_id: StaticChannelId,
     ) -> Option<StaticChannelId> {
-        self.to_type_id.insert(channel_id, type_id);
-        self.to_channel_id.insert(type_id, channel_id)
+        if !self.channels.contains_key(&key) {
+            return None;
+        }
+
+        let previous_channel_id = self.to_channel_id.insert(key, channel_id);
+        if let Some(previous_channel_id) = previous_channel_id.filter(|previous| *previous != channel_id) {
+            self.to_channel_key.remove(&previous_channel_id);
+        }
+        if let Some(previous_key) = self
+            .to_channel_key
+            .insert(channel_id, key)
+            .filter(|previous| *previous != key)
+        {
+            self.to_channel_id.remove(&previous_key);
+        }
+        previous_channel_id
     }
 
     /// Gets the attached channel ID for a given static virtual channel.
     pub fn get_channel_id_by_type_id(&self, type_id: TypeId) -> Option<StaticChannelId> {
-        self.to_channel_id.get(&type_id).copied()
+        self.to_channel_id.get(&StaticChannelKey::Typed(type_id)).copied()
     }
 
     /// Gets the attached channel ID for a given static virtual channel.
@@ -662,13 +1021,28 @@ impl StaticChannelSet {
 
     /// Gets the [`TypeId`] of the static virtual channel associated to this channel ID.
     pub fn get_type_id_by_channel_id(&self, channel_id: StaticChannelId) -> Option<TypeId> {
-        self.to_type_id.get(&channel_id).copied()
+        match self.get_key_by_channel_id(channel_id)? {
+            StaticChannelKey::Typed(type_id) => Some(type_id),
+            StaticChannelKey::Dynamic(_) => None,
+        }
+    }
+
+    /// Gets the key of the static virtual channel associated to this channel ID.
+    pub fn get_key_by_channel_id(&self, channel_id: StaticChannelId) -> Option<StaticChannelKey> {
+        self.to_channel_key.get(&channel_id).copied()
+    }
+
+    /// Gets the attached channel ID for a channel name.
+    pub fn get_channel_id_by_channel_name(&self, name: &ChannelName) -> Option<StaticChannelId> {
+        self.get_by_channel_name_key(name)
+            .and_then(|(key, _)| self.to_channel_id.get(&key).copied())
     }
 
     /// Detaches the channel ID associated to a given static virtual channel.
     pub fn detach_channel_id(&mut self, type_id: TypeId) -> Option<StaticChannelId> {
-        if let Some(channel_id) = self.to_channel_id.remove(&type_id) {
-            self.to_type_id.remove(&channel_id);
+        let key = StaticChannelKey::Typed(type_id);
+        if let Some(channel_id) = self.to_channel_id.remove(&key) {
+            self.to_channel_key.remove(&channel_id);
             Some(channel_id)
         } else {
             None
@@ -677,17 +1051,36 @@ impl StaticChannelSet {
 
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (TypeId, &StaticVirtualChannel)> {
-        self.channels.iter().map(|(type_id, svc)| (*type_id, svc))
+        self.channels.iter().filter_map(|(key, svc)| match key {
+            StaticChannelKey::Typed(type_id) => Some((*type_id, svc)),
+            StaticChannelKey::Dynamic(_) => None,
+        })
+    }
+
+    /// Iterates over all static virtual channels, including runtime-defined channels.
+    #[inline]
+    pub fn iter_by_key(&self) -> impl Iterator<Item = (StaticChannelKey, &StaticVirtualChannel)> {
+        self.channels.iter().map(|(key, svc)| (*key, svc))
     }
 
     #[inline]
-    pub fn iter_mut(
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (TypeId, &mut StaticVirtualChannel, Option<StaticChannelId>)> {
+        let to_channel_id = self.to_channel_id.clone();
+        self.channels.iter_mut().filter_map(move |(key, svc)| match key {
+            StaticChannelKey::Typed(type_id) => Some((*type_id, svc, to_channel_id.get(key).copied())),
+            StaticChannelKey::Dynamic(_) => None,
+        })
+    }
+
+    /// Mutably iterates over all static virtual channels, including runtime-defined channels.
+    #[inline]
+    pub fn iter_by_key_mut(
         &mut self,
-    ) -> impl Iterator<Item = (TypeId, &mut StaticVirtualChannel, Option<StaticChannelId>)> {
+    ) -> impl Iterator<Item = (StaticChannelKey, &mut StaticVirtualChannel, Option<StaticChannelId>)> {
         let to_channel_id = self.to_channel_id.clone();
         self.channels
             .iter_mut()
-            .map(move |(type_id, svc)| (*type_id, svc, to_channel_id.get(type_id).copied()))
+            .map(move |(key, svc)| (*key, svc, to_channel_id.get(key).copied()))
     }
 
     #[inline]
@@ -695,8 +1088,46 @@ impl StaticChannelSet {
         self.channels.values()
     }
 
+    /// Returns the number of registered static virtual channels.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.channels.len()
+    }
+
+    /// Returns true if no static virtual channels are registered.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.channels.is_empty()
+    }
+
+    /// Returns the maximum payload length of an outgoing static virtual channel chunk.
+    pub fn maximum_chunk_size(&self) -> usize {
+        self.maximum_chunk_size
+    }
+
+    /// Sets the negotiated maximum payload length of an outgoing static virtual channel chunk.
+    ///
+    /// Returns `false` when the value is outside the MS-RDPBCGR permitted range.
+    pub fn set_maximum_chunk_size(&mut self, maximum_chunk_size: usize) -> bool {
+        if !(CHANNEL_CHUNK_LENGTH..=MAX_CHANNEL_CHUNK_LENGTH).contains(&maximum_chunk_size) {
+            return false;
+        }
+
+        self.maximum_chunk_size = maximum_chunk_size;
+        true
+    }
+
     #[inline]
     pub fn type_ids(&self) -> impl Iterator<Item = TypeId> + '_ {
+        self.channels.keys().filter_map(|key| match key {
+            StaticChannelKey::Typed(type_id) => Some(*type_id),
+            StaticChannelKey::Dynamic(_) => None,
+        })
+    }
+
+    /// Iterates over all static channel keys in channel-negotiation order.
+    #[inline]
+    pub fn keys(&self) -> impl Iterator<Item = StaticChannelKey> + '_ {
         self.channels.keys().copied()
     }
 
@@ -709,7 +1140,7 @@ impl StaticChannelSet {
     pub fn clear(&mut self) {
         self.channels.clear();
         self.to_channel_id.clear();
-        self.to_type_id.clear();
+        self.to_channel_key.clear();
     }
 }
 
@@ -729,6 +1160,10 @@ impl Default for StaticChannelSet {
 /// - <https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/6c074267-1b32-4ceb-9496-2eb941a23e6b>
 /// - <https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8593178-80c0-4b80-876c-cb77e62cecfc>
 pub const CHANNEL_CHUNK_LENGTH: usize = 1600;
+/// The largest value permitted by the server Virtual Channel Capability Set `VCChunkSize` field.
+///
+/// [MS-RDPBCGR 2.2.7.1.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/67f33e1c-450b-4b28-8092-7b33b2d0fa2c
+pub const MAX_CHANNEL_CHUNK_LENGTH: usize = 16_256;
 
 bitflags! {
     /// Channel control flags, as specified in [section 2.2.6.1.1 of MS-RDPBCGR].
@@ -799,7 +1234,7 @@ impl Encode for ChannelPduHeader {
 }
 
 #[cfg(test)]
-mod caller_buffer_tests {
+mod tests {
     use super::*;
 
     struct TestPayload(Vec<u8>);
@@ -821,18 +1256,20 @@ mod caller_buffer_tests {
 
     impl SvcEncode for TestPayload {}
 
-    fn verify_parity(payload_len: usize) {
+    fn verify_parity(payload_len: usize, max_chunk_len: usize) {
         let messages = vec![SvcMessage::from(TestPayload(vec![0x5a; payload_len]))];
-        let expected = client_encode_svc_messages(messages, 1004, 1001).unwrap();
+        let expected =
+            client_encode_svc_messages_with_max_chunk_len(messages, 1004, 1001, max_chunk_len)
+                .unwrap();
         let mut scratch = Vec::with_capacity(payload_len + 8);
-        let mut output = Vec::with_capacity(
-            payload_len + 23 * payload_len.max(1).div_ceil(CHANNEL_CHUNK_LENGTH),
-        );
+        let mut output =
+            Vec::with_capacity(payload_len + 23 * payload_len.max(1).div_ceil(max_chunk_len));
         let output_capacity = output.capacity();
         let written = client_encode_svc_messages_into(
             vec![SvcMessage::from(TestPayload(vec![0x5a; payload_len]))],
             1004,
             1001,
+            max_chunk_len,
             &mut scratch,
             &mut output,
         )
@@ -848,24 +1285,44 @@ mod caller_buffer_tests {
 
     #[test]
     fn caller_buffers_match_legacy_framing_through_chunk_boundaries_and_max_text() {
-        for length in [0, 1, 1599, 1600, 1601, 2 * 1024 * 1024 + 10] {
-            verify_parity(length);
+        for max_chunk_len in [CHANNEL_CHUNK_LENGTH, 4096, MAX_CHANNEL_CHUNK_LENGTH] {
+            for length in [
+                0,
+                1,
+                max_chunk_len - 1,
+                max_chunk_len,
+                max_chunk_len + 1,
+                2 * 1024 * 1024 + 10,
+            ] {
+                verify_parity(length, max_chunk_len);
+            }
         }
     }
 
     #[test]
-    fn caller_buffers_reject_short_storage_before_encoding() {
+    fn caller_buffers_reject_short_storage_and_bad_chunk_len_before_encoding() {
         let mut scratch = Vec::with_capacity(8);
         let mut output = Vec::with_capacity(32);
         let result = client_encode_svc_messages_into(
             vec![SvcMessage::from(TestPayload(vec![1; 16]))],
             1004,
             1001,
+            CHANNEL_CHUNK_LENGTH,
             &mut scratch,
             &mut output,
         );
         assert!(result.is_err());
         assert!(scratch.is_empty());
         assert!(output.is_empty());
+
+        let bad_chunk = client_encode_svc_messages_into(
+            vec![SvcMessage::from(TestPayload(vec![1; 16]))],
+            1004,
+            1001,
+            CHANNEL_CHUNK_LENGTH - 1,
+            &mut scratch,
+            &mut output,
+        );
+        assert!(bad_chunk.is_err());
     }
 }
