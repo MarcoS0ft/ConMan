@@ -23,11 +23,11 @@ csv = "1"
 hmac = "0.13.0"
 pbkdf2 = "0.13.0"
 # XML pull-parser for mRemoteNG's `confCons.xml` — attribute reads on
-# `<Node>` elements. Version matched to the workspace's existing resolution.
-quick-xml = "0.39.4"
+# `<Node>` elements.
+quick-xml = "0.43"
 # rusqlite with bundled SQLite.
 # "bundled" links the SQLite amalgamation; no system SQLite dependency.
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # serde is already a workspace dep (via cm-core); made direct here so
 # json_io can use the derive macros on its own public types.
 serde = { version = "1", features = ["derive"] }

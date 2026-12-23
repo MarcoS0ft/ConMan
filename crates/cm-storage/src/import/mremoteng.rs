@@ -81,8 +81,8 @@ use cm_core::{
     Connection, ConnectionId, ConnectionKind, ConnectionSettings, CredentialPurpose,
     CredentialSource, Group, GroupId, RdpSettings, SshAuthMethod, SshSettings, TelnetSettings,
 };
-use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 
 use crate::json_io::{self, ExportEnvelope, ExportedConnectionSecret, ImportExportError};
 
@@ -246,11 +246,11 @@ fn parse_xml_tree(
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                if is_local_name(&e, b"Connections") {
+                if is_local_name(&e, "Connections") {
                     if root_attrs.is_none() {
                         root_attrs = Some(collect_attrs(&e)?);
                     }
-                } else if is_local_name(&e, b"Node") {
+                } else if is_local_name(&e, "Node") {
                     stack.push(XmlNode {
                         attrs: collect_attrs(&e)?,
                         children: Vec::new(),
@@ -258,11 +258,11 @@ fn parse_xml_tree(
                 }
             }
             Ok(Event::Empty(e)) => {
-                if is_local_name(&e, b"Connections") {
+                if is_local_name(&e, "Connections") {
                     if root_attrs.is_none() {
                         root_attrs = Some(collect_attrs(&e)?);
                     }
-                } else if is_local_name(&e, b"Node") {
+                } else if is_local_name(&e, "Node") {
                     let node = XmlNode {
                         attrs: collect_attrs(&e)?,
                         children: Vec::new(),
@@ -271,7 +271,7 @@ fn parse_xml_tree(
                 }
             }
             Ok(Event::End(e)) => {
-                if e.local_name().as_ref() == b"Node" {
+                if e.local_name().as_ref() == "Node" {
                     let node = stack.pop().ok_or_else(|| {
                         ImportExportError::Malformed(
                             "mremoteng: unbalanced closing </Node> tag".into(),
@@ -303,7 +303,7 @@ fn attach(stack: &mut [XmlNode], roots: &mut Vec<XmlNode>, node: XmlNode) {
     }
 }
 
-fn is_local_name(e: &BytesStart<'_>, name: &[u8]) -> bool {
+fn is_local_name(e: &BytesStart<'_>, name: &str) -> bool {
     e.local_name().as_ref() == name
 }
 
@@ -313,9 +313,9 @@ fn collect_attrs(e: &BytesStart<'_>) -> Result<HashMap<String, String>, ImportEx
         let attr = attr.map_err(|err| {
             ImportExportError::Malformed(format!("mremoteng: attribute parse error: {err}"))
         })?;
-        let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+        let key = attr.key.as_ref().to_owned();
         let value = attr
-            .unescape_value()
+            .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|err| {
                 ImportExportError::Malformed(format!("mremoteng: attribute value error: {err}"))
             })?
