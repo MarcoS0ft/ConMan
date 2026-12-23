@@ -59,7 +59,7 @@ export component CommandPalette inherits Rectangle {
     changed open => {
         if (root.open) {
             root.selected-index = 0;
-            results.viewport-y = 0px;
+            results.content-y = 0px;
             input.focus();
         }
     }
@@ -67,7 +67,7 @@ export component CommandPalette inherits Rectangle {
     changed open-revision => {
         if (root.open) {
             root.selected-index = 0;
-            results.viewport-y = 0px;
+            results.content-y = 0px;
             input.focus();
         }
     }
@@ -168,7 +168,7 @@ export component CommandPalette inherits Rectangle {
         results := ScrollView {
             height: 300px;
             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-            viewport-width: self.visible-width;
+            content-width: self.visible-width;
             accessible-role: list;
             accessible-orientation: Orientation.vertical;
             accessible-item-count: root.actions.length;
@@ -177,31 +177,31 @@ export component CommandPalette inherits Rectangle {
                 for act[idx] in actions: palette-item := VerticalLayout {
                     width: parent.width;
                     property <bool> is-selected: idx == root.selected-index;
-                    callback ensure-visible();
+                    callback scroll-into-view();
                     // Selection changes and model reconstruction both use the
                     // row's actual geometry; group headers make an index-only
                     // scroll calculation needlessly brittle.
-                    ensure-visible => {
+                    scroll-into-view => {
                         if self.is-selected && self.height > 0px && results.visible-height > 0px {
-                            if self.y + results.viewport-y < 0px {
-                                results.viewport-y = -self.y;
-                            } else if self.y + self.height + results.viewport-y > results.visible-height {
-                                results.viewport-y = results.visible-height - self.y - self.height;
+                            if self.y + results.content-y < 0px {
+                                results.content-y = -self.y;
+                            } else if self.y + self.height + results.content-y > results.visible-height {
+                                results.content-y = results.visible-height - self.y - self.height;
                             }
                         }
                     }
-                    init => { self.ensure-visible(); }
-                    changed is-selected => { self.ensure-visible(); }
-                    changed y => { self.ensure-visible(); }
-                    changed height => { self.ensure-visible(); }
+                    init => { self.scroll-into-view(); }
+                    changed is-selected => { self.scroll-into-view(); }
+                    changed y => { self.scroll-into-view(); }
+                    changed height => { self.scroll-into-view(); }
 
                 // Keep the header slot in layout so suppressing an orphan does
                 // not move the action row and create a visibility feedback loop.
                 if act.first-in-group : group-header-slot := Rectangle {
                     height: 16px;
-                    if palette-item.y + action-row.y + action-row.height + results.viewport-y
+                    if palette-item.y + action-row.y + action-row.height + results.content-y
                             <= results.visible-height
-                        && palette-item.y + action-row.y + results.viewport-y >= 0px
+                        && palette-item.y + action-row.y + results.content-y >= 0px
                     : group-label := Text {
                         text: act.category;
                         color: Theme.color-text-disabled;
