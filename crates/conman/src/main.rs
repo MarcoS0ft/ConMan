@@ -259,9 +259,9 @@ fn main() -> ExitCode {
     let renderer_resolve_elapsed = renderer_resolve_started.elapsed();
 
     // This is the same environment-safe window as the renderer decision above —
-    // if agent-mode is enabled, this sets `SLINT_MCP_PORT` via `unsafe
-    // std::env::set_var` before the Slint backend (which reads it) ever
-    // initializes. See `agent_mode::prepare`'s doc comment.
+    // if agent-mode is enabled, this sets `SLINT_MCP_HOST` (`127.0.0.1`) and
+    // `SLINT_MCP_PORT` via `unsafe std::env::set_var` before the Slint backend
+    // (which reads them) ever initializes. See `agent_mode::prepare`'s doc comment.
     #[cfg(feature = "agent-mode")]
     let agent_mode_prepared = agent_mode::prepare(config_store.as_ref());
 
@@ -405,6 +405,23 @@ fn main() -> ExitCode {
             );
         }
     };
+    // On Windows, when the probe already confirmed hardware acceleration (or
+    // loaded it from cache) and the user did not override `SLINT_BACKEND`,
+    // require desktop OpenGL so Slint 1.19's FemtoVG backend skips its
+    // redundant throwaway 1x1 `SlintOpenGLProbe` window/context on every launch.
+    // Must run after `agent_mode::prepare` so `SLINT_MCP_HOST`/`SLINT_MCP_PORT`
+    // are already set when `select()` initializes testing backends.
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("SLINT_BACKEND").is_none()
+        && matches!(
+            renderer_decision,
+            render_backend::RendererDecision::Accelerated
+                | render_backend::RendererDecision::Cached(cm_core::RendererBackend::Accelerated)
+        )
+    {
+        let _ = slint::BackendSelector::new().require_opengl().select();
+    }
+
     match cm_ui::run(config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => present_fatal(

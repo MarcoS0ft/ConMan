@@ -673,17 +673,17 @@ slint::slint! {
 
 /// Pure decision helper for [`run_probe_child`]'s exit status.
 ///
-/// Returns [`ExitCode::SUCCESS`] only when the event loop exited cleanly, no
-/// software GL rasterizer was detected, and — whenever a rendering notifier was
-/// installed — `RenderingState::RenderingSetup` was actually observed before
-/// the fallback timer expired.
+/// Returns [`ExitCode::SUCCESS`] only when the event loop exited cleanly, a
+/// rendering notifier was installed (proving the backend is not a silent
+/// software fallback), `RenderingState::RenderingSetup` was observed before
+/// `PROBE_SETUP_TIMEOUT` expired, and no software GL rasterizer was detected.
 fn probe_child_exit_code(
     run_ok: bool,
     notifier_installed: bool,
     setup_observed: bool,
     rejected: bool,
 ) -> ExitCode {
-    if run_ok && (!notifier_installed || setup_observed) && !rejected {
+    if run_ok && notifier_installed && setup_observed && !rejected {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -696,6 +696,15 @@ fn probe_child_exit_code(
 /// answer "does a real hardware-accelerated renderer come up here?" via its
 /// exit status.
 pub(crate) fn run_probe_child() -> ExitCode {
+    // On Windows, Slint 1.19's FemtoVG backend runs `glprobe::opengl_2_available()`
+    // unless `require_opengl()` is requested; requiring desktop OpenGL skips the
+    // throwaway 1x1 `SlintOpenGLProbe` window/context and fails cleanly instead of
+    // silently falling back to the software renderer.
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("SLINT_BACKEND").is_none() {
+        let _ = slint::BackendSelector::new().require_opengl().select();
+    }
+
     let Ok(window) = ProbeWindow::new() else {
         return ExitCode::FAILURE;
     };
@@ -1623,7 +1632,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_child_exit_code_requires_rendering_setup_when_notifier_is_installed() {
+    fn probe_child_exit_code_requires_notifier_and_rendering_setup() {
         let success_dbg = format!("{:?}", ExitCode::SUCCESS);
         let failure_dbg = format!("{:?}", ExitCode::FAILURE);
         assert_ne!(success_dbg, failure_dbg);
@@ -1639,7 +1648,7 @@ mod tests {
                             rejected,
                         );
                         let expected_success =
-                            run_ok && (!notifier_installed || setup_observed) && !rejected;
+                            run_ok && notifier_installed && setup_observed && !rejected;
                         let expected_dbg = if expected_success {
                             &success_dbg
                         } else {
@@ -1656,6 +1665,13 @@ mod tests {
             }
         }
 
+        // Explicitly verify the silent software-fallback case (Slint 1.19 glprobe
+        // failing inside `create_window_adapter()`): `set_rendering_notifier` returns
+        // `Err(Unsupported)`, so `notifier_installed == false` must return FAILURE.
+        assert_eq!(
+            format!("{:?}", probe_child_exit_code(true, false, false, false)),
+            failure_dbg
+        );
         // Explicitly verify the Linux portal-delay race case:
         // notifier installed, timer expired before RenderingSetup ran, not rejected -> FAILURE.
         assert_eq!(

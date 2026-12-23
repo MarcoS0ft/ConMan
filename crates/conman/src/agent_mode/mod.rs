@@ -74,7 +74,7 @@ pub(crate) struct AgentModeHandle {
 /// see the module doc.
 ///
 /// # Safety / ordering invariant
-/// Setting `SLINT_MCP_PORT` uses `std::env::set_var`, which is `unsafe`
+/// Setting `SLINT_MCP_HOST` and `SLINT_MCP_PORT` uses `std::env::set_var`, which is `unsafe`
 /// because it races with any other thread reading the environment. This
 /// function is only ever called from `main`, before `logging::init`
 /// (which, in release builds, spawns a background log-appender thread) and
