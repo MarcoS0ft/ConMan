@@ -19,7 +19,7 @@ slint = { version = "=1.19.1", default-features = false, features = [
     "backend-winit",
     "renderer-femtovg",
 ] }
-wasm-bindgen = "=0.2.126"
+wasm-bindgen = "=0.2.130"
 png = { version = "=0.18.1", default-features = false }
 
 [lints]

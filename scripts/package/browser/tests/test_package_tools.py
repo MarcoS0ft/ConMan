@@ -180,7 +180,7 @@ class PackageToolTests(unittest.TestCase):
             "cargo_lock_sha256": "b" * 64,
             "rustc_verbose": "release: 1.96.0\nhost: x86_64-unknown-linux-gnu\n",
             "zig_version": "0.17.1",
-            "wasm_bindgen_version": "0.2.126",
+            "wasm_bindgen_version": "0.2.130",
             "native_target": "x86_64-unknown-linux-gnu",
             "wasm_target": "wasm32-unknown-unknown",
             "profile": "release",
