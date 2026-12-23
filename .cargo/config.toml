@@ -5,8 +5,8 @@
 # environment exports.
 
 [env]
-# `libghostty-vt-sys` builds the Ghostty VT engine from source via Zig. The
-# default Zig `Debug` build of Ghostty crashes at runtime on Windows
+# `crates/cm-session/build.rs` builds Ghostty's `libghostty-vt` from source via
+# Zig. The default Zig `Debug` build of Ghostty crashes at runtime on Windows
 # (STATUS_ACCESS_VIOLATION on first Terminal use; see
 # docs/devel/memos/P0.2-libghostty-vt-verdict.md). `ReleaseSafe` keeps Zig's
 # safety checks while avoiding that crash, and is harmless on Linux/macOS.

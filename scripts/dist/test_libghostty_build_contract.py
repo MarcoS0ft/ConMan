@@ -9,7 +9,7 @@ from pathlib import Path
 class LibghosttyBuildContractTests(unittest.TestCase):
     def test_zig_cache_layout_contract(self) -> None:
         repository = Path(__file__).resolve().parents[2]
-        build_script = repository / "vendor" / "libghostty-vt-sys" / "build.rs"
+        build_script = repository / "crates" / "cm-session" / "build.rs"
 
         with tempfile.TemporaryDirectory() as directory:
             test_binary = Path(directory) / "libghostty-build-tests"

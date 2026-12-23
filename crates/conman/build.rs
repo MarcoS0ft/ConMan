@@ -4,16 +4,16 @@
 //! place `ghostty-vt.dll` next to the produced `conman.exe` automatically, so
 //! `cargo run`/`cargo build` "just work" with no manual packaging step.
 //!
-//! Background: `libghostty-vt-sys` links the engine **statically** on Linux/macOS
-//! (`libghostty-vt.a`), so there is no runtime library to ship there — this
-//! script is a no-op on those targets. On Windows, the `-sys` 0.2.0 crate links
-//! against the DLL **import** library (`ghostty-vt.lib`), so `ghostty-vt.dll`
-//! must sit beside the exe at runtime. We copy it into the profile directory
-//! under its own name (never onto `conman.exe`).
+//! Background: `cm-session` links Ghostty's `libghostty-vt` **statically** on
+//! Linux/macOS (`libghostty-vt.a`), so there is no runtime library to ship
+//! there — this script is a no-op on those targets. On Windows, `cm-session`
+//! links against the DLL **import** library (`ghostty-vt.lib`), so
+//! `ghostty-vt.dll` must sit beside the exe at runtime. We copy it into the
+//! profile directory under its own name (never onto `conman.exe`).
 //!
-//! Ordering + discovery: `conman` declares `libghostty-vt-sys` as a
-//! build-dependency** purely so this script runs *after* the engine's native
-//! build and receives its `links` metadata. The `-sys` crate exports its install
+//! Ordering + discovery: `conman` depends directly on `cm-session` (which sets
+//! `links = "ghostty-vt"`), so this script runs *after* `cm-session`'s native
+//! build and receives its `links` metadata. `cm-session` exports its install
 //! `include` directory as `cargo:include`, surfaced here as
 //! `DEP_GHOSTTY_VT_INCLUDE`; the DLL sits in the sibling `bin/` directory. If
 //! that variable is ever absent we fall back to scanning the cargo build tree.
@@ -93,7 +93,7 @@ fn embed_windows_icon() {
         .expect("failed to compile resources/ConMan.ico into conman.exe");
 }
 
-/// Resolve the DLL from the `-sys` crate's `links` metadata: `DEP_GHOSTTY_VT_INCLUDE`
+/// Resolve the DLL from `cm-session`'s `links` metadata: `DEP_GHOSTTY_VT_INCLUDE`
 /// points at `<install>/ghostty-install/include`; the DLL is in `../bin/`.
 fn locate_dll_via_dep_metadata() -> Option<PathBuf> {
     let include = std::env::var_os("DEP_GHOSTTY_VT_INCLUDE")?;
@@ -106,7 +106,7 @@ fn locate_dll_via_dep_metadata() -> Option<PathBuf> {
     None
 }
 
-/// Fallback: scan `<build_dir>/libghostty-vt-sys-*/out/ghostty-install/bin/` for the
+/// Fallback: scan `<build_dir>/cm-session-*/out/ghostty-install/bin/` for the
 /// DLL, preferring the most recently modified one.
 fn scan_build_dir(build_dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
@@ -114,7 +114,7 @@ fn scan_build_dir(build_dir: &Path) -> Option<PathBuf> {
         if !entry
             .file_name()
             .to_string_lossy()
-            .starts_with("libghostty-vt-sys-")
+            .starts_with("cm-session-")
         {
             continue;
         }

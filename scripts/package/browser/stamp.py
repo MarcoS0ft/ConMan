@@ -21,7 +21,7 @@ PROFILE = "release"
 RUST_VERSION = "1.96.0"
 ZIG_VERSION = "0.17.1"
 WASM_BINDGEN_VERSION = "0.2.126"
-GHOSTTY_COMMIT = "fdbf9ff3a31d7531b691cb49c98fc465a1a503a0"
+GHOSTTY_COMMIT = "58deb5fb92503433c9da25047f9e7932b0ef1a2c"
 DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 GIT_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 STAMP_FIELDS = {
@@ -226,14 +226,14 @@ def check_ghostty_source(source: Path) -> None:
 
 
 def check_vendor_pin(root: Path) -> None:
-    build_script = root / "vendor/libghostty-vt-sys/build.rs"
+    build_script = root / "crates/cm-session/build.rs"
     try:
         text = build_script.read_text(encoding="utf-8")
     except OSError as exc:
-        fail(f"cannot read vendored Ghostty pin: {exc}")
+        fail(f"cannot read cm-session Ghostty pin: {exc}")
     pin = re.search(r'const\s+GHOSTTY_COMMIT:\s*&str\s*=\s*"([0-9a-f]{40})";', text)
     if not pin or pin.group(1) != GHOSTTY_COMMIT:
-        fail("vendored libghostty-vt-sys Ghostty pin differs from the frozen commit")
+        fail("cm-session Ghostty pin differs from the frozen commit")
 
 
 def query_tool(path: Path, argument: str) -> str:

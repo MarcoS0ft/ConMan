@@ -3,75 +3,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Pinned ghostty commit. Update this to pull a newer version.
+/// Pinned Ghostty vt-1.1.0 commit. Update this together with
+/// `scripts/package/browser/stamp.py` when upgrading libghostty-vt.
 const GHOSTTY_REPO: &str = "https://github.com/ghostty-org/ghostty.git";
-const GHOSTTY_COMMIT: &str = "fdbf9ff3a31d7531b691cb49c98fc465a1a503a0";
-
-#[derive(Clone, Copy)]
-enum LinkMode {
-    Dynamic,
-    Static,
-}
-
-impl LinkMode {
-    fn current() -> Self {
-        if cfg!(feature = "link-dynamic") {
-            Self::Dynamic
-        } else {
-            Self::Static
-        }
-    }
-
-    fn artifact_kind(self) -> &'static str {
-        match self {
-            Self::Dynamic => "shared library",
-            Self::Static => "static library",
-        }
-    }
-
-    fn matches_library(self, target: &str, file_name: &str) -> bool {
-        match self {
-            Self::Dynamic => {
-                if target.contains("darwin") {
-                    file_name.starts_with("libghostty-vt") && file_name.ends_with(".dylib")
-                } else if target.contains("windows") {
-                    file_name == "ghostty-vt.lib"
-                        || file_name == "ghostty-vt.dll"
-                        || file_name == "libghostty-vt.dll.lib"
-                        || file_name == "libghostty-vt.dll.a"
-                } else {
-                    file_name == "libghostty-vt.so" || file_name.starts_with("libghostty-vt.so.")
-                }
-            }
-            Self::Static => {
-                if target.contains("windows") {
-                    file_name == "ghostty-vt-static.lib"
-                } else {
-                    file_name == "libghostty-vt.a"
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "pkg-config")]
-    fn pkg_config_name(self) -> &'static str {
-        match self {
-            Self::Dynamic => "libghostty-vt",
-            Self::Static => "libghostty-vt-static",
-        }
-    }
-}
+const GHOSTTY_COMMIT: &str = "58deb5fb92503433c9da25047f9e7932b0ef1a2c";
 
 fn main() {
-    // docs.rs has no Zig toolchain. The checked-in bindings in src/bindings.rs
-    // are enough for generating documentation, so skip the entire native
-    // build when running under docs.rs.
-    if env::var("DOCS_RS").is_ok() {
-        return;
-    }
-
-    let link_mode = LinkMode::current();
-
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_ENGINE_LIBGHOSTTY");
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_SYS_OPTIMIZE");
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_SYS_CPU");
     println!("cargo:rerun-if-env-changed=GHOSTTY_SOURCE_DIR");
@@ -81,60 +19,49 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HOST");
     println!("cargo:rerun-if-env-changed=DEBUG");
     println!("cargo:rerun-if-env-changed=OPT_LEVEL");
-    println!("cargo:rerun-if-changed=crates/libghostty-vt-sys/build.rs");
+    println!("cargo:rerun-if-changed=build.rs");
 
-    // An explicit source override should stay authoritative even when the
-    // pkg-config feature is enabled, so local Ghostty checkouts remain easy to
-    // test against.
-    if env::var_os("GHOSTTY_SOURCE_DIR").is_some() {
-        build_vendored(link_mode);
+    // When `engine-libghostty` is disabled (e.g. `--no-default-features`),
+    // stay completely Zig-free.
+    if env::var_os("CARGO_FEATURE_ENGINE_LIBGHOSTTY").is_none() {
         return;
     }
 
-    // When the pkg-config feature is enabled, prefer an installed library over
-    // fetching Ghostty. libghostty is pre-1.0, so this crate intentionally does
-    // not promise compatibility with every installed C API revision.
-    #[cfg(feature = "pkg-config")]
-    if try_pkg_config(link_mode) {
+    if env::var("DOCS_RS").is_ok() {
         return;
     }
 
-    build_vendored(link_mode);
+    build_ghostty_vt();
 }
 
-/// Build libghostty-vt from source via zig. The zig build itself generates
-/// shared and static artifacts plus pkg-config files in `share/pkgconfig/`.
-fn build_vendored(link_mode: LinkMode) {
+/// Build Ghostty's `libghostty-vt` C ABI library from source via Zig 0.17.1.
+fn build_ghostty_vt() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set"));
     let target = env::var("TARGET").expect("TARGET must be set");
     let host = env::var("HOST").expect("HOST must be set");
 
-    // Locate ghostty source: env override > fetch into OUT_DIR.
     let ghostty_dir = match env::var("GHOSTTY_SOURCE_DIR") {
         Ok(dir) => {
-            let p = PathBuf::from(dir);
+            let path = PathBuf::from(dir);
             assert!(
-                p.join("build.zig").exists(),
+                path.join("build.zig").exists(),
                 "GHOSTTY_SOURCE_DIR does not contain build.zig: {}",
-                p.display()
+                path.display()
             );
-            p
+            path
         }
         Err(_) => fetch_ghostty(&out_dir),
     };
 
-    // Build libghostty-vt via zig.
     let install_prefix = out_dir.join("ghostty-install");
     let cache_root = parse_cache_root(env::var_os("LIBGHOSTTY_VT_SYS_CACHE_ROOT"));
-    let (zig_cache_dir, zig_global_cache_dir) =
-        zig_cache_dirs(&out_dir, cache_root.as_deref());
-
+    let (zig_cache_dir, zig_global_cache_dir) = zig_cache_dirs(&out_dir, cache_root.as_deref());
     let optimize = zig_optimize_mode();
 
     let mut build = Command::new("zig");
     build
         .arg("build")
-        .arg("-Demit-lib-vt")
+        .arg("-Demit-lib-vt=true")
         .arg(format!("-Doptimize={optimize}"))
         .arg("-Demit-xcframework=false")
         .arg("-Dapp-runtime=none")
@@ -142,18 +69,15 @@ fn build_vendored(link_mode: LinkMode) {
         .arg(&install_prefix)
         .arg("--cache-dir")
         .arg(&zig_cache_dir)
-        .arg("--global-cache-dir")
-        .arg(&zig_global_cache_dir)
+        .env("ZIG_GLOBAL_CACHE_DIR", &zig_global_cache_dir)
         .current_dir(&ghostty_dir);
 
     // ConMan patch: build a *portable* libghostty-vt. By default the Zig
     // library is compiled for the `x86_64_v3` baseline (AVX2/BMI2/FMA — every
     // x86-64 CPU since ~2013/Haswell) or the generic ARMv8-A `baseline` on
-    // aarch64 instead of the build host's native microarchitecture. A native
-    // build on a bleeding-edge CPU (e.g. Zen 5 or Apple M4) emits extra
-    // instructions that can crash on older x86-64/ARM64 targets. Overridable
+    // aarch64 instead of the build host's native microarchitecture. Overridable
     // via `LIBGHOSTTY_VT_SYS_CPU` (any Zig CPU model: `native`, `baseline`,
-    // `x86_64_v2`, `x86_64_v4`, …).
+    // `x86_64_v2`, `x86_64_v4`, ...).
     if let Some(cpu) = zig_cpu_model(&target) {
         build.arg(format!("-Dcpu={cpu}"));
     }
@@ -172,13 +96,11 @@ fn build_vendored(link_mode: LinkMode) {
             "GHOSTTY_ZIG_SYSTEM_DIR does not exist: {}",
             zig_system_dir.display()
         );
-        build
-            .arg("--system")
-            .arg(&zig_system_dir);
+        build.arg("--system").arg(&zig_system_dir);
     }
 
     // Only pass -Dtarget when cross-compiling. For native builds, let zig
-    // auto-detect the host (matches how ghostty's own CMakeLists.txt works).
+    // auto-detect the host (matches how Ghostty's own CMakeLists.txt works).
     if target != host {
         let zig_target = zig_target(&target);
         build.arg(format!("-Dtarget={zig_target}"));
@@ -191,51 +113,107 @@ fn build_vendored(link_mode: LinkMode) {
 
     let lib_dir = install_prefix.join("lib");
     let include_dir = install_prefix.join("include");
-    let search_dirs = library_search_dirs(&target, &install_prefix);
     warn_unused_xcframework(&lib_dir);
 
-    let has_requested_library = search_dirs.iter().any(|dir| {
-        std::fs::read_dir(dir)
-            .unwrap_or_else(|error| panic!("failed to read {}: {error}", dir.display()))
-            .any(|entry| {
-                let entry = entry.unwrap_or_else(|error| {
-                    panic!("failed to read entry from {}: {error}", dir.display())
-                });
-                let file_name = entry.file_name();
-                let Some(file_name) = file_name.to_str() else {
-                    return false;
-                };
-
-                link_mode.matches_library(&target, file_name)
-            })
-    });
-    assert!(
-        has_requested_library,
-        "expected libghostty-vt {} in one of {:?}",
-        link_mode.artifact_kind(),
-        search_dirs
-    );
     assert!(
         include_dir.join("ghostty").join("vt.h").exists(),
         "expected header at {}",
         include_dir.join("ghostty").join("vt.h").display()
     );
 
-    for dir in &search_dirs {
-        println!("cargo:rustc-link-search=native={}", dir.display());
+    if is_windows_target(&target) {
+        // Keep ConMan's existing Windows DLL import-lib linkage & staging
+        // contract: link against the DLL import library (`ghostty-vt.lib`) so
+        // `conman`'s build script and release packagers stage `ghostty-vt.dll`
+        // beside the executables.
+        let search_dirs = windows_library_search_dirs(&install_prefix);
+        let has_dll = install_prefix.join("bin").join("ghostty-vt.dll").is_file();
+        let has_import_lib = has_matching_library(&search_dirs, is_windows_import_lib);
+        assert!(
+            has_dll && has_import_lib,
+            "expected ghostty-vt.dll and Windows import library in {search_dirs:?}"
+        );
+        for dir in &search_dirs {
+            println!("cargo:rustc-link-search=native={}", dir.display());
+        }
+        println!("cargo:rustc-link-lib=dylib=ghostty-vt");
+    } else {
+        // Isolate `libghostty-vt.a` in its own search directory so Apple `ld`
+        // and `ld.lld` never accidentally pick up the sibling
+        // `libghostty-vt.dylib` / `libghostty-vt.so` emitted alongside it.
+        let static_archive = lib_dir.join("libghostty-vt.a");
+        assert!(
+            static_archive.is_file(),
+            "expected static library at {}",
+            static_archive.display()
+        );
+        let isolated_dir = stage_isolated_static_archive(&out_dir, &static_archive);
+        println!("cargo:rustc-link-search=native={}", isolated_dir.display());
+        println!("cargo:rustc-link-lib=static=ghostty-vt");
     }
-    match link_mode {
-        LinkMode::Dynamic => println!("cargo:rustc-link-lib=dylib=ghostty-vt"),
-        LinkMode::Static => println!("cargo:rustc-link-lib=static=ghostty-vt"),
-    }
+
     emit_include_metadata(&[include_dir]);
+}
+
+fn is_windows_target(target: &str) -> bool {
+    target.contains("windows")
+}
+
+fn is_windows_import_lib(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        "ghostty-vt.lib" | "libghostty-vt.dll.lib" | "libghostty-vt.dll.a"
+    )
+}
+
+fn has_matching_library(search_dirs: &[PathBuf], predicate: fn(&str) -> bool) -> bool {
+    search_dirs.iter().any(|dir| {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", dir.display()))
+            .any(|entry| {
+                let entry = entry.unwrap_or_else(|error| {
+                    panic!("failed to read entry from {}: {error}", dir.display())
+                });
+                entry.file_name().to_str().is_some_and(predicate)
+            })
+    })
+}
+
+/// Copy `libghostty-vt.a` into a clean `OUT_DIR/static-lib/` directory with no
+/// sibling shared libraries, preventing linkers (especially Apple `ld`) from
+/// preferring `.dylib`/`.so` over the static archive.
+fn stage_isolated_static_archive(out_dir: &Path, archive: &Path) -> PathBuf {
+    let static_dir = out_dir.join("static-lib");
+    if static_dir.exists() {
+        std::fs::remove_dir_all(&static_dir).unwrap_or_else(|error| {
+            panic!(
+                "failed to clean isolated static library dir {}: {error}",
+                static_dir.display()
+            )
+        });
+    }
+    std::fs::create_dir_all(&static_dir).unwrap_or_else(|error| {
+        panic!(
+            "failed to create isolated static library dir {}: {error}",
+            static_dir.display()
+        )
+    });
+    let dest = static_dir.join("libghostty-vt.a");
+    std::fs::copy(archive, &dest).unwrap_or_else(|error| {
+        panic!(
+            "failed to copy {} to {}: {error}",
+            archive.display(),
+            dest.display()
+        )
+    });
+    static_dir
 }
 
 fn warn_unused_xcframework(lib_dir: &Path) {
     let xcframework = lib_dir.join("ghostty-vt.xcframework");
     if xcframework.exists() {
         println!(
-            "cargo:warning=unused libghostty-vt XCFramework emitted at {}; Cargo links the dylib or archive directly",
+            "cargo:warning=unused libghostty-vt XCFramework emitted at {}; Cargo links the archive directly",
             xcframework.display()
         );
     }
@@ -269,69 +247,14 @@ fn zig_cache_dirs(out_dir: &Path, cache_root: Option<&Path>) -> (PathBuf, PathBu
                     )
                 });
             // Zig's global cache also contains compiled build graphs. Sharing
-            // it between Cargo's distinct libghostty builds can reuse a graph
-            // tied to the other OUT_DIR and lose dependency named paths.
+            // it between Cargo's distinct builds can reuse a graph tied to
+            // another OUT_DIR and lose dependency named paths.
             (
                 root.join("local").join(build_identity),
                 root.join("global").join(build_identity),
             )
         }
-        None => (
-            out_dir.join("zig-cache"),
-            out_dir.join("zig-global-cache"),
-        ),
-    }
-}
-
-#[cfg(feature = "pkg-config")]
-fn try_pkg_config(link_mode: LinkMode) -> bool {
-    let mut config = pkg_config::Config::new();
-    let lib = match link_mode {
-        LinkMode::Dynamic => config.probe(link_mode.pkg_config_name()),
-        LinkMode::Static => config
-            .statik(true)
-            .cargo_metadata(false)
-            .probe(link_mode.pkg_config_name()),
-    };
-    let lib = match lib {
-        Ok(lib) => lib,
-        Err(_) => return false,
-    };
-
-    if let LinkMode::Static = link_mode {
-        emit_static_pkg_config_metadata(&lib);
-    }
-    emit_include_metadata(&lib.include_paths);
-    true
-}
-
-#[cfg(feature = "pkg-config")]
-fn emit_static_pkg_config_metadata(lib: &pkg_config::Library) {
-    for path in &lib.link_paths {
-        println!("cargo:rustc-link-search=native={}", path.display());
-    }
-    for path in &lib.link_files {
-        if let Some(parent) = path.parent() {
-            println!("cargo:rustc-link-search=native={}", parent.display());
-        }
-    }
-    for path in &lib.framework_paths {
-        println!("cargo:rustc-link-search=framework={}", path.display());
-    }
-    for framework in &lib.frameworks {
-        println!("cargo:rustc-link-lib=framework={framework}");
-    }
-
-    println!("cargo:rustc-link-lib=static=ghostty-vt");
-    for library in &lib.libs {
-        if library != "ghostty-vt" {
-            println!("cargo:rustc-link-lib={library}");
-        }
-    }
-    for args in &lib.ld_args {
-        if !args.is_empty() {
-            println!("cargo:rustc-link-arg=-Wl,{}", args.join(","));
-        }
+        None => (out_dir.join("zig-cache"), out_dir.join("zig-global-cache")),
     }
 }
 
@@ -347,13 +270,10 @@ fn emit_include_metadata(include_paths: &[PathBuf]) {
 
 /// Decide which Zig `OptimizeMode` to pass to `zig build`.
 ///
-/// The `LIBGHOSTTY_VT_SYS_OPTIMIZE` environment variable overrides this unconditionally; accepted
-/// values are the four Zig `OptimizeMode` names (`Debug`, `ReleaseSafe`, `ReleaseFast`,
-/// `ReleaseSmall`).
-///
-/// Defaults to `ReleaseFast` for optimized builds. If `DEBUG` is `true` (as cargo sets for the
-/// `dev` profile), `Debug` mode is used. Otherwise, if `OPT_LEVEL` is `s` or `z`, `ReleaseSmall`
-/// is used.
+/// `LIBGHOSTTY_VT_SYS_OPTIMIZE` overrides this unconditionally (`Debug`,
+/// `ReleaseSafe`, `ReleaseFast`, `ReleaseSmall`). Defaults to `Debug` when
+/// `DEBUG=true`, `ReleaseSmall` for `OPT_LEVEL=s|z`, and `ReleaseFast`
+/// otherwise.
 fn zig_optimize_mode() -> &'static str {
     if let Ok(override_mode) = env::var("LIBGHOSTTY_VT_SYS_OPTIMIZE") {
         return match override_mode.as_str() {
@@ -405,13 +325,12 @@ fn zig_cpu_model(target: &str) -> Option<String> {
     default_zig_cpu_model(target).map(str::to_owned)
 }
 
-/// Clone ghostty at the pinned commit into OUT_DIR/ghostty-src.
+/// Clone Ghostty at the pinned commit into `OUT_DIR/ghostty-src`.
 /// Reuses an existing clone if the commit matches.
 fn fetch_ghostty(out_dir: &Path) -> PathBuf {
     let src_dir = out_dir.join("ghostty-src");
     let stamp = src_dir.join(".ghostty-commit");
 
-    // Skip fetch if we already have the right commit.
     if stamp.exists()
         && let Ok(existing) = std::fs::read_to_string(&stamp)
         && existing.trim() == GHOSTTY_COMMIT
@@ -419,10 +338,9 @@ fn fetch_ghostty(out_dir: &Path) -> PathBuf {
         return src_dir;
     }
 
-    // Clean and clone fresh.
     if src_dir.exists() {
         std::fs::remove_dir_all(&src_dir)
-            .unwrap_or_else(|e| panic!("failed to remove {}: {e}", src_dir.display()));
+            .unwrap_or_else(|error| panic!("failed to remove {}: {error}", src_dir.display()));
     }
 
     eprintln!("Fetching ghostty {GHOSTTY_COMMIT} ...");
@@ -443,7 +361,8 @@ fn fetch_ghostty(out_dir: &Path) -> PathBuf {
         .current_dir(&src_dir);
     run(checkout, "git checkout ghostty commit");
 
-    std::fs::write(&stamp, GHOSTTY_COMMIT).unwrap_or_else(|e| panic!("failed to write stamp: {e}"));
+    std::fs::write(&stamp, GHOSTTY_COMMIT)
+        .unwrap_or_else(|error| panic!("failed to write stamp: {error}"));
 
     src_dir
 }
@@ -500,7 +419,7 @@ fn run_zig_build(mut build: Command, cache_dirs: &[&Path]) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     if zig_cache_failure(&stderr) {
         eprintln!(
-            "libghostty-vt-sys: stale Zig cache detected; clearing {} cache and retrying",
+            "cm-session: stale Zig cache detected; clearing {} cache and retrying",
             cache_dirs
                 .first()
                 .map(|path| path.display().to_string())
@@ -518,15 +437,10 @@ fn run_zig_build(mut build: Command, cache_dirs: &[&Path]) {
     panic!("zig build failed with status {}", output.status);
 }
 
-/// Returns directories to search for the built library artifact.
-/// On Windows, Zig may place the DLL in `bin/` and the import lib in `lib/`,
-/// so both are included.
-fn library_search_dirs(target: &str, install_prefix: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![install_prefix.join("lib")];
-    if target.contains("windows") {
-        dirs.push(install_prefix.join("bin"));
-    }
-    dirs
+/// On Windows, Zig installs the import library into `lib/` and the DLL into
+/// `bin/`, so both directories are placed on the native link search path.
+fn windows_library_search_dirs(install_prefix: &Path) -> Vec<PathBuf> {
+    vec![install_prefix.join("lib"), install_prefix.join("bin")]
 }
 
 fn zig_target(target: &str) -> String {
@@ -543,7 +457,7 @@ fn zig_target(target: &str) -> String {
         "aarch64-pc-windows-msvc" => "aarch64-windows-msvc",
         "aarch64-linux-android" => "aarch64-linux-android",
         "x86_64-linux-android" => "x86_64-linux-android",
-        other => panic!("unsupported Rust target for vendored build: {other}"),
+        other => panic!("unsupported Rust target for libghostty-vt build: {other}"),
     };
     value.to_owned()
 }
@@ -555,12 +469,8 @@ mod tests {
     #[test]
     fn shared_cache_root_isolates_zig_build_graphs_by_cargo_build() {
         let root = Path::new("/tmp/conman-zig-cache");
-        let first = Path::new(
-            "/workspace/target/debug/build/libghostty-vt-sys-aaaaaaaaaaaaaaaa/out",
-        );
-        let second = Path::new(
-            "/workspace/target/debug/build/libghostty-vt-sys-bbbbbbbbbbbbbbbb/out",
-        );
+        let first = Path::new("/workspace/target/debug/build/cm-session-aaaaaaaaaaaaaaaa/out");
+        let second = Path::new("/workspace/target/debug/build/cm-session-bbbbbbbbbbbbbbbb/out");
 
         let (first_local, first_global) = zig_cache_dirs(first, Some(root));
         let (second_local, second_global) = zig_cache_dirs(second, Some(root));
@@ -569,25 +479,21 @@ mod tests {
         assert_ne!(first_global, second_global);
         assert_eq!(
             first_global,
-            root.join("global")
-                .join("libghostty-vt-sys-aaaaaaaaaaaaaaaa")
+            root.join("global").join("cm-session-aaaaaaaaaaaaaaaa")
         );
         assert_eq!(
             first_local,
-            root.join("local")
-                .join("libghostty-vt-sys-aaaaaaaaaaaaaaaa")
+            root.join("local").join("cm-session-aaaaaaaaaaaaaaaa")
         );
     }
 
     #[test]
     fn local_cache_identity_does_not_include_the_workspace_path() {
         let root = Path::new("/tmp/conman-zig-cache");
-        let first = Path::new(
-            "/Users/build/actions/target/debug/build/libghostty-vt-sys-aaaaaaaaaaaaaaaa/out",
-        );
-        let second = Path::new(
-            "/home/build/actions/target/debug/build/libghostty-vt-sys-aaaaaaaaaaaaaaaa/out",
-        );
+        let first =
+            Path::new("/Users/build/actions/target/debug/build/cm-session-aaaaaaaaaaaaaaaa/out");
+        let second =
+            Path::new("/home/build/actions/target/debug/build/cm-session-aaaaaaaaaaaaaaaa/out");
 
         assert_eq!(
             zig_cache_dirs(first, Some(root)),
@@ -647,7 +553,9 @@ mod tests {
         assert!(zig_cache_failure(
             "thread main panic: unable to find named lazypath 'tables.zig'"
         ));
-        assert!(!zig_cache_failure("error: expected type 'u32', found 'u64'"));
+        assert!(!zig_cache_failure(
+            "error: expected type 'u32', found 'u64'"
+        ));
     }
 
     #[test]
@@ -669,6 +577,42 @@ mod tests {
     #[should_panic(expected = "LIBGHOSTTY_VT_SYS_CACHE_ROOT must be an absolute path")]
     fn cache_root_rejects_relative_path() {
         let _ = parse_cache_root(Some(std::ffi::OsString::from("relative/zig-cache")));
+    }
+
+    #[test]
+    fn stage_isolated_static_archive_contains_only_static_lib() {
+        let unique = format!(
+            "conman-libghostty-static-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = env::temp_dir().join(unique);
+        let install_lib = base.join("ghostty-install/lib");
+        std::fs::create_dir_all(&install_lib).unwrap();
+        let archive = install_lib.join("libghostty-vt.a");
+        std::fs::write(&archive, b"archive-bytes").unwrap();
+        std::fs::write(install_lib.join("libghostty-vt.dylib"), b"dylib").unwrap();
+
+        // Pre-populate stale shared library in static-lib to verify cleanup.
+        let stale_dir = base.join("static-lib");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join("libghostty-vt.dylib"), b"stale").unwrap();
+
+        let isolated = stage_isolated_static_archive(&base, &archive);
+        let entries: Vec<String> = std::fs::read_dir(&isolated)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["libghostty-vt.a".to_owned()]);
+        assert_eq!(
+            std::fs::read(isolated.join("libghostty-vt.a")).unwrap(),
+            b"archive-bytes"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

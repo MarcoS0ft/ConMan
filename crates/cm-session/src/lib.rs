@@ -12,7 +12,7 @@
 //!    [`Session`] (Framebuffer surface). Always available.
 
 //!
-//! The libghostty engine requires the zig 0.15.2 toolchain.
+//! The libghostty engine requires the zig 0.17.1 toolchain.
 
 /// Hard memory ceiling for retained terminal history in one terminal pane.
 ///
