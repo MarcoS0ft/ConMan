@@ -16,13 +16,14 @@ use crate::SharedBackendData;
 /// defaults. Keep it above portal activation time; a missing portal fails fast.
 const APPEARANCE_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Desktop settings read from the XDG portal: cursor blink and the one-time
-/// appearance query the first windows wait for. Updated by [`watch`].
+/// Desktop settings read from the XDG portal, and the one-time appearance query
+/// the first windows wait for. Updated by [`watch`].
 pub(crate) struct DesktopSettings {
     /// Whether the cursor blinks at all.
     cursor_blink_enabled: Cell<bool>,
     /// The cursor blink period, used when blinking is enabled.
     cursor_blink_time: Cell<Duration>,
+    pub(crate) click_interval: Cell<Duration>,
     /// True while the appearance query is in flight; the backend holds the first
     /// windows in `inactive_windows` until it clears, to avoid a default flash.
     appearance_pending: Cell<bool>,
@@ -33,6 +34,7 @@ impl DesktopSettings {
         Self {
             cursor_blink_enabled: Cell::new(true),
             cursor_blink_time: Cell::new(crate::DEFAULT_CURSOR_FLASH_CYCLE),
+            click_interval: Cell::new(i_slint_core::input::DEFAULT_CLICK_INTERVAL),
             appearance_pending: Cell::new(false),
         }
     }
@@ -50,6 +52,9 @@ impl DesktopSettings {
 
 const APPEARANCE: &str = "org.freedesktop.appearance";
 const GNOME_INTERFACE: &str = "org.gnome.desktop.interface";
+const GNOME_MOUSE: &str = "org.gnome.desktop.peripherals.mouse";
+/// The `[KDE]` group of `kdeglobals`, as exposed by xdg-desktop-portal-kde.
+const KDE_GLOBALS: &str = "org.kde.kdeglobals.KDE";
 
 /// Handles passed to a setting's `apply` function so it can push the parsed value
 /// into the runtime context or the backend.
@@ -85,6 +90,12 @@ static SETTINGS: &[SettingDescriptor] = &[
         namespace: GNOME_INTERFACE,
         key: "cursor-blink-time",
         apply: apply_cursor_blink_time_value,
+    },
+    SettingDescriptor { namespace: GNOME_MOUSE, key: "double-click", apply: apply_click_interval },
+    SettingDescriptor {
+        namespace: KDE_GLOBALS,
+        key: "DoubleClickInterval",
+        apply: apply_click_interval,
     },
 ];
 
@@ -157,12 +168,29 @@ fn apply_cursor_blink_value(value: zbus::zvariant::OwnedValue, cx: &SettingsCont
     }
 }
 
+/// Accepts both GNOME's `i32` and KDE's string,
+/// since xdg-desktop-portal-kde returns every `kdeglobals` entry as a string.
+fn positive_millis(value: &zbus::zvariant::OwnedValue) -> Option<Duration> {
+    let ms = value
+        .downcast_ref::<i32>()
+        .ok()
+        .or_else(|| value.downcast_ref::<&str>().ok().and_then(|s| s.trim().parse().ok()))?;
+    (ms > 0).then(|| Duration::from_millis(ms as u64))
+}
+
 fn apply_cursor_blink_time_value(value: zbus::zvariant::OwnedValue, cx: &SettingsContext) {
-    if let Ok(ms) = value.downcast_ref::<i32>()
-        && ms > 0
+    if let Some(time) = positive_millis(&value)
         && let Some(shared) = cx.shared.upgrade()
     {
-        shared.desktop_settings.cursor_blink_time.set(Duration::from_millis(ms as u64));
+        shared.desktop_settings.cursor_blink_time.set(time);
+    }
+}
+
+fn apply_click_interval(value: zbus::zvariant::OwnedValue, cx: &SettingsContext) {
+    if let Some(interval) = positive_millis(&value)
+        && let Some(shared) = cx.shared.upgrade()
+    {
+        shared.desktop_settings.click_interval.set(interval);
     }
 }
 
@@ -170,13 +198,30 @@ fn apply_cursor_blink_time_value(value: zbus::zvariant::OwnedValue, cx: &Setting
 /// whole batch costs roughly one round-trip instead of one per setting.
 async fn read_all_settings(settings_proxy: &zbus::Proxy<'_>, cx: &SettingsContext<'_>) {
     futures::future::join_all(SETTINGS.iter().map(|setting| async move {
-        let value: zbus::Result<zbus::zvariant::OwnedValue> =
-            settings_proxy.call("ReadOne", &(setting.namespace, setting.key)).await;
-        if let Ok(value) = value {
+        if let Ok(value) = read_setting(settings_proxy, setting).await {
             (setting.apply)(value, cx);
         }
     }))
     .await;
+}
+
+/// Reads one setting.
+/// Portals older than 1.15 (Ubuntu 22.04 and earlier) only implement the deprecated `Read`,
+/// whose extra variant wrapping `downcast_ref()` unwraps transparently.
+async fn read_setting(
+    settings_proxy: &zbus::Proxy<'_>,
+    setting: &SettingDescriptor,
+) -> zbus::Result<zbus::zvariant::OwnedValue> {
+    let args = (setting.namespace, setting.key);
+    #[cfg_attr(slint_nightly_test, allow(non_exhaustive_omitted_patterns))]
+    match settings_proxy.call("ReadOne", &args).await {
+        Err(zbus::Error::MethodError(name, ..))
+            if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
+        {
+            settings_proxy.call("Read", &args).await
+        }
+        result => result,
+    }
 }
 
 /// Clears the pending flag so the backend creates and shows the first windows.
@@ -233,6 +278,26 @@ async fn watch(
     Ok(())
 }
 
+/// True when the error only means the session bus or the settings portal is missing,
+/// which is normal on headless systems and bare compositors.
+fn portal_unavailable(err: &zbus::Error) -> bool {
+    #[cfg_attr(slint_nightly_test, allow(non_exhaustive_omitted_patterns))]
+    match err {
+        // No session bus address, or nothing listening on it.
+        zbus::Error::Address(_) | zbus::Error::InputOutput(_) => true,
+        zbus::Error::MethodError(name, ..) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
+        ),
+        zbus::Error::FDO(err) => matches!(
+            **err,
+            zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_)
+        ),
+        _ => false,
+    }
+}
+
 /// Starts the portal watcher and the timeout that releases the first windows if
 /// the portal is slow or missing. Returns the task so the backend can abort it.
 pub(crate) fn spawn(
@@ -248,7 +313,9 @@ pub(crate) fn spawn(
     strong_ctx
         .spawn_local(async move {
             if let Err(err) = watch(&shared_weak, ctx_weak).await {
-                i_slint_core::debug_log!("Error watching for xdg desktop settings: {err}");
+                if !portal_unavailable(&err) {
+                    i_slint_core::debug_log!("Error watching for xdg desktop settings: {err}");
+                }
                 // The portal is unavailable; create the waiting windows anyway.
                 finish_appearance_query(&shared_weak);
             }

@@ -56,7 +56,7 @@ dirs = "6"
 # The software renderer is the `SLINT_BACKEND=software` fallback for
 # headless/CI. Feature unification enables these on the single shared `slint` build for the
 # whole dependency graph (cm-ui declares slint with default features off).
-slint = { version = "1.17", default-features = false, features = [
+slint = { version = "=1.19.1", default-features = false, features = [
     "std",
     "compat-1-2",
     "backend-winit",

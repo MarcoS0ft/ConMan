@@ -5,7 +5,7 @@
 //! `agent-mode` Cargo feature + `SLINT_MCP_PORT`). That server implements
 //! MCP's **Streamable HTTP transport**: a plain HTTP/1.1 `POST /mcp` (or `/`)
 //! endpoint carrying one JSON-RPC 2.0 request per call, with **no auth/scoping
-//! hook at all** — every one of its 14 tools is unconditionally reachable once
+//! hook at all** — every one of its 18 tools is unconditionally reachable once
 //! the port is up. This module is what makes the granted [`ScopeSet`] actually
 //! matter: it terminates the agent's connection on a user-facing loopback
 //! port, speaks just enough HTTP to see each request's JSON-RPC body, and
@@ -30,7 +30,7 @@
 //! ## Fail-closed on unrecognized tools
 //! [`ToolScope::classify`] classifies the supported tools. A tool name not in
 //! that table — a future Slint
-//! upgrade adding a 15th tool this build doesn't know about, or a bug in the
+//! upgrade adding a 19th tool this build doesn't know about, or a bug in the
 //! table — is **never forwarded regardless of granted scopes**, and never
 //! advertised in a filtered `tools/list`. The safe default for "we don't know
 //! what this does" is deny, not "assume it's harmless" or "assume it's the
@@ -99,10 +99,16 @@ const READ_TOOLS: &[&str] = &[
     "stop_event_recording",
 ];
 
-/// Write tools can mutate UI or data.
+/// Write tools can mutate UI or data (including pointer movement/hover and
+/// scroll events, which alter UI hover/tooltip/scroll state and can hold
+/// modifiers).
 const WRITE_TOOLS: &[&str] = &[
     "click_element",
     "drag_element",
+    "hover_element",
+    "move_pointer",
+    "scroll_element",
+    "dispatch_pointer_scroll",
     "invoke_accessibility_action",
     "set_element_value",
     "dispatch_key_event",
@@ -159,7 +165,7 @@ pub(crate) enum Decision {
 /// Pure decision function: given a tool name and the currently-granted
 /// [`ScopeSet`], says whether the call should be forwarded to the internal
 /// server or denied. No I/O — this is the function the unit-test matrix
-/// (all 14 tools x granted/denied) exercises directly.
+/// (all 18 tools x granted/denied) exercises directly.
 pub(crate) fn decide_tool_call(tool_name: &str, granted: &ScopeSet) -> Decision {
     let scope = ToolScope::classify(tool_name);
     if scope.allowed_by(granted) {
@@ -657,7 +663,7 @@ mod tests {
         Arc::new(AtomicUsize::new(0))
     }
 
-    // ── ToolScope::classify: all 14 tools, exact partition ─────────────────
+    // ── ToolScope::classify: all 18 tools, exact partition ─────────────────
 
     #[test]
     fn all_read_tools_classify_as_read() {
@@ -682,13 +688,37 @@ mod tests {
     }
 
     #[test]
-    fn read_and_write_sets_are_exactly_the_fourteen_tools_and_disjoint() {
+    fn read_and_write_sets_are_exactly_the_eighteen_tools_and_disjoint() {
         assert_eq!(READ_TOOLS.len(), 9, "9 read tools per the surface map");
-        assert_eq!(WRITE_TOOLS.len(), 5, "5 write tools per the surface map");
+        assert_eq!(WRITE_TOOLS.len(), 9, "9 write tools per the surface map");
         for name in READ_TOOLS {
             assert!(
                 !WRITE_TOOLS.contains(name),
                 "{name} must not be in both sets"
+            );
+        }
+    }
+
+    #[test]
+    fn slint_119_pointer_and_scroll_tools_require_write_scope() {
+        let read_only = scopes(true, false, false);
+        let write_only = scopes(false, true, false);
+        for name in [
+            "hover_element",
+            "move_pointer",
+            "scroll_element",
+            "dispatch_pointer_scroll",
+        ] {
+            assert_eq!(ToolScope::classify(name), ToolScope::Write, "{name}");
+            assert_eq!(
+                decide_tool_call(name, &read_only),
+                Decision::Deny { scope: "write" },
+                "{name} must be denied under read-only scope"
+            );
+            assert_eq!(
+                decide_tool_call(name, &write_only),
+                Decision::Forward,
+                "{name} must be allowed under write scope"
             );
         }
     }

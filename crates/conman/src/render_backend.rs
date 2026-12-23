@@ -662,6 +662,7 @@ pub(crate) fn persist_local_cache_decision(
 }
 
 slint::slint! {
+    #[edition = "1.19"]
     // Deliberately minimal: the only thing that matters is that materializing
     // and showing it exercises real window + renderer creation.
     export component ProbeWindow inherits Window {

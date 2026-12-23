@@ -12,7 +12,8 @@
 //!    same environment-safe window `render_backend::resolve` relies on for
 //!    its own `unsafe std::env::set_var`. If automation is enabled, this binds
 //!    the user-facing (external) loopback listener immediately, picks a port
-//!    for the internal vendored Slint MCP server, and sets `SLINT_MCP_PORT`
+//!    for the internal vendored Slint MCP server, and sets `SLINT_MCP_HOST`
+//!    (`127.0.0.1`) and `SLINT_MCP_PORT`
 //!    to that internal port — which must happen before the Slint backend
 //!    initializes (i.e. before any window is shown), trivially true this
 //!    early in `main`. Returns `None` (no env var touched, nothing bound) if
@@ -136,8 +137,12 @@ pub(crate) fn prepare(config_store: &dyn AppConfigStore) -> Option<Prepared> {
         }
     };
 
+    // Pin `SLINT_MCP_HOST` to loopback alongside `SLINT_MCP_PORT` so an
+    // inherited environment variable cannot expose the unauthenticated internal
+    // server on a non-loopback address or break the proxy's `127.0.0.1` dial.
     #[allow(unsafe_code)] // see this function's doc comment for the upheld invariant
     unsafe {
+        std::env::set_var("SLINT_MCP_HOST", "127.0.0.1");
         std::env::set_var("SLINT_MCP_PORT", internal_port.to_string());
     }
 

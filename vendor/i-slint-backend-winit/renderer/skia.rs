@@ -20,19 +20,31 @@ impl WinitSkiaRenderer {
     pub fn new_suspended(
         shared_backend_data: &Rc<crate::SharedBackendData>,
     ) -> Result<Box<dyn super::WinitCompatibleRenderer>, PlatformError> {
-        Ok(Box::new(Self {
-            renderer: SkiaRenderer::default(&shared_backend_data.skia_context),
-            requested_graphics_api: shared_backend_data.requested_graphics_api.clone(),
-        }))
+        core::cfg_select! {
+            skia_software_only => {
+                Self::new_software_suspended(shared_backend_data)
+            }
+            _ => {
+                Ok(Box::new(Self {
+                    renderer: SkiaRenderer::default(&shared_backend_data.skia_context),
+                    requested_graphics_api: shared_backend_data.requested_graphics_api.clone(),
+                }))
+            }
+        }
     }
 
     #[cfg(not(target_os = "android"))]
     pub fn new_software_suspended(
         shared_backend_data: &Rc<crate::SharedBackendData>,
     ) -> Result<Box<dyn super::WinitCompatibleRenderer>, PlatformError> {
+        if shared_backend_data.requested_graphics_api.is_some() {
+            return Err(
+                "The Skia software renderer doesn't support a graphics API selection".into()
+            );
+        }
         Ok(Box::new(Self {
             renderer: SkiaRenderer::default_software(&shared_backend_data.skia_context),
-            requested_graphics_api: shared_backend_data.requested_graphics_api.clone(),
+            requested_graphics_api: None,
         }))
     }
 
@@ -40,13 +52,16 @@ impl WinitSkiaRenderer {
     pub fn new_opengl_suspended(
         shared_backend_data: &Rc<crate::SharedBackendData>,
     ) -> Result<Box<dyn super::WinitCompatibleRenderer>, PlatformError> {
+        if let Some(api) = &shared_backend_data.requested_graphics_api {
+            i_slint_core::graphics::RequestedOpenGLVersion::try_from(api)?;
+        }
         Ok(Box::new(Self {
             renderer: SkiaRenderer::default_opengl(&shared_backend_data.skia_context),
             requested_graphics_api: shared_backend_data.requested_graphics_api.clone(),
         }))
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(supports_metal)]
     pub fn new_metal_suspended(
         shared_backend_data: &Rc<crate::SharedBackendData>,
     ) -> Result<Box<dyn super::WinitCompatibleRenderer>, PlatformError> {
@@ -56,7 +71,7 @@ impl WinitSkiaRenderer {
         }))
     }
 
-    #[cfg(feature = "renderer-skia-vulkan")]
+    #[cfg(supports_vulkan)]
     pub fn new_vulkan_suspended(
         shared_backend_data: &Rc<crate::SharedBackendData>,
     ) -> Result<Box<dyn super::WinitCompatibleRenderer>, PlatformError> {
@@ -66,22 +81,12 @@ impl WinitSkiaRenderer {
         }))
     }
 
-    #[cfg(target_family = "windows")]
+    #[cfg(supports_direct3d)]
     pub fn new_direct3d_suspended(
         shared_backend_data: &Rc<crate::SharedBackendData>,
     ) -> Result<Box<dyn super::WinitCompatibleRenderer>, PlatformError> {
         Ok(Box::new(Self {
             renderer: SkiaRenderer::default_direct3d(&shared_backend_data.skia_context),
-            requested_graphics_api: shared_backend_data.requested_graphics_api.clone(),
-        }))
-    }
-
-    #[cfg(feature = "unstable-wgpu-28")]
-    pub fn new_wgpu_28_suspended(
-        shared_backend_data: &Rc<crate::SharedBackendData>,
-    ) -> Result<Box<dyn super::WinitCompatibleRenderer>, PlatformError> {
-        Ok(Box::new(Self {
-            renderer: SkiaRenderer::default_wgpu_28(&shared_backend_data.skia_context),
             requested_graphics_api: shared_backend_data.requested_graphics_api.clone(),
         }))
     }
@@ -92,6 +97,16 @@ impl WinitSkiaRenderer {
     ) -> Result<Box<dyn super::WinitCompatibleRenderer>, PlatformError> {
         Ok(Box::new(Self {
             renderer: SkiaRenderer::default_wgpu_29(&shared_backend_data.skia_context),
+            requested_graphics_api: shared_backend_data.requested_graphics_api.clone(),
+        }))
+    }
+
+    #[cfg(skia_wgpu_30)]
+    pub fn new_wgpu_30_suspended(
+        shared_backend_data: &Rc<crate::SharedBackendData>,
+    ) -> Result<Box<dyn super::WinitCompatibleRenderer>, PlatformError> {
+        Ok(Box::new(Self {
+            renderer: SkiaRenderer::default_wgpu_30(&shared_backend_data.skia_context),
             requested_graphics_api: shared_backend_data.requested_graphics_api.clone(),
         }))
     }
@@ -117,15 +132,19 @@ impl WinitSkiaRenderer {
                         .into());
                     }
                     RequestedGraphicsAPI::Metal => {
-                        #[cfg(target_vendor = "apple")]
+                        #[cfg(supports_metal)]
                         return Ok(Self::new_metal_suspended);
                         #[cfg(not(target_vendor = "apple"))]
                         return Err("Metal rendering requested but this is only supported on Apple platforms".to_string().into());
+                        #[cfg(all(target_vendor = "apple", not(supports_metal)))]
+                        return Err("Metal rendering requested but renderer-skia is not enabled"
+                            .to_string()
+                            .into());
                     }
                     RequestedGraphicsAPI::Vulkan => {
-                        #[cfg(feature = "renderer-skia-vulkan")]
+                        #[cfg(supports_vulkan)]
                         return Ok(Self::new_vulkan_suspended);
-                        #[cfg(not(feature = "renderer-skia-vulkan"))]
+                        #[cfg(not(supports_vulkan))]
                         return Err(
                             "Vulkan rendering requested but renderer-skia-vulkan is not enabled"
                                 .to_string()
@@ -133,7 +152,7 @@ impl WinitSkiaRenderer {
                         );
                     }
                     RequestedGraphicsAPI::Direct3D => {
-                        #[cfg(target_family = "windows")]
+                        #[cfg(supports_direct3d)]
                         return Ok(Self::new_direct3d_suspended);
                         #[cfg(not(target_family = "windows"))]
                         return Err(
@@ -141,11 +160,23 @@ impl WinitSkiaRenderer {
                                 .to_string()
                                 .into(),
                         );
+                        #[cfg(all(target_family = "windows", not(supports_direct3d)))]
+                        return Err(
+                            "Direct3D rendering requested but renderer-skia is not enabled"
+                                .to_string()
+                                .into(),
+                        );
                     }
-                    #[cfg(feature = "unstable-wgpu-28")]
-                    RequestedGraphicsAPI::WGPU28(..) => Ok(Self::new_wgpu_28_suspended),
                     #[cfg(feature = "unstable-wgpu-29")]
                     RequestedGraphicsAPI::WGPU29(..) => Ok(Self::new_wgpu_29_suspended),
+                    #[cfg(feature = "unstable-wgpu-30")]
+                    RequestedGraphicsAPI::WGPU30(..) => Ok(Self::new_wgpu_30_suspended),
+                    // The enum's variants follow i-slint-core's `unstable-wgpu-*` features, which
+                    // another crate can enable without this one's.
+                    #[allow(unreachable_patterns)]
+                    _ => Err("The requested WGPU version is not enabled in the winit backend"
+                        .to_string()
+                        .into()),
                 }
             }
             None => Ok(Self::new_suspended),
@@ -167,11 +198,31 @@ impl super::WinitCompatibleRenderer for WinitSkiaRenderer {
         self.renderer.suspend()
     }
 
+    // GPU work that iOS rejected while the app was in the background leaves stale atlas entries.
+    #[cfg(target_os = "ios")]
+    fn occluded(&self, occluded: bool) {
+        if !occluded {
+            self.renderer.free_gpu_resources();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn presentation_may_use_transparency(&self) -> bool {
+        self.renderer.presentation_may_use_transparency()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_transparent(&self, transparent: bool) -> Result<(), PlatformError> {
+        self.renderer.set_transparent(transparent)
+    }
+
     fn resume(
         &self,
         active_event_loop: &winit::event_loop::ActiveEventLoop,
         window_attributes: winit::window::WindowAttributes,
+        _window_adapter_weak: std::rc::Weak<crate::winitwindowadapter::WinitWindowAdapter>,
     ) -> Result<Arc<winit::window::Window>, PlatformError> {
+        let transparent = window_attributes.transparent;
         let winit_window = Arc::new(active_event_loop.create_window(window_attributes).map_err(
             |winit_os_error| {
                 PlatformError::from(format!(
@@ -188,6 +239,7 @@ impl super::WinitCompatibleRenderer for WinitSkiaRenderer {
             winit_window.clone(),
             physical_size_to_slint(&size),
             self.requested_graphics_api.clone(),
+            transparent,
         )?;
 
         self.renderer.set_pre_present_callback(Some(Box::new({

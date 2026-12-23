@@ -23,6 +23,7 @@ use i_slint_backend_testing::{ElementHandle, ElementRoot};
 use slint::{ComponentHandle, Model};
 
 slint::slint! {
+    #[edition = "1.19"]
     import { Theme } from "../ui/theme.slint";
 
     export component ThemeProbe inherits Window {
