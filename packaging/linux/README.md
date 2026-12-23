@@ -26,7 +26,7 @@ scripts/package/linux/build-portable-container.sh
 
 This builds on a reproducible Debian 12 glibc baseline in a digest-pinned Rust
 container. The wrapper derives a local builder-image tag from the checked-in
-Containerfile, so OS packages, Rust 1.96.0, and Zig 0.15.2 are provisioned once
+Containerfile, so OS packages, Rust 1.96.0, and Zig 0.17.1 are provisioned once
 and reused until that definition changes. It runs the repository release
 finalizer (including UPX and its integrity/version checks), then creates the
 DEB, RPM, Arch, AppImage, and generic Linux tar archive from that one finalized

@@ -2269,4 +2269,99 @@ void _check_prototypes(void) {
         feed_test(&mut moved, b"\x1b[4;7H\x1b[6n");
         assert_eq!(moved.take_responses(), b"\x1b[4;7R");
     }
+
+    #[test]
+    fn on_pty_write_trampoline_guards_null_and_empty_inputs() {
+        let mut buf = Box::new(RefCell::new(ResponseBuffer {
+            bytes: Vec::with_capacity(64),
+            overflowed: false,
+        }));
+        let userdata = (&raw mut *buf).cast::<c_void>();
+        // Null userdata, null data, and zero length must all be no-ops.
+        on_pty_write_trampoline(ptr::null_mut(), ptr::null_mut(), b"abc".as_ptr(), 3);
+        on_pty_write_trampoline(ptr::null_mut(), userdata, ptr::null(), 3);
+        on_pty_write_trampoline(ptr::null_mut(), userdata, b"abc".as_ptr(), 0);
+        assert!(buf.borrow().bytes.is_empty());
+
+        // Valid payload is captured.
+        on_pty_write_trampoline(ptr::null_mut(), userdata, b"ok".as_ptr(), 2);
+        assert_eq!(buf.borrow().bytes, b"ok");
+    }
+
+    #[test]
+    fn encode_with_retry_grows_on_out_of_space() {
+        let payload = vec![b'z'; ENCODE_STACK_BUF_LEN + 37];
+        let mut calls = 0usize;
+        let encoded = encode_with_retry(|buf, written| {
+            calls += 1;
+            *written = payload.len();
+            if buf.len() < payload.len() {
+                ffi::GHOSTTY_OUT_OF_SPACE
+            } else {
+                buf[..payload.len()].copy_from_slice(&payload);
+                ffi::GHOSTTY_SUCCESS
+            }
+        })
+        .expect("retry succeeds with dynamically sized buffer");
+        assert_eq!(calls, 2);
+        assert_eq!(encoded, payload);
+    }
+
+    #[test]
+    fn decode_codepoints_replaces_invalid_scalars_with_fffd() {
+        assert_eq!(
+            decode_codepoints(&[u32::from('A'), 0xD800, 0x110000, u32::from('Z')]),
+            "A\u{FFFD}\u{FFFD}Z"
+        );
+    }
+
+    #[test]
+    fn encode_key_respects_application_cursor_mode() {
+        let mut e = engine(10, 40);
+        let up = KeyEvent {
+            key: Key::Up,
+            mods: KeyModifiers::default(),
+        };
+        assert_eq!(e.encode_key(&up), b"\x1b[A");
+        feed_test(&mut e, b"\x1b[?1h");
+        assert_eq!(e.encode_key(&up), b"\x1bOA");
+        feed_test(&mut e, b"\x1b[?1l");
+        assert_eq!(e.encode_key(&up), b"\x1b[A");
+    }
+
+    #[test]
+    fn style_flags_palette_and_curly_underline_decode_accurately() {
+        let mut e = engine(4, 20);
+        // Dim (2) + curly underline (4:3) + blink (5) + hidden (8) + strikethrough (9)
+        // + 256-color palette fg (196) + 256-color palette bg (21).
+        feed_test(&mut e, b"\x1b[2;4:3;5;8;9;38;5;196;48;5;21mQ\x1b[0m");
+        let snap = e.snapshot(0);
+        let cell = cell_at(&snap, 0, 0);
+        assert_eq!(cell.grapheme, "Q");
+        assert!(cell.attrs.dim());
+        assert!(cell.attrs.underline());
+        assert!(cell.attrs.blink());
+        assert!(cell.attrs.hidden());
+        assert!(cell.attrs.strikethrough());
+        assert_eq!(cell.fg, Color::Palette(196));
+        assert_eq!(cell.bg, Color::Palette(21));
+    }
+
+    #[test]
+    fn zero_dimension_terminal_init_returns_error() {
+        assert!(
+            LibghosttyEngine::new(
+                TerminalSize { rows: 0, cols: 80 },
+                TerminalOptions::default()
+            )
+            .is_err()
+        );
+        assert!(
+            LibghosttyEngine::new(
+                TerminalSize { rows: 24, cols: 0 },
+                TerminalOptions::default()
+            )
+            .is_err()
+        );
+    }
 }

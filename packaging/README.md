@@ -99,7 +99,7 @@ instead of depending on paid hosted runners or additional ARM64 machines.
   `aarch64-pc-windows-msvc` Rust target and requires the Visual Studio
   components `Microsoft.VisualStudio.Component.VC.Tools.ARM64` and
   `Microsoft.VisualStudio.Component.VC.Llvm.Clang` (providing both the ARM64
-  linker and `clang`/`clang-cl`). Zig 0.15.2 builds `ghostty-vt.dll` for
+  linker and `clang`/`clang-cl`). Zig 0.17.1 builds `ghostty-vt.dll` for
   `aarch64-windows-msvc`; Velopack packages with `--runtime win-arm64` and
   writes `windows-arm64`-named assets so x64 and arm64 installers never share
   a lineage. UPX remains enabled for x86_64 and Linux aarch64; Windows arm64 is

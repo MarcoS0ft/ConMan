@@ -165,7 +165,7 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## Building from source
 
-The repository pins Rust 1.96.0 and requires Zig 0.15.2 for the terminal
+The repository pins Rust 1.96.0 and requires Zig 0.17.1 for the terminal
 backend. After installing the native graphics/font dependencies for your
 platform:
 

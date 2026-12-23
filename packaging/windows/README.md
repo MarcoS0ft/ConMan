@@ -18,7 +18,7 @@ Windows runner with the `aarch64-pc-windows-msvc` Rust target, the Microsoft
 Visual Studio **MSVC v143 ARM64 build tools** component
 (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`), and the **C++ Clang
 Compiler for Windows** component (`Microsoft.VisualStudio.Component.VC.Llvm.Clang`,
-providing `clang`/`clang-cl` required by `ring` and `aws-lc-sys`). Zig 0.15.2
+providing `clang`/`clang-cl` required by `ring` and `aws-lc-sys`). Zig 0.17.1
 targets `aarch64-windows-msvc` for `ghostty-vt.dll`. UPX 5.2.0 does not support
 `win64/arm64` PE input, so Windows arm64 binaries remain uncompressed and
 `release-metadata.json` records `packed_with_upx: false`; x86_64 keeps the
