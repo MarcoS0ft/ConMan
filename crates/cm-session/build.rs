@@ -55,7 +55,7 @@ fn build_ghostty_vt() {
 
     let install_prefix = out_dir.join("ghostty-install");
     let cache_root = parse_cache_root(env::var_os("LIBGHOSTTY_VT_SYS_CACHE_ROOT"));
-    let (zig_cache_dir, zig_global_cache_dir) = zig_cache_dirs(&out_dir, cache_root.as_deref());
+    let cache_dirs = zig_cache_dirs(&out_dir, cache_root.as_deref());
     let optimize = zig_optimize_mode();
 
     let mut build = Command::new("zig");
@@ -68,8 +68,9 @@ fn build_ghostty_vt() {
         .arg("--prefix")
         .arg(&install_prefix)
         .arg("--cache-dir")
-        .arg(&zig_cache_dir)
-        .env("ZIG_GLOBAL_CACHE_DIR", &zig_global_cache_dir)
+        .arg(&cache_dirs.local)
+        .env("ZIG_GLOBAL_CACHE_DIR", &cache_dirs.global)
+        .env("ZIG_LOCAL_PKG_DIR", &cache_dirs.pkg)
         .current_dir(&ghostty_dir);
 
     // ConMan patch: build a *portable* libghostty-vt. By default the Zig
@@ -108,7 +109,11 @@ fn build_ghostty_vt() {
 
     run_zig_build(
         build,
-        &[zig_cache_dir.as_path(), zig_global_cache_dir.as_path()],
+        &[
+            cache_dirs.local.as_path(),
+            cache_dirs.global.as_path(),
+            cache_dirs.pkg.as_path(),
+        ],
     );
 
     let lib_dir = install_prefix.join("lib");
@@ -233,7 +238,17 @@ fn parse_cache_root(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
     Some(path)
 }
 
-fn zig_cache_dirs(out_dir: &Path, cache_root: Option<&Path>) -> (PathBuf, PathBuf) {
+#[derive(Debug, PartialEq, Eq)]
+struct ZigCacheDirs {
+    local: PathBuf,
+    global: PathBuf,
+    /// Zig 0.17+ fetches project dependencies into `ZIG_LOCAL_PKG_DIR` (default
+    /// `<cwd>/zig-pkg`). Relocating it keeps read-only `GHOSTTY_SOURCE_DIR`
+    /// mounts (e.g. `:ro,z` containers) immutable and builder-neutral.
+    pkg: PathBuf,
+}
+
+fn zig_cache_dirs(out_dir: &Path, cache_root: Option<&Path>) -> ZigCacheDirs {
     match cache_root {
         Some(root) => {
             let build_identity = out_dir
@@ -246,15 +261,22 @@ fn zig_cache_dirs(out_dir: &Path, cache_root: Option<&Path>) -> (PathBuf, PathBu
                         out_dir.display()
                     )
                 });
-            // Zig's global cache also contains compiled build graphs. Sharing
-            // it between Cargo's distinct builds can reuse a graph tied to
-            // another OUT_DIR and lose dependency named paths.
-            (
-                root.join("local").join(build_identity),
-                root.join("global").join(build_identity),
-            )
+            // Zig's global cache also contains compiled build graphs, and its
+            // local package directory (`ZIG_LOCAL_PKG_DIR`) holds fetched
+            // dependencies. Isolating all three by Cargo build identity keeps
+            // concurrent/cross builds from stepping on each other and keeps
+            // read-only Ghostty source checkouts untouched.
+            ZigCacheDirs {
+                local: root.join("local").join(build_identity),
+                global: root.join("global").join(build_identity),
+                pkg: root.join("pkg").join(build_identity),
+            }
         }
-        None => (out_dir.join("zig-cache"), out_dir.join("zig-global-cache")),
+        None => ZigCacheDirs {
+            local: out_dir.join("zig-cache"),
+            global: out_dir.join("zig-global-cache"),
+            pkg: out_dir.join("zig-pkg"),
+        },
     }
 }
 
@@ -472,19 +494,33 @@ mod tests {
         let first = Path::new("/workspace/target/debug/build/cm-session-aaaaaaaaaaaaaaaa/out");
         let second = Path::new("/workspace/target/debug/build/cm-session-bbbbbbbbbbbbbbbb/out");
 
-        let (first_local, first_global) = zig_cache_dirs(first, Some(root));
-        let (second_local, second_global) = zig_cache_dirs(second, Some(root));
+        let first_dirs = zig_cache_dirs(first, Some(root));
+        let second_dirs = zig_cache_dirs(second, Some(root));
 
-        assert_ne!(first_local, second_local);
-        assert_ne!(first_global, second_global);
+        assert_ne!(first_dirs.local, second_dirs.local);
+        assert_ne!(first_dirs.global, second_dirs.global);
+        assert_ne!(first_dirs.pkg, second_dirs.pkg);
         assert_eq!(
-            first_global,
+            first_dirs.global,
             root.join("global").join("cm-session-aaaaaaaaaaaaaaaa")
         );
         assert_eq!(
-            first_local,
+            first_dirs.local,
             root.join("local").join("cm-session-aaaaaaaaaaaaaaaa")
         );
+        assert_eq!(
+            first_dirs.pkg,
+            root.join("pkg").join("cm-session-aaaaaaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn default_cache_dirs_relocate_zig_pkg_out_of_source_tree() {
+        let out_dir = Path::new("/workspace/target/debug/build/cm-session-aaaaaaaaaaaaaaaa/out");
+        let dirs = zig_cache_dirs(out_dir, None);
+        assert_eq!(dirs.local, out_dir.join("zig-cache"));
+        assert_eq!(dirs.global, out_dir.join("zig-global-cache"));
+        assert_eq!(dirs.pkg, out_dir.join("zig-pkg"));
     }
 
     #[test]

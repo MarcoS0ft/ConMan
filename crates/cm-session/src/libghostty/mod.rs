@@ -706,7 +706,11 @@ impl LibghosttyEngine {
 }
 
 fn decode_codepoints(codepoints: &[u32]) -> String {
-    let mut text = String::with_capacity(codepoints.len());
+    let utf8_len = codepoints
+        .iter()
+        .map(|&cp| char::from_u32(cp).unwrap_or('\u{FFFD}').len_utf8())
+        .sum();
+    let mut text = String::with_capacity(utf8_len);
     for &cp in codepoints {
         text.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
     }
@@ -1694,6 +1698,8 @@ void _check_prototypes(void) {
         std::fs::write(&src, &c).expect("write abi_check.c");
 
         let output = Command::new("zig")
+            .env("ZIG_GLOBAL_CACHE_DIR", dir.path().join("zig-cache"))
+            .env("ZIG_LOCAL_CACHE_DIR", dir.path().join("zig-local-cache"))
             .arg("cc")
             .arg("-std=c11")
             .arg("-Wall")
