@@ -118,7 +118,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy
 
-      - name: Bootstrap Zig 0.15.2 (Linux/macOS)
+      - name: Bootstrap Zig 0.17.1 (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -136,7 +136,7 @@ jobs:
           echo "CONMAN_ZIG_MACOS_SDK=$sdk" >> "$GITHUB_ENV"
           echo "$GITHUB_WORKSPACE/scripts/ci" >> "$GITHUB_PATH"
 
-      - name: Bootstrap Zig 0.15.2 (Windows)
+      - name: Bootstrap Zig 0.17.1 (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -317,7 +317,7 @@ jobs:
         shell: bash
         run: scripts/package/linux/check-arch-container.sh aarch64
 
-      - name: Bootstrap Zig 0.15.2 (Windows)
+      - name: Bootstrap Zig 0.17.1 (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |

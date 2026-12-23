@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Bootstrap the EXACT Zig toolchain that libghostty-vt-sys needs (0.15.2).
+# Bootstrap the EXACT Zig toolchain required to build Ghostty's libghostty-vt (0.17.1).
 #
-# The pinned Ghostty commit rejects Zig 0.16.0 (winget/Homebrew ship 0.16.0 — it
-# is WRONG here). This downloads 0.15.2 to a project-local `.zig/` directory and
-# prints the line to put it on PATH. No network access happens in build.rs.
+# The pinned Ghostty vt-1.1.0 release requires Zig 0.17.1. This downloads 0.17.1
+# to a project-local `.zig/` directory, verifies its pinned SHA-256 checksum, and
+# prints the line to put it on PATH.
 #
 # Usage:
-#   scripts/bootstrap-zig.sh              # ensure 0.15.2 is available; print PATH hint
+#   scripts/bootstrap-zig.sh              # ensure 0.17.1 is available; print PATH hint
 #   eval "$(scripts/bootstrap-zig.sh --export)"   # also export PATH in this shell
 #
-# Idempotent: if a Zig 0.15.2 is already on PATH or already downloaded, it is reused.
+# Idempotent: if a Zig 0.17.1 is already on PATH or already downloaded, it is reused.
 set -euo pipefail
 
-ZIG_VERSION="0.15.2"
+ZIG_VERSION="0.17.1"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST_ROOT="${REPO_ROOT}/.zig"
 
@@ -57,6 +57,13 @@ case "$(uname -s)" in
     *) log "Unsupported OS: $(uname -s). On Windows use scripts/bootstrap-zig.ps1."; exit 1 ;;
 esac
 triple="${arch}-${os}"
+case "$triple" in
+    x86_64-linux)  expected_sha256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a" ;;
+    aarch64-linux) expected_sha256="a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795" ;;
+    x86_64-macos)  expected_sha256="9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7" ;;
+    aarch64-macos) expected_sha256="75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d" ;;
+    *) log "Unsupported Zig target triple: $triple"; exit 1 ;;
+esac
 name="zig-${triple}-${ZIG_VERSION}"
 zig_dir="${DEST_ROOT}/${name}"
 
@@ -66,33 +73,31 @@ if [ -x "${zig_dir}/zig" ] && [ "$("${zig_dir}/zig" version 2>/dev/null || true)
     exit 0
 fi
 
-# 4. Download + (best-effort) verify + extract.
+# 4. Download + verify + extract.
 url="https://ziglang.org/download/${ZIG_VERSION}/${name}.tar.xz"
 mkdir -p "$DEST_ROOT"
 tarball="${DEST_ROOT}/${name}.tar.xz"
 log "Downloading ${url} ..."
 curl -fsSL --retry 3 -o "$tarball" "$url"
 
-# Verify sha256 against the official index when tooling is available.
-if command -v sha256sum >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    want="$(curl -fsSL https://ziglang.org/download/index.json 2>/dev/null \
-        | python3 -c "import sys,json;print(json.load(sys.stdin)['${ZIG_VERSION}']['${triple}']['shasum'])" 2>/dev/null || true)"
-    if [ -n "$want" ]; then
-        got="$(sha256sum "$tarball" | cut -d' ' -f1)"
-        if [ "$want" != "$got" ]; then
-            log "ERROR: sha256 mismatch for ${name}.tar.xz"
-            log "  expected $want"
-            log "  got      $got"
-            rm -f "$tarball"
-            exit 1
-        fi
-        log "sha256 verified."
-    else
-        log "Warning: could not fetch expected sha256 from the index; skipping verification."
-    fi
+# Verify sha256 against the pinned official ziglang.org checksum.
+if command -v sha256sum >/dev/null 2>&1; then
+    got="$(sha256sum "$tarball" | cut -d' ' -f1)"
+elif command -v shasum >/dev/null 2>&1; then
+    got="$(shasum -a 256 "$tarball" | cut -d' ' -f1)"
 else
-    log "Warning: sha256sum/python3 unavailable; skipping checksum verification."
+    log "ERROR: neither sha256sum nor shasum is available to verify ${name}.tar.xz"
+    rm -f "$tarball"
+    exit 1
 fi
+if [ "$expected_sha256" != "$got" ]; then
+    log "ERROR: sha256 mismatch for ${name}.tar.xz"
+    log "  expected $expected_sha256"
+    log "  got      $got"
+    rm -f "$tarball"
+    exit 1
+fi
+log "sha256 verified."
 
 log "Extracting ..."
 rm -rf "$zig_dir"

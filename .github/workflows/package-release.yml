@@ -181,7 +181,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.96.0 --profile minimal
 
-      - name: Bootstrap Zig 0.15.2 (Linux/macOS)
+      - name: Bootstrap Zig 0.17.1 (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -228,7 +228,7 @@ jobs:
           cp "$bridge" target/debug/Frameworks/
           cp -R "$CONMAN_SPARKLE_DIR" target/debug/Frameworks/
 
-      - name: Bootstrap Zig 0.15.2 (Windows)
+      - name: Bootstrap Zig 0.17.1 (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
