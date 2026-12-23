@@ -208,8 +208,16 @@ pub use cm_core::rdp::{
 /// while we also enable `ring`. When both features are compiled in, rustls
 /// cannot auto-select a provider and panics. Calling this function first
 /// (idempotently) fixes the ambiguity.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    // `rustls` 0.23.48+ deprecated `ring::default_provider()` due to lack
+    // of post-quantum algorithms; ConMan intentionally keeps `ring` here
+    // to avoid changing the process-level crypto provider in this refresh.
+    rustls::crypto::ring::default_provider()
+}
+
 fn install_ring_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
 }
 
 // Certificate verification
@@ -1643,7 +1651,11 @@ fn is_ca_trusted(cert_der: &[u8], host: &str) -> bool {
         return false;
     }
 
-    let Ok(verifier) = WebPkiServerVerifier::builder(Arc::new(root_store)).build() else {
+    let Ok(verifier) = WebPkiServerVerifier::builder_with_provider(
+        Arc::new(root_store),
+        Arc::new(ring_provider()),
+    )
+    .build() else {
         return false;
     };
 

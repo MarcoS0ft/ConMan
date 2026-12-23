@@ -197,9 +197,17 @@ async fn run() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    // `rustls` 0.23.48+ deprecated `ring::default_provider()` due to lack
+    // of post-quantum algorithms; ConMan intentionally keeps `ring` here
+    // to avoid changing the process-level crypto provider in this refresh.
+    rustls::crypto::ring::default_provider()
+}
+
 fn install_ring_provider() {
     // Match the native RDP driver's idempotent process-level initialization.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
 }
 
 fn stage_name(step: &PeerStep) -> &'static str {
@@ -325,7 +333,10 @@ mod tests {
     #[test]
     fn standalone_tls_builder_works_after_ring_bootstrap() {
         install_ring_provider();
-        let _config = rustls::ServerConfig::builder().with_no_client_auth();
+        let _config = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports default TLS protocol versions")
+            .with_no_client_auth();
     }
 
     #[tokio::test(flavor = "current_thread")]

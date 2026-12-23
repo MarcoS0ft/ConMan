@@ -47,7 +47,7 @@ const PINNED_SNAPSHOT: &[(&str, &str)] = &[
     ("curve25519-dalek", "5.0.0-rc.0"),
     // The single TLS crypto provider (credssp must not introduce a second).
     ("ring", "0.17.14"),
-    ("rustls", "0.23.41"),
+    ("rustls", "0.23.49"),
 ];
 
 /// Finds the workspace root by walking up from this crate's manifest dir

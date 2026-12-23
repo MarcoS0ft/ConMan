@@ -352,7 +352,9 @@ pub(super) async fn run_active_peer(
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         include_bytes!("redirect_peer/server-key.pk8.der").to_vec(),
     ));
-    let tls_config = rustls::ServerConfig::builder()
+    let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(super::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports default TLS protocol versions")
         .with_no_client_auth()
         .with_single_cert(vec![certificate], private_key)
         .expect("load disposable test TLS identity");
