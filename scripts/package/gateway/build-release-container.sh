@@ -106,6 +106,7 @@ fi
     -e CARGO_HOME=/conman-cache/cargo \
     -e CONMAN_GATEWAY_ARCHES="$GATEWAY_ARCHES" \
     -e EXPECTED_VERSION="${EXPECTED_VERSION}" \
+    -e LIBZ_SYS_STATIC=1 \
     -e PYTHONDONTWRITEBYTECODE=1 \
     -v "${REPO_ROOT}:/workspace/conman:ro,z" \
     -v "${CARGO_CACHE_DIR}:/conman-cache/cargo:z" \

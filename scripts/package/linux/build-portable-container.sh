@@ -52,6 +52,7 @@ if [ "$ARCH" = aarch64 ]; then TARGET_RUNNER=/usr/bin/qemu-aarch64-static; fi
     -e CONMAN_TARGET_RUNNER="$TARGET_RUNNER" \
     -e EXPECTED_VERSION="${EXPECTED_VERSION:-}" \
     -e LIBGHOSTTY_VT_SYS_CPU="$LIBGHOSTTY_CPU" \
+    -e LIBZ_SYS_STATIC=1 \
     -e TOOLS_DIR=/tools-cache/appimage-tools \
     -v "${REPO_ROOT}:/work:z" \
     -v "${CARGO_CACHE_DIR}:/cargo:z" \

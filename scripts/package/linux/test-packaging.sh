@@ -320,6 +320,16 @@ grep -q 'linuxdeploy-aarch64.AppImage' "${REPO_ROOT}/scripts/package/linux/build
 grep -q '25703f02796c400e02126d3caa844048f6bc9701e38a723e3f2644346ecec287' \
     "${REPO_ROOT}/scripts/package/linux/build-appimage.sh"
 grep -q 'CONMAN_GATEWAY_ARCHES' "${REPO_ROOT}/scripts/package/gateway/build-release-container.sh"
+for containerfile in \
+    "${REPO_ROOT}/packaging/linux/Containerfile.bookworm" \
+    "${REPO_ROOT}/packaging/linux/Containerfile.gateway" \
+    "${REPO_ROOT}/packaging/linux/Containerfile.musl"; do
+    grep -Fxq 'ENV LIBZ_SYS_STATIC=1' "$containerfile" || \
+        die "missing ENV LIBZ_SYS_STATIC=1 in ${containerfile}"
+done
+grep -q 'LIBZ_SYS_STATIC=1' "${REPO_ROOT}/scripts/package/linux/build-portable-container.sh"
+grep -q 'LIBZ_SYS_STATIC=1' "${REPO_ROOT}/scripts/package/linux/build-static-container.sh"
+grep -q 'LIBZ_SYS_STATIC=1' "${REPO_ROOT}/scripts/package/gateway/build-release-container.sh"
 grep -q 'aarch64-pc-windows-msvc' "${REPO_ROOT}/.github/workflows/package-release.yml"
 grep -q 'linux-aarch64' "${REPO_ROOT}/.github/workflows/ci.yml"
 grep -q 'windows-arm64' "${REPO_ROOT}/.github/workflows/ci.yml"

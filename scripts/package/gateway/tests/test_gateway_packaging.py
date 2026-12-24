@@ -513,6 +513,14 @@ class BuildReleaseTests(unittest.TestCase):
         self.assertIn('-v "${TARGET_CACHE_DIR}:/conman-cache/target:z"', script)
         self.assertIn('-v "${OUTPUT_DIR}:/conman-output:Z"', script)
 
+    def test_gateway_packaging_forces_static_libz(self) -> None:
+        containerfile = (GATEWAY_DIR.parents[2] / "packaging/linux/Containerfile.gateway").read_text(
+            encoding="utf-8"
+        )
+        script = (GATEWAY_DIR / "build-release-container.sh").read_text(encoding="utf-8")
+        self.assertIn("ENV LIBZ_SYS_STATIC=1\n", containerfile)
+        self.assertIn("-e LIBZ_SYS_STATIC=1", script)
+
 
 if __name__ == "__main__":
     unittest.main()

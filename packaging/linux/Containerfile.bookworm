@@ -47,3 +47,5 @@ RUN dpkg --add-architecture arm64 \
     && test "$zig_version" = "$ZIG_VERSION"
 
 ENV PATH="/opt/zig:${PATH}"
+# libz-sys 1.1.33 otherwise dynamically links libz.so.1 when zlib dev headers are present.
+ENV LIBZ_SYS_STATIC=1

@@ -82,6 +82,8 @@ mkdir -p "$CARGO_CACHE_DIR" "$TARGET_CACHE_DIR"
           target_dir=/work/target/static-musl/release
         fi
         export PKG_CONFIG_ALL_STATIC=1
+        # libz-sys 1.1.33 otherwise dynamically links libz.so.1 when zlib dev headers are present.
+        export LIBZ_SYS_STATIC=1
         cargo build --locked --release "${target_args[@]}" -p conman -p conmanctl
         ARCH="$CONMAN_STATIC_ARCH" scripts/package/linux/build-static-archive.sh \
           "$target_dir" /output

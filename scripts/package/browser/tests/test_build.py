@@ -221,6 +221,7 @@ class BuildOrchestrationTests(unittest.TestCase):
                     call_env["LIBGHOSTTY_VT_SYS_CACHE_ROOT"],
                     "/tmp/conman-zig-cache",
                 )
+                self.assertEqual(call_env["LIBZ_SYS_STATIC"], "1")
                 self.assertEqual(call_env["CONMAN_BROWSER_BUILD_ID"], build_id)
                 self.assertEqual(call_env["GHOSTTY_SOURCE_DIR"], str(paths["ghostty"]))
                 self.assertEqual(call_env["CARGO_TARGET_DIR"], str(paths["target"]))

@@ -148,6 +148,8 @@ def build(args: argparse.Namespace) -> None:
     cargo_environment = base_environment.copy()
     cargo_environment["CARGO_ENCODED_RUSTFLAGS"] = encoded_rustflags
     cargo_environment["LIBGHOSTTY_VT_SYS_CACHE_ROOT"] = ZIG_NEUTRAL_CACHE_ROOT
+    # libz-sys 1.1.33 otherwise dynamically links libz.so.1 when zlib dev headers are present.
+    cargo_environment["LIBZ_SYS_STATIC"] = "1"
 
     def run(command: list[str], *, env: dict[str, str]) -> None:
         subprocess.run(command, cwd=root, env=env, check=True)
