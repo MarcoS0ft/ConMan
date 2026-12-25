@@ -526,6 +526,11 @@ pub(crate) struct SessionUiState {
     /// PS/2 scancodes suppressed while Settings or a blocking modal handled
     /// their key-down so the matching key-up never leaks to RDP after close.
     suppressed_rdp_shortcut_keys: HashSet<(u8, bool)>,
+    /// Read-only default keymap used by the shared browser/WASM UI.
+    keymap: cm_core::Keymap,
+    /// Chord-agnostic release-swallow latch for shortcuts consumed at the
+    /// global / overlay / palette capture layer.
+    global_shortcut_latch: crate::shortcuts::GlobalShortcutReleaseLatch,
     terminal_search: TerminalSearchUiState,
     drop_overlay: BrowserDropOverlayCache,
     session_area_w: f32,
@@ -570,6 +575,8 @@ impl SessionUiState {
             rdp_input_batches: HashMap::new(),
             pressed_rdp_keys: HashMap::new(),
             suppressed_rdp_shortcut_keys: HashSet::new(),
+            keymap: cm_core::Keymap::default(),
+            global_shortcut_latch: crate::shortcuts::GlobalShortcutReleaseLatch::default(),
             terminal_search: TerminalSearchUiState::default(),
             drop_overlay: BrowserDropOverlayCache::default(),
             session_area_w: 0.0,
@@ -2164,7 +2171,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     wire_pane_move(ui, shared);
     wire_session_drag(ui, shared);
     wire_session_lifecycle_actions(ui, shared);
-    wire_global_ctrl_shift_key(ui, shared);
+    wire_global_shortcuts(ui, shared);
     #[cfg(target_arch = "wasm32")]
     wire_browser_quick_connect(ui, shared);
 
@@ -2455,8 +2462,14 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             if ui.get_blocking_modal_open() {
                 return;
             }
-            if crate::input::is_ctrl_comma_shortcut(text.as_str(), special, mods) {
+            let matched_shortcut = crate::input::event_to_key_chord(text.as_str(), special, mods)
+                .and_then(|chord| shared.borrow().sessions.keymap.lookup(chord));
+            if matched_shortcut == Some(crate::shortcuts::ShortcutId::OpenSettings) {
                 ui.invoke_toggle_settings_page();
+                return;
+            }
+            if matched_shortcut == Some(crate::shortcuts::ShortcutId::CommandPalette) {
+                ui.invoke_open_palette();
                 return;
             }
             if ui.get_settings_page_open() {
@@ -2469,19 +2482,35 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 handle_terminal_search_key(&ui, &shared, text.as_str(), special, mods);
                 return;
             }
-            let reserved_action =
-                crate::shortcuts::classify_reserved_shortcut(special, text.as_str(), mods);
-            if is_browser_ctrl_shift_action_enabled(&ui, reserved_action)
-                && dispatch_browser_ctrl_shift_shortcut(&ui, &shared, reserved_action)
-            {
-                return;
-            }
-            if mods & (crate::input::MOD_CTRL | crate::input::MOD_SHIFT)
-                == (crate::input::MOD_CTRL | crate::input::MOD_SHIFT)
-                && matches!(text.as_str(), "c" | "C")
-            {
-                copy_terminal_text(&ui, &shared, TerminalCopyKind::Selection);
-                return;
+            if let Some(id) = matched_shortcut {
+                match id {
+                    crate::shortcuts::ShortcutId::CopySelection => {
+                        copy_terminal_text(&ui, &shared, TerminalCopyKind::Selection);
+                        return;
+                    }
+                    crate::shortcuts::ShortcutId::Paste => {
+                        if cfg!(target_arch = "wasm32")
+                            && let Some(key) = terminal_actions_key(&shared)
+                        {
+                            super::browser_clipboard::paste_terminal_from_user_activation(
+                                &ui,
+                                &shared,
+                                super::BrowserClipboardSessionKey {
+                                    session_id: key.id,
+                                    generation: key.generation,
+                                },
+                            );
+                        }
+                        return;
+                    }
+                    other => {
+                        if is_browser_shortcut_enabled(&ui, other)
+                            && dispatch_browser_shortcut(&ui, &shared, other)
+                        {
+                            return;
+                        }
+                    }
+                }
             }
             if cfg!(target_arch = "wasm32")
                 && is_terminal_paste_shortcut(
@@ -6609,74 +6638,160 @@ fn wire_split_actions(ui: &AppWindow, shared: &SharedUiState) {
     });
 }
 
-fn is_browser_ctrl_shift_action_enabled(
-    ui: &AppWindow,
-    action: crate::shortcuts::CtrlShiftAction,
-) -> bool {
-    use crate::shortcuts::CtrlShiftAction;
-    match action {
-        CtrlShiftAction::SplitHorizontal | CtrlShiftAction::SplitVertical => {
-            ui.get_pane_split_available()
-        }
-        CtrlShiftAction::ClosePane
-        | CtrlShiftAction::FocusPane(_)
-        | CtrlShiftAction::NewTab
-        | CtrlShiftAction::ToggleSidebar
-        | CtrlShiftAction::ToggleSearch => true,
-        CtrlShiftAction::ToggleZoom | CtrlShiftAction::ResizePane(_) => {
-            ui.get_pane_manip_available()
-        }
-        CtrlShiftAction::ToggleBroadcast => ui.get_pane_broadcast_available(),
-        CtrlShiftAction::DetachSession => ui.get_pane_detach_available(),
-        CtrlShiftAction::None => false,
+fn is_browser_shortcut_enabled(ui: &AppWindow, id: crate::shortcuts::ShortcutId) -> bool {
+    use crate::shortcuts::ShortcutId;
+    match id {
+        ShortcutId::SplitRight | ShortcutId::SplitDown => ui.get_pane_split_available(),
+        ShortcutId::CommandPalette
+        | ShortcutId::OpenSettings
+        | ShortcutId::NextTab
+        | ShortcutId::PrevTab
+        | ShortcutId::JumpToHome
+        | ShortcutId::ClosePane
+        | ShortcutId::FocusPaneLeft
+        | ShortcutId::FocusPaneRight
+        | ShortcutId::FocusPaneUp
+        | ShortcutId::FocusPaneDown
+        | ShortcutId::NewTab
+        | ShortcutId::ToggleSidePanel
+        | ShortcutId::FindInTerminal => true,
+        ShortcutId::ZoomPane
+        | ShortcutId::ResizePaneLeft
+        | ShortcutId::ResizePaneRight
+        | ShortcutId::ResizePaneUp
+        | ShortcutId::ResizePaneDown => ui.get_pane_manip_available(),
+        ShortcutId::BroadcastInput => ui.get_pane_broadcast_available(),
+        ShortcutId::DetachPane => ui.get_pane_detach_available(),
+        ShortcutId::CopySelection | ShortcutId::Paste => false,
     }
 }
 
-fn dispatch_browser_ctrl_shift_shortcut(
+fn dispatch_browser_tab_navigation_index(ui: &AppWindow, digit_offset: usize) {
+    let tabs = ui.get_tabs();
+    let count = tabs.row_count();
+    if count == 0 {
+        return;
+    }
+    let home_offset = usize::from(tabs.row_data(0).is_some_and(|t| t.is_home));
+    ui.invoke_defer_tab_select((home_offset + digit_offset) as i32);
+}
+
+fn dispatch_browser_tab_navigation(ui: &AppWindow, id: crate::shortcuts::ShortcutId) -> bool {
+    use crate::shortcuts::ShortcutId;
+    let tabs = ui.get_tabs();
+    let count = tabs.row_count();
+    if count == 0 {
+        return true;
+    }
+    let active = ui.get_active_tab().max(0) as usize;
+    match id {
+        ShortcutId::NextTab => {
+            ui.invoke_defer_tab_select(((active + 1) % count) as i32);
+            true
+        }
+        ShortcutId::PrevTab => {
+            ui.invoke_defer_tab_select(((active + count - 1) % count) as i32);
+            true
+        }
+        ShortcutId::JumpToHome => {
+            if tabs.row_data(0).is_some_and(|t| t.is_home) {
+                ui.invoke_defer_tab_select(0);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn dispatch_browser_shortcut(
     ui: &AppWindow,
     shared: &SharedUiState,
-    action: crate::shortcuts::CtrlShiftAction,
+    id: crate::shortcuts::ShortcutId,
 ) -> bool {
-    use crate::shortcuts::CtrlShiftAction;
-    if !is_browser_ctrl_shift_action_enabled(ui, action) {
+    use crate::shortcuts::ShortcutId;
+    if !is_browser_shortcut_enabled(ui, id) {
         return false;
     }
-    match action {
-        CtrlShiftAction::SplitHorizontal => {
+    match id {
+        ShortcutId::CommandPalette => {
+            ui.invoke_open_palette();
+            true
+        }
+        ShortcutId::OpenSettings => {
+            ui.invoke_toggle_settings_page();
+            true
+        }
+        ShortcutId::NextTab | ShortcutId::PrevTab | ShortcutId::JumpToHome => {
+            if ui.get_editable_focus_active() {
+                return false;
+            }
+            dispatch_browser_tab_navigation(ui, id)
+        }
+        ShortcutId::SplitRight => {
             if active_session_group_id(ui, &shared.borrow()).is_some() {
                 do_browser_split(ui, shared, PaneLayout::HSplit);
             }
             true
         }
-        CtrlShiftAction::SplitVertical => {
+        ShortcutId::SplitDown => {
             if active_session_group_id(ui, &shared.borrow()).is_some() {
                 do_browser_split(ui, shared, PaneLayout::VSplit);
             }
             true
         }
-        CtrlShiftAction::ClosePane => {
+        ShortcutId::ClosePane => {
             close_focused_browser_pane(ui, shared);
             true
         }
-        CtrlShiftAction::FocusPane(dir) => {
+        ShortcutId::FocusPaneUp => {
             if ui.get_launchpad_open()
                 || ui.get_settings_page_open()
                 || ui.get_editable_focus_active()
             {
                 return false;
             }
-            focus_browser_pane_dir(ui, shared, dir);
+            focus_browser_pane_dir(ui, shared, FocusDir::Up);
             true
         }
-        CtrlShiftAction::NewTab => {
+        ShortcutId::FocusPaneDown => {
+            if ui.get_launchpad_open()
+                || ui.get_settings_page_open()
+                || ui.get_editable_focus_active()
+            {
+                return false;
+            }
+            focus_browser_pane_dir(ui, shared, FocusDir::Down);
+            true
+        }
+        ShortcutId::FocusPaneLeft => {
+            if ui.get_launchpad_open()
+                || ui.get_settings_page_open()
+                || ui.get_editable_focus_active()
+            {
+                return false;
+            }
+            focus_browser_pane_dir(ui, shared, FocusDir::Left);
+            true
+        }
+        ShortcutId::FocusPaneRight => {
+            if ui.get_launchpad_open()
+                || ui.get_settings_page_open()
+                || ui.get_editable_focus_active()
+            {
+                return false;
+            }
+            focus_browser_pane_dir(ui, shared, FocusDir::Right);
+            true
+        }
+        ShortcutId::NewTab => {
             ui.invoke_new_tab();
             true
         }
-        CtrlShiftAction::ToggleSidebar => {
+        ShortcutId::ToggleSidePanel => {
             ui.invoke_toggle_sidebar();
             true
         }
-        CtrlShiftAction::ToggleSearch => {
+        ShortcutId::FindInTerminal => {
             if ui.get_terminal_search_open() {
                 close_terminal_search(ui, shared);
             } else if active_session_group_id(ui, &shared.borrow()).is_some() {
@@ -6684,17 +6799,47 @@ fn dispatch_browser_ctrl_shift_shortcut(
             }
             true
         }
-        CtrlShiftAction::ResizePane(dir) => {
+        ShortcutId::ResizePaneUp => {
             if ui.get_launchpad_open()
                 || ui.get_settings_page_open()
                 || ui.get_editable_focus_active()
             {
                 return false;
             }
-            let _ = keyboard_resize_browser_pane(ui, shared, dir);
+            let _ = keyboard_resize_browser_pane(ui, shared, FocusDir::Up);
             true
         }
-        CtrlShiftAction::ToggleZoom => {
+        ShortcutId::ResizePaneDown => {
+            if ui.get_launchpad_open()
+                || ui.get_settings_page_open()
+                || ui.get_editable_focus_active()
+            {
+                return false;
+            }
+            let _ = keyboard_resize_browser_pane(ui, shared, FocusDir::Down);
+            true
+        }
+        ShortcutId::ResizePaneLeft => {
+            if ui.get_launchpad_open()
+                || ui.get_settings_page_open()
+                || ui.get_editable_focus_active()
+            {
+                return false;
+            }
+            let _ = keyboard_resize_browser_pane(ui, shared, FocusDir::Left);
+            true
+        }
+        ShortcutId::ResizePaneRight => {
+            if ui.get_launchpad_open()
+                || ui.get_settings_page_open()
+                || ui.get_editable_focus_active()
+            {
+                return false;
+            }
+            let _ = keyboard_resize_browser_pane(ui, shared, FocusDir::Right);
+            true
+        }
+        ShortcutId::ZoomPane => {
             if ui.get_launchpad_open()
                 || ui.get_settings_page_open()
                 || ui.get_editable_focus_active()
@@ -6704,49 +6849,229 @@ fn dispatch_browser_ctrl_shift_shortcut(
             toggle_browser_pane_zoom(ui, shared);
             true
         }
-        CtrlShiftAction::ToggleBroadcast
-        | CtrlShiftAction::DetachSession
-        | CtrlShiftAction::None => false,
+        ShortcutId::BroadcastInput
+        | ShortcutId::DetachPane
+        | ShortcutId::CopySelection
+        | ShortcutId::Paste => false,
     }
 }
 
-fn wire_global_ctrl_shift_key(ui: &AppWindow, shared: &SharedUiState) {
-    ui.on_global_ctrl_shift_key({
+fn wire_global_shortcuts(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_global_shortcut_pressed({
         let weak = ui.as_weak();
         let shared = shared.clone();
-        move |text, special| {
+        move |text, special, mods| {
+            use crate::shortcuts::{ShortcutId, ShortcutScope, fixed_tab_index_digit};
             let Some(ui) = weak.upgrade() else {
                 return false;
             };
+            shared
+                .borrow_mut()
+                .sessions
+                .global_shortcut_latch
+                .on_fresh_key_pressed(text.as_str(), special, mods);
             if ui.get_close_confirm_open()
                 || ui.get_tab_rename_open()
                 || ui.get_blocking_modal_open()
-                || ui.get_session_actions_open()
-                || ui.get_tab_list_open()
             {
                 return false;
             }
-            let action = crate::shortcuts::classify_ctrl_shift_shortcut(special, text.as_str());
-            if !is_browser_ctrl_shift_action_enabled(&ui, action) {
-                return false;
+            let Some(chord) = crate::input::event_to_key_chord(text.as_str(), special, mods) else {
+                return shared
+                    .borrow()
+                    .sessions
+                    .global_shortcut_latch
+                    .is_tab_nav_latched();
+            };
+
+            if let Some(digit_offset) = fixed_tab_index_digit(chord)
+                && !ui.get_editable_focus_active()
+            {
+                shared
+                    .borrow_mut()
+                    .sessions
+                    .global_shortcut_latch
+                    .arm_chord(text.as_str(), special, mods, true);
+                dispatch_browser_tab_navigation_index(&ui, digit_offset);
+                return true;
             }
-            if ui.get_settings_page_open() {
-                return match action {
-                    crate::shortcuts::CtrlShiftAction::NewTab
-                    | crate::shortcuts::CtrlShiftAction::ToggleSidebar => {
-                        dispatch_browser_ctrl_shift_shortcut(&ui, &shared, action)
+
+            let matched = shared.borrow().sessions.keymap.lookup(chord);
+            if let Some(id) = matched {
+                match id {
+                    ShortcutId::CommandPalette => {
+                        ui.invoke_dismiss_tab_list();
+                        ui.invoke_dismiss_session_actions();
+                        shared
+                            .borrow_mut()
+                            .sessions
+                            .global_shortcut_latch
+                            .arm_chord(text.as_str(), special, mods, false);
+                        ui.invoke_open_palette();
+                        return true;
                     }
-                    _ => true,
+                    ShortcutId::OpenSettings => {
+                        ui.invoke_dismiss_tab_list();
+                        ui.invoke_dismiss_session_actions();
+                        shared
+                            .borrow_mut()
+                            .sessions
+                            .global_shortcut_latch
+                            .arm_chord(text.as_str(), special, mods, false);
+                        ui.invoke_toggle_settings_page();
+                        return true;
+                    }
+                    ShortcutId::NextTab | ShortcutId::PrevTab | ShortcutId::JumpToHome => {
+                        if ui.get_editable_focus_active() {
+                            return false;
+                        }
+                        shared
+                            .borrow_mut()
+                            .sessions
+                            .global_shortcut_latch
+                            .arm_chord(text.as_str(), special, mods, true);
+                        return dispatch_browser_tab_navigation(&ui, id);
+                    }
+                    _ => {}
+                }
+            }
+
+            if shared
+                .borrow()
+                .sessions
+                .global_shortcut_latch
+                .is_tab_nav_latched()
+            {
+                return true;
+            }
+
+            if (ui.get_launchpad_open() || ui.get_settings_page_open())
+                && !ui.get_session_actions_open()
+                && !ui.get_tab_list_open()
+                && let Some(id) = matched
+                && is_browser_shortcut_enabled(&ui, id)
+            {
+                if ui.get_settings_page_open() {
+                    return match id.scope() {
+                        ShortcutScope::ShellAndSession => {
+                            shared
+                                .borrow_mut()
+                                .sessions
+                                .global_shortcut_latch
+                                .arm_chord(text.as_str(), special, mods, false);
+                            dispatch_browser_shortcut(&ui, &shared, id)
+                        }
+                        ShortcutScope::Session => {
+                            shared
+                                .borrow_mut()
+                                .sessions
+                                .global_shortcut_latch
+                                .arm_chord(text.as_str(), special, mods, false);
+                            true
+                        }
+                        _ => false,
+                    };
+                }
+                return match id.scope() {
+                    ShortcutScope::ShellAndSession | ShortcutScope::Session => {
+                        shared
+                            .borrow_mut()
+                            .sessions
+                            .global_shortcut_latch
+                            .arm_chord(text.as_str(), special, mods, false);
+                        dispatch_browser_shortcut(&ui, &shared, id)
+                    }
+                    _ => false,
                 };
             }
-            if matches!(
-                action,
-                crate::shortcuts::CtrlShiftAction::FocusPane(_)
-                    | crate::shortcuts::CtrlShiftAction::ToggleZoom
-            ) {
+
+            false
+        }
+    });
+
+    ui.on_global_shortcut_released({
+        let shared = shared.clone();
+        move |text, special, mods| {
+            shared
+                .borrow_mut()
+                .sessions
+                .global_shortcut_latch
+                .on_key_released(text.as_str(), special, mods)
+        }
+    });
+
+    ui.on_global_overlay_shortcut_pressed({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |text, special, mods| {
+            use crate::shortcuts::ShortcutId;
+            let Some(ui) = weak.upgrade() else {
+                return false;
+            };
+            if ui.get_blocking_modal_open() {
                 return false;
             }
-            dispatch_browser_ctrl_shift_shortcut(&ui, &shared, action)
+            let Some(chord) = crate::input::event_to_key_chord(text.as_str(), special, mods) else {
+                return false;
+            };
+            match shared.borrow().sessions.keymap.lookup(chord) {
+                Some(ShortcutId::CommandPalette) => {
+                    ui.invoke_dismiss_tab_list();
+                    ui.invoke_dismiss_session_actions();
+                    shared
+                        .borrow_mut()
+                        .sessions
+                        .global_shortcut_latch
+                        .arm_chord(text.as_str(), special, mods, false);
+                    ui.invoke_open_palette();
+                    true
+                }
+                Some(ShortcutId::OpenSettings) => {
+                    ui.invoke_dismiss_tab_list();
+                    ui.invoke_dismiss_session_actions();
+                    shared
+                        .borrow_mut()
+                        .sessions
+                        .global_shortcut_latch
+                        .arm_chord(text.as_str(), special, mods, false);
+                    ui.invoke_toggle_settings_page();
+                    true
+                }
+                _ => false,
+            }
+        }
+    });
+
+    ui.on_palette_shortcut_pressed({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move |text, special, mods| {
+            use crate::shortcuts::ShortcutId;
+            let Some(ui) = weak.upgrade() else {
+                return false;
+            };
+            if ui.get_blocking_modal_open() {
+                return false;
+            }
+            let Some(chord) = crate::input::event_to_key_chord(text.as_str(), special, mods) else {
+                return false;
+            };
+            if shared
+                .borrow()
+                .sessions
+                .keymap
+                .matches(ShortcutId::OpenSettings, chord)
+            {
+                shared
+                    .borrow_mut()
+                    .sessions
+                    .global_shortcut_latch
+                    .arm_chord(text.as_str(), special, mods, false);
+                ui.invoke_close_palette();
+                ui.invoke_open_settings_page();
+                return true;
+            }
+            false
         }
     });
 }
@@ -7766,9 +8091,13 @@ fn handle_terminal_search_key(
     special: i32,
     mods: i32,
 ) {
-    let ctrl_shift = mods & (crate::input::MOD_CTRL | crate::input::MOD_SHIFT)
-        == (crate::input::MOD_CTRL | crate::input::MOD_SHIFT);
-    if ctrl_shift && matches!(text, "f" | "F") {
+    if let Some(chord) = crate::input::event_to_key_chord(text, special, mods)
+        && shared
+            .borrow()
+            .sessions
+            .keymap
+            .matches(crate::shortcuts::ShortcutId::FindInTerminal, chord)
+    {
         close_terminal_search(ui, shared);
         return;
     }
@@ -8602,7 +8931,9 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
                 return;
             }
             if ui.get_blocking_modal_open() {
-                if let Some(scancode) = crate::input::rdp_scancode_for_key(text.as_str(), special) {
+                if let Some(scancode) =
+                    crate::input::rdp_scancode_for_event(text.as_str(), special, mods)
+                {
                     shared
                         .borrow_mut()
                         .sessions
@@ -8611,10 +8942,29 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
                 }
                 return;
             }
-            if crate::input::is_ctrl_comma_shortcut(text.as_str(), special, mods) {
+            let matched_chord = crate::input::event_to_key_chord(text.as_str(), special, mods);
+            let matched_shortcut =
+                matched_chord.and_then(|chord| shared.borrow().sessions.keymap.lookup(chord));
+            if let Some(crate::shortcuts::ShortcutId::OpenSettings) = matched_shortcut {
                 ui.invoke_rdp_release_keys();
                 ui.invoke_toggle_settings_page();
-                if let Some(scancode) = crate::input::char_to_ps2_scancode(",", 0) {
+                if let Some(scancode) =
+                    matched_chord.and_then(|c| crate::input::key_token_to_ps2_scancode(c.key))
+                {
+                    shared
+                        .borrow_mut()
+                        .sessions
+                        .suppressed_rdp_shortcut_keys
+                        .insert(scancode);
+                }
+                return;
+            }
+            if let Some(crate::shortcuts::ShortcutId::CommandPalette) = matched_shortcut {
+                ui.invoke_rdp_release_keys();
+                ui.invoke_open_palette();
+                if let Some(scancode) =
+                    matched_chord.and_then(|c| crate::input::key_token_to_ps2_scancode(c.key))
+                {
                     shared
                         .borrow_mut()
                         .sessions
@@ -8633,7 +8983,9 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
                         .insert((0x01, false));
                     return;
                 }
-                if let Some(scancode) = crate::input::rdp_scancode_for_key(text.as_str(), special) {
+                if let Some(scancode) =
+                    crate::input::rdp_scancode_for_event(text.as_str(), special, mods)
+                {
                     shared
                         .borrow_mut()
                         .sessions
@@ -8642,19 +8994,22 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
                 }
                 return;
             }
-            let action = crate::shortcuts::classify_reserved_shortcut(special, text.as_str(), mods);
-            if is_browser_ctrl_shift_action_enabled(&ui, action) {
-                let handled_in_rdp = !matches!(
-                    action,
-                    crate::shortcuts::CtrlShiftAction::FocusPane(_)
-                        | crate::shortcuts::CtrlShiftAction::ResizePane(_)
-                        | crate::shortcuts::CtrlShiftAction::ToggleZoom
-                ) || !ui.get_editable_focus_active();
+            if let Some(id) = matched_shortcut
+                && id.scope() != crate::shortcuts::ShortcutScope::TerminalOnly
+                && is_browser_shortcut_enabled(&ui, id)
+            {
+                let handled_in_rdp = match id.scope() {
+                    crate::shortcuts::ShortcutScope::PaneSpatial
+                    | crate::shortcuts::ShortcutScope::TabNavigation => {
+                        !ui.get_editable_focus_active()
+                    }
+                    _ => true,
+                };
                 if handled_in_rdp {
                     ui.invoke_rdp_release_keys();
-                    let _ = dispatch_browser_ctrl_shift_shortcut(&ui, &shared, action);
+                    let _ = dispatch_browser_shortcut(&ui, &shared, id);
                     if let Some(scancode) =
-                        crate::input::rdp_scancode_for_key(text.as_str(), special)
+                        matched_chord.and_then(|c| crate::input::key_token_to_ps2_scancode(c.key))
                     {
                         shared
                             .borrow_mut()
@@ -8665,7 +9020,9 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
                     return;
                 }
             }
-            if let Some(scancode) = crate::input::rdp_scancode_for_key(text.as_str(), special) {
+            if let Some(scancode) =
+                crate::input::rdp_scancode_for_event(text.as_str(), special, mods)
+            {
                 shared
                     .borrow_mut()
                     .sessions
@@ -8690,7 +9047,7 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
                 refresh_close_confirm_key_guard(&state.sessions, &ui);
                 if paired_close_modal || ui.get_close_confirm_open() {
                     if let Some(scancode) =
-                        crate::input::rdp_scancode_for_key(text.as_str(), special)
+                        crate::input::rdp_scancode_for_event(text.as_str(), special, mods)
                     {
                         state
                             .sessions
@@ -8700,7 +9057,8 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
                     return;
                 }
             }
-            if let Some(scancode) = crate::input::rdp_scancode_for_key(text.as_str(), special)
+            if let Some(scancode) =
+                crate::input::rdp_scancode_for_event(text.as_str(), special, mods)
                 && shared
                     .borrow_mut()
                     .sessions
@@ -17685,10 +18043,10 @@ mod tests {
 
         // Global Ctrl+Shift: Arrows pass through on Home/global (false), E toggles sidebar (true),
         // and unwired B/D return false while their flags are false (Enter also passes through on Home).
-        assert!(!ui.invoke_global_ctrl_shift_key("".into(), 7));
-        assert!(!ui.invoke_global_ctrl_shift_key("b".into(), 0));
-        assert!(!ui.invoke_global_ctrl_shift_key("d".into(), 0));
-        assert!(!ui.invoke_global_ctrl_shift_key("".into(), 1));
+        assert!(!ui.invoke_global_shortcut_pressed("".into(), 7, cs));
+        assert!(!ui.invoke_global_shortcut_pressed("b".into(), 0, cs));
+        assert!(!ui.invoke_global_shortcut_pressed("d".into(), 0, cs));
+        assert!(!ui.invoke_global_shortcut_pressed("".into(), 1, cs));
     }
 
     #[test]

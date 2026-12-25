@@ -1,313 +1,379 @@
-//! Single source of truth for application keyboard shortcut strings.
+//! Single source of truth for application keyboard shortcuts, dynamic
+//! `Keymap`-backed UI projections, and the chord-agnostic global release latch.
 //!
-//! Both the Command Palette's `shortcut` column and the Home (Launchpad)
-//! compact shortcut reference read from [`SHORTCUTS`], so displayed shortcut
-//! strings cannot drift between surfaces. Compiled for both native and
-//! `wasm32` consumers.
+//! Delegates shortcut identities, chords, validation, and conflict rules to
+//! `cm_core::keymap`, and projects active bindings onto Home (`launchpad-shortcuts`),
+//! Settings (`SettingsShortcutItem`), Command Palette, `SessionActionsMenu`,
+//! and hover tooltips. Compiled for both native and `wasm32` consumers.
 
-use cm_core::pane::FocusDir;
+use std::collections::BTreeSet;
+
+pub use cm_core::{
+    KeyChord, KeyToken, Keymap, ModifierFlags, ShortcutId, ShortcutScope, ShortcutValidationError,
+    validate_safe_chord,
+};
 use slint::SharedString;
 
-use crate::ShortcutRefItem;
 use crate::input;
+use crate::{SettingsShortcutItem, ShortcutRefItem};
 
-/// Stable identifier for every application shortcut entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ShortcutId {
-    CommandPalette,
-    OpenSettings,
-    NewTab,
-    SplitRight,
-    SplitDown,
-    MoveFocus,
-    ClosePane,
-    DetachPane,
-    BroadcastInput,
-    FindInTerminal,
-    SwitchTabs,
-    ToggleSidePanel,
-    ZoomPane,
-    CopySelection,
-    Paste,
-}
-
-/// One structured shortcut reference entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ShortcutEntry {
-    pub id: ShortcutId,
-    pub label: &'static str,
-    pub shortcut: &'static str,
-    pub show_on_home: bool,
-}
-
-/// Authoritative application shortcut table.
+/// Built-in default shortcut string for `id`.
 ///
-/// Every shortcut string here mirrors the real wired bindings in
-/// `ui/app.slint` (`global-shortcuts` / `tab-navigation-key`) and
-/// `controller/sessions.rs` (`classify_ctrl_shift_shortcut` /
-/// `classify_terminal_clipboard_shortcut`), plus `Ctrl+,` for Settings
-/// (whose global binding lands in P14.9b).
-pub const SHORTCUTS: &[ShortcutEntry] = &[
-    ShortcutEntry {
-        id: ShortcutId::CommandPalette,
-        label: "Command palette",
-        shortcut: "Ctrl+K",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::OpenSettings,
-        label: "Settings",
-        shortcut: "Ctrl+,",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::NewTab,
-        label: "New tab",
-        shortcut: "Ctrl+Shift+T",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::SplitRight,
-        label: "Split right",
-        shortcut: "Ctrl+Shift+\\",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::SplitDown,
-        label: "Split down",
-        shortcut: "Ctrl+Shift+-",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::MoveFocus,
-        label: "Move focus",
-        shortcut: "Ctrl+Shift+Arrows",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::ClosePane,
-        label: "Close pane",
-        shortcut: "Ctrl+Shift+W",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::DetachPane,
-        label: "Detach pane",
-        shortcut: "Ctrl+Shift+D",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::BroadcastInput,
-        label: "Broadcast input",
-        shortcut: "Ctrl+Shift+B",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::FindInTerminal,
-        label: "Find in terminal",
-        shortcut: "Ctrl+Shift+F",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::SwitchTabs,
-        label: "Switch tabs",
-        shortcut: "Ctrl+Tab / Ctrl+1-9",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::ToggleSidePanel,
-        label: "Toggle side panel",
-        shortcut: "Ctrl+Shift+E",
-        show_on_home: true,
-    },
-    ShortcutEntry {
-        id: ShortcutId::ZoomPane,
-        label: "Zoom pane",
-        shortcut: "Ctrl+Shift+Enter",
-        show_on_home: false,
-    },
-    ShortcutEntry {
-        id: ShortcutId::CopySelection,
-        label: "Copy selection",
-        shortcut: "Ctrl+Shift+C",
-        show_on_home: false,
-    },
-    ShortcutEntry {
-        id: ShortcutId::Paste,
-        label: "Paste",
-        shortcut: "Ctrl+Shift+V",
-        show_on_home: false,
-    },
-];
-
-/// Look up the display shortcut string for `id` directly from [`SHORTCUTS`].
+/// Matches `id.default_chord().to_string()` verbatim (enforced by unit tests)
+/// while keeping a zero-allocation `const fn` signature for callers and tests.
 #[must_use]
 pub const fn shortcut_keys(id: ShortcutId) -> &'static str {
-    let mut i = 0;
-    while i < SHORTCUTS.len() {
-        if SHORTCUTS[i].id as usize == id as usize {
-            return SHORTCUTS[i].shortcut;
-        }
-        i += 1;
+    match id {
+        ShortcutId::CommandPalette => "Ctrl+K",
+        ShortcutId::OpenSettings => "Ctrl+,",
+        ShortcutId::NextTab => "Ctrl+Tab",
+        ShortcutId::PrevTab => "Ctrl+Shift+Tab",
+        ShortcutId::JumpToHome => "Ctrl+0",
+        ShortcutId::NewTab => "Ctrl+Shift+T",
+        ShortcutId::ToggleSidePanel => "Ctrl+Shift+E",
+        ShortcutId::SplitRight => "Ctrl+Shift+\\",
+        ShortcutId::SplitDown => "Ctrl+Shift+-",
+        ShortcutId::ClosePane => "Ctrl+Shift+W",
+        ShortcutId::DetachPane => "Ctrl+Shift+D",
+        ShortcutId::BroadcastInput => "Ctrl+Shift+B",
+        ShortcutId::ZoomPane => "Ctrl+Shift+Enter",
+        ShortcutId::FocusPaneLeft => "Ctrl+Shift+Left",
+        ShortcutId::FocusPaneRight => "Ctrl+Shift+Right",
+        ShortcutId::FocusPaneUp => "Ctrl+Shift+Up",
+        ShortcutId::FocusPaneDown => "Ctrl+Shift+Down",
+        ShortcutId::ResizePaneLeft => "Ctrl+Shift+Alt+Left",
+        ShortcutId::ResizePaneRight => "Ctrl+Shift+Alt+Right",
+        ShortcutId::ResizePaneUp => "Ctrl+Shift+Alt+Up",
+        ShortcutId::ResizePaneDown => "Ctrl+Shift+Alt+Down",
+        ShortcutId::FindInTerminal => "Ctrl+Shift+F",
+        ShortcutId::CopySelection => "Ctrl+Shift+C",
+        ShortcutId::Paste => "Ctrl+Shift+V",
     }
-    ""
 }
 
-/// Build the Home (Launchpad) shortcut reference rows from [`SHORTCUTS`].
+/// Active display shortcut string for `id` from `keymap` (`""` when unbound).
+#[must_use]
+pub fn shortcut_keys_for(keymap: &Keymap, id: ShortcutId) -> String {
+    keymap
+        .get(id)
+        .map_or_else(String::new, |chord| chord.to_string())
+}
+
+/// Returns `Some(0..=8)` when `chord` is the fixed, non-rebindable `Ctrl+1`..`Ctrl+9`
+/// indexed tab jump family.
+#[must_use]
+pub(crate) const fn fixed_tab_index_digit(chord: KeyChord) -> Option<usize> {
+    if chord.mods.bits() != ModifierFlags::CTRL.bits() {
+        return None;
+    }
+    match chord.key {
+        KeyToken::Digit1 => Some(0),
+        KeyToken::Digit2 => Some(1),
+        KeyToken::Digit3 => Some(2),
+        KeyToken::Digit4 => Some(3),
+        KeyToken::Digit5 => Some(4),
+        KeyToken::Digit6 => Some(5),
+        KeyToken::Digit7 => Some(6),
+        KeyToken::Digit8 => Some(7),
+        KeyToken::Digit9 => Some(8),
+        _ => None,
+    }
+}
+
+/// Build the Home (Launchpad) shortcut reference rows for the default keymap
+/// with full desktop capabilities.
 #[must_use]
 pub fn home_shortcut_items() -> Vec<ShortcutRefItem> {
-    home_shortcut_items_for_capabilities(true, true)
+    home_shortcut_items_for_keymap(&Keymap::default(), true, true)
 }
 
-/// Build the Home (Launchpad) shortcut reference rows from [`SHORTCUTS`],
-/// omitting native-only shortcuts when the active composition does not
-/// provide detach or broadcast support.
+/// Build the Home (Launchpad) shortcut reference rows for the default keymap,
+/// omitting native-only shortcuts when the active composition does not provide
+/// detach or broadcast support.
 #[must_use]
 pub fn home_shortcut_items_for_capabilities(
     supports_detach: bool,
     supports_broadcast: bool,
 ) -> Vec<ShortcutRefItem> {
-    SHORTCUTS
-        .iter()
-        .filter(|entry| {
-            entry.show_on_home
-                && match entry.id {
-                    ShortcutId::DetachPane => supports_detach,
-                    ShortcutId::BroadcastInput => supports_broadcast,
-                    _ => true,
-                }
-        })
-        .map(|entry| ShortcutRefItem {
-            label: SharedString::from(entry.label),
-            shortcut: SharedString::from(entry.shortcut),
+    home_shortcut_items_for_keymap(&Keymap::default(), supports_detach, supports_broadcast)
+}
+
+/// Build the Home (Launchpad) shortcut reference rows from a live `Keymap` and
+/// active capability flags.
+///
+/// Summarizes uniform directional `FocusPane*` bindings as `"{M}+Arrows"` (e.g.
+/// `"Ctrl+Shift+Arrows"` by default or `"Ctrl+Alt+Arrows"` if rebound uniformly)
+/// and `"Switch tabs"` as `"{NextTab} / Ctrl+1-9"` (or `"Ctrl+1-9"` when
+/// `NextTab` is unbound). Omits any optional entry whose binding is `None`.
+#[must_use]
+pub fn home_shortcut_items_for_keymap(
+    keymap: &Keymap,
+    supports_detach: bool,
+    supports_broadcast: bool,
+) -> Vec<ShortcutRefItem> {
+    let mut items = Vec::with_capacity(12);
+    let push_single = |items: &mut Vec<ShortcutRefItem>, label: &str, id: ShortcutId| {
+        if let Some(chord) = keymap.get(id) {
+            items.push(ShortcutRefItem {
+                label: SharedString::from(label),
+                shortcut: SharedString::from(chord.to_string()),
+            });
+        }
+    };
+
+    push_single(&mut items, "Command palette", ShortcutId::CommandPalette);
+    push_single(&mut items, "Settings", ShortcutId::OpenSettings);
+    push_single(&mut items, "New tab", ShortcutId::NewTab);
+    push_single(&mut items, "Split right", ShortcutId::SplitRight);
+    push_single(&mut items, "Split down", ShortcutId::SplitDown);
+
+    if let Some(move_focus) = format_home_move_focus(keymap) {
+        items.push(ShortcutRefItem {
+            label: SharedString::from("Move focus"),
+            shortcut: SharedString::from(move_focus),
+        });
+    }
+
+    push_single(&mut items, "Close pane", ShortcutId::ClosePane);
+    if supports_detach {
+        push_single(&mut items, "Detach pane", ShortcutId::DetachPane);
+    }
+    if supports_broadcast {
+        push_single(&mut items, "Broadcast input", ShortcutId::BroadcastInput);
+    }
+    push_single(&mut items, "Find in terminal", ShortcutId::FindInTerminal);
+
+    let switch_tabs = match keymap.get(ShortcutId::NextTab) {
+        Some(next_tab) => format!("{next_tab} / Ctrl+1-9"),
+        None => "Ctrl+1-9".to_owned(),
+    };
+    items.push(ShortcutRefItem {
+        label: SharedString::from("Switch tabs"),
+        shortcut: SharedString::from(switch_tabs),
+    });
+
+    push_single(&mut items, "Toggle side panel", ShortcutId::ToggleSidePanel);
+
+    items
+}
+
+fn format_home_move_focus(keymap: &Keymap) -> Option<String> {
+    let left = keymap.get(ShortcutId::FocusPaneLeft);
+    let right = keymap.get(ShortcutId::FocusPaneRight);
+    let up = keymap.get(ShortcutId::FocusPaneUp);
+    let down = keymap.get(ShortcutId::FocusPaneDown);
+
+    if let (Some(l), Some(r), Some(u), Some(d)) = (left, right, up, down)
+        && l.key == KeyToken::Left
+        && r.key == KeyToken::Right
+        && u.key == KeyToken::Up
+        && d.key == KeyToken::Down
+        && l.mods == r.mods
+        && l.mods == u.mods
+        && l.mods == d.mods
+    {
+        let prefix = format_modifier_prefix(l.mods);
+        return Some(format!("{prefix}Arrows"));
+    }
+
+    let parts: Vec<String> = [left, right, up, down]
+        .into_iter()
+        .flatten()
+        .map(|chord| chord.to_string())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" / "))
+    }
+}
+
+fn format_modifier_prefix(mods: ModifierFlags) -> String {
+    let mut out = String::new();
+    if mods.ctrl() {
+        out.push_str("Ctrl+");
+    }
+    if mods.shift() {
+        out.push_str("Shift+");
+    }
+    if mods.alt() {
+        out.push_str("Alt+");
+    }
+    out
+}
+
+/// Build the 24-element `SettingsShortcutItem` model indexed by
+/// `ShortcutId::index()` for `SettingsPanel`.
+#[must_use]
+pub fn settings_shortcut_items(
+    keymap: &Keymap,
+    query: &str,
+    detach_available: bool,
+    broadcast_available: bool,
+    error_for: Option<(ShortcutId, &str)>,
+) -> Vec<SettingsShortcutItem> {
+    ShortcutId::ALL
+        .into_iter()
+        .map(|id| {
+            let binding = keymap.get(id);
+            let keys = binding.map_or_else(|| "Unbound".to_owned(), |c| c.to_string());
+            let error_text = error_for
+                .filter(|(err_id, _)| *err_id == id)
+                .map_or("", |(_, msg)| msg);
+            let visible = crate::settings_search::shortcut_row_matches_query(
+                id,
+                keymap,
+                query,
+                detach_available,
+                broadcast_available,
+            );
+            SettingsShortcutItem {
+                id: id.index() as i32,
+                action: SharedString::from(id.label()),
+                keys: SharedString::from(keys),
+                is_unbound: binding.is_none(),
+                is_modified: keymap.is_modified(id),
+                is_essential: id.is_essential(),
+                visible,
+                error_text: SharedString::from(error_text),
+            }
         })
         .collect()
 }
 
-/// Reserved `Ctrl+Shift` (and `Ctrl+Shift+Alt`) shortcut layer shared across
-/// terminal, RDP, and global/Home focus contexts on both native and browser.
-/// `special`/`text` use the same encoding packed by `TerminalSurface` /
-/// `RdpSurface` / `global-shortcuts` in `app.slint`. Text-editing chords
-/// (`Ctrl+Shift+C/V`) are intentionally excluded and remain terminal-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CtrlShiftAction {
-    /// `Ctrl+Shift+\` or `Ctrl+Shift+|` — horizontal split (side-by-side).
-    SplitHorizontal,
-    /// `Ctrl+Shift+-` or `Ctrl+Shift+_` — vertical split (top/bottom).
-    SplitVertical,
-    /// `Ctrl+Shift+B` — toggle input broadcast.
-    ToggleBroadcast,
-    /// `Ctrl+Shift+W` — close focused pane (or active tab when unsplit).
-    ClosePane,
-    /// `Ctrl+Shift+D` — detach focused session.
-    DetachSession,
-    /// `Ctrl+Shift+Arrows` — move pane focus in a screen direction.
-    FocusPane(FocusDir),
-    /// `Ctrl+Shift+Alt+Arrows` — resize the divider adjacent to the focused pane.
-    ResizePane(FocusDir),
-    /// `Ctrl+Shift+Enter` — toggle zoom on the focused split pane.
-    ToggleZoom,
-    /// `Ctrl+Shift+T` — open a new local tab.
-    NewTab,
-    /// `Ctrl+Shift+E` — toggle the side panel.
-    ToggleSidebar,
-    /// `Ctrl+Shift+F` — toggle terminal scrollback search.
-    ToggleSearch,
-    /// Not one of the reserved layer's shortcuts.
-    None,
+/// Chord-agnostic release-swallow latch shared by native (`controller`) and
+/// browser (`application_ui`) global shortcut capture layers.
+///
+/// Tracks the physical PS/2 scancode(s) and modifier bitmask of any shortcut
+/// consumed at the `global-shortcuts` / `CommandPalette` / overlay capture
+/// layer so delayed `KeyReleased` events arriving *after* a 1 ms focus-return
+/// timer refocuses `RdpSurface` are swallowed before reaching RDP.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct GlobalShortcutReleaseLatch {
+    swallowed_scancodes: BTreeSet<(u8, bool)>,
+    swallowed_modifiers: i32,
+    tab_nav_modifier_mask: i32,
+    swallow_escape: bool,
 }
 
-/// Classify a `Ctrl+Shift` chord from Slint's packed `(special, text)` tuple.
-#[must_use]
-pub(crate) fn classify_ctrl_shift_shortcut(special: i32, text: &str) -> CtrlShiftAction {
-    match (special, text) {
-        (0, "\\" | "|") => CtrlShiftAction::SplitHorizontal,
-        (0, "-" | "_") => CtrlShiftAction::SplitVertical,
-        (0, "b" | "B") => CtrlShiftAction::ToggleBroadcast,
-        (0, "w" | "W") => CtrlShiftAction::ClosePane,
-        (0, "d" | "D") => CtrlShiftAction::DetachSession,
-        (5, _) => CtrlShiftAction::FocusPane(FocusDir::Up),
-        (6, _) => CtrlShiftAction::FocusPane(FocusDir::Down),
-        (7, _) => CtrlShiftAction::FocusPane(FocusDir::Left),
-        (8, _) => CtrlShiftAction::FocusPane(FocusDir::Right),
-        (1, _) => CtrlShiftAction::ToggleZoom,
-        (0, "t" | "T") => CtrlShiftAction::NewTab,
-        (0, "e" | "E") => CtrlShiftAction::ToggleSidebar,
-        (0, "f" | "F") => CtrlShiftAction::ToggleSearch,
-        _ => CtrlShiftAction::None,
-    }
-}
+impl GlobalShortcutReleaseLatch {
+    const BINDABLE_MODS: i32 = input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT;
 
-/// Classify a reserved `Ctrl+Shift` or `Ctrl+Shift+Alt` chord from Slint's
-/// packed `(special, text, mods)` tuple.
-#[must_use]
-pub(crate) fn classify_reserved_shortcut(special: i32, text: &str, mods: i32) -> CtrlShiftAction {
-    const ALL_MODS: i32 = input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT | input::MOD_META;
-    match mods & ALL_MODS {
-        m if m == (input::MOD_CTRL | input::MOD_SHIFT) => {
-            classify_ctrl_shift_shortcut(special, text)
+    /// Arm release suppression for a consumed shortcut chord.
+    pub(crate) fn arm_chord(&mut self, text: &str, special: i32, mods: i32, is_tab_nav: bool) {
+        if let Some(scancode) = input::rdp_scancode_for_event(text, special, mods) {
+            self.swallowed_scancodes.insert(scancode);
         }
-        m if m == (input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT) => match special {
-            5 => CtrlShiftAction::ResizePane(FocusDir::Up),
-            6 => CtrlShiftAction::ResizePane(FocusDir::Down),
-            7 => CtrlShiftAction::ResizePane(FocusDir::Left),
-            8 => CtrlShiftAction::ResizePane(FocusDir::Right),
-            _ => CtrlShiftAction::None,
-        },
-        _ => CtrlShiftAction::None,
+        let bindable = mods & Self::BINDABLE_MODS;
+        self.swallowed_modifiers |= bindable;
+        if is_tab_nav && bindable != 0 {
+            self.tab_nav_modifier_mask |= bindable;
+        }
+    }
+
+    /// Arm single-shot `Escape` release suppression (e.g. after cancelling
+    /// shortcut recording with `Esc`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn arm_escape(&mut self) {
+        self.swallow_escape = true;
+        self.swallowed_scancodes.insert((0x01, false));
+    }
+
+    /// Defensively clear stale latches when a fresh unrelated `KeyPressed`
+    /// arrives (e.g. when a test or focus loss dropped earlier `KeyReleased`
+    /// events — P14.13a rule).
+    pub(crate) fn on_fresh_key_pressed(&mut self, text: &str, special: i32, mods: i32) {
+        if special != 4 {
+            self.swallow_escape = false;
+            self.swallowed_scancodes.remove(&(0x01, false));
+        }
+        if self.tab_nav_modifier_mask != 0
+            && (mods & self.tab_nav_modifier_mask) != self.tab_nav_modifier_mask
+        {
+            self.tab_nav_modifier_mask = 0;
+        }
+        if input::is_modifier_special(special) {
+            let bit = input::modifier_bit_for_special(special);
+            if (self.swallowed_modifiers & bit) == 0 && self.tab_nav_modifier_mask == 0 {
+                self.swallowed_scancodes.clear();
+                self.swallowed_modifiers = 0;
+            }
+            return;
+        }
+        let sc = input::rdp_scancode_for_event(text, special, mods);
+        let is_same_swallowed_key = sc.is_some_and(|s| self.swallowed_scancodes.contains(&s));
+        if !is_same_swallowed_key && self.tab_nav_modifier_mask == 0 {
+            self.swallowed_scancodes.clear();
+            self.swallowed_modifiers = 0;
+        }
+    }
+
+    /// Returns `true` when `tab_nav_modifier_mask` is still actively held.
+    #[must_use]
+    pub(crate) const fn is_tab_nav_latched(&self) -> bool {
+        self.tab_nav_modifier_mask != 0
+    }
+
+    /// Check and consume a `KeyReleased` event. Returns `true` if the release
+    /// belongs to a swallowed chord/modifier and must be accepted at the
+    /// capture layer instead of reaching a focused surface.
+    pub(crate) fn on_key_released(&mut self, text: &str, special: i32, mods: i32) -> bool {
+        if self.swallow_escape && special == 4 {
+            self.swallow_escape = false;
+            self.swallowed_scancodes.remove(&(0x01, false));
+            return true;
+        }
+        if input::is_modifier_special(special) {
+            let bit = input::modifier_bit_for_special(special);
+            let mut swallowed = false;
+            if (self.swallowed_modifiers & bit) != 0 {
+                self.swallowed_modifiers &= !bit;
+                swallowed = true;
+            }
+            if (self.tab_nav_modifier_mask & bit) != 0 {
+                self.tab_nav_modifier_mask &= !bit;
+                swallowed = true;
+            }
+            if self.tab_nav_modifier_mask != 0 {
+                swallowed = true;
+            }
+            return swallowed;
+        }
+        if let Some(scancode) = input::rdp_scancode_for_event(text, special, mods)
+            && self.swallowed_scancodes.remove(&scancode)
+        {
+            return true;
+        }
+        self.tab_nav_modifier_mask != 0
+    }
+
+    /// Clear every pending swallow latch.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clear(&mut self) {
+        self.swallowed_scancodes.clear();
+        self.swallowed_modifiers = 0;
+        self.tab_nav_modifier_mask = 0;
+        self.swallow_escape = false;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
 
     #[test]
-    fn shortcuts_table_is_complete_unique_and_non_empty() {
-        let mut seen_ids = HashSet::new();
-        let mut seen_keys = HashSet::new();
-        for entry in SHORTCUTS {
-            assert!(
-                seen_ids.insert(entry.id),
-                "duplicate shortcut id {:?}",
-                entry.id
+    fn default_shortcut_keys_match_cm_core_defaults() {
+        let defaults = Keymap::default();
+        for id in ShortcutId::ALL {
+            assert_eq!(
+                shortcut_keys(id),
+                id.default_chord().to_string(),
+                "const shortcut_keys drifted from cm_core default for {id:?}"
             );
-            assert!(!entry.label.is_empty(), "empty label for {:?}", entry.id);
-            assert!(
-                !entry.shortcut.is_empty(),
-                "empty shortcut for {:?}",
-                entry.id
+            assert_eq!(
+                shortcut_keys_for(&defaults, id),
+                id.default_chord().to_string()
             );
-            assert!(
-                seen_keys.insert(entry.shortcut),
-                "duplicate shortcut string {:?}",
-                entry.shortcut
-            );
-            assert_eq!(shortcut_keys(entry.id), entry.shortcut);
-        }
-
-        let all_ids = [
-            ShortcutId::CommandPalette,
-            ShortcutId::OpenSettings,
-            ShortcutId::NewTab,
-            ShortcutId::SplitRight,
-            ShortcutId::SplitDown,
-            ShortcutId::MoveFocus,
-            ShortcutId::ClosePane,
-            ShortcutId::DetachPane,
-            ShortcutId::BroadcastInput,
-            ShortcutId::FindInTerminal,
-            ShortcutId::SwitchTabs,
-            ShortcutId::ToggleSidePanel,
-            ShortcutId::ZoomPane,
-            ShortcutId::CopySelection,
-            ShortcutId::Paste,
-        ];
-        assert_eq!(SHORTCUTS.len(), all_ids.len());
-        for id in all_ids {
-            assert!(seen_ids.contains(&id), "missing id {id:?} from SHORTCUTS");
         }
     }
 
@@ -379,159 +445,75 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_shift_t_is_new_tab() {
-        assert_eq!(
-            classify_ctrl_shift_shortcut(0, "t"),
-            CtrlShiftAction::NewTab
-        );
-        assert_eq!(
-            classify_ctrl_shift_shortcut(0, "T"),
-            CtrlShiftAction::NewTab
-        );
+    fn home_shortcut_items_reflects_rebinds_uniform_arrows_and_unbinds() {
+        let mut keymap = Keymap::default();
+        keymap
+            .bind(
+                ShortcutId::SplitRight,
+                KeyChord::new(ModifierFlags::CTRL | ModifierFlags::SHIFT, KeyToken::R),
+            )
+            .unwrap();
+        // Uniformly rebind FocusPane* to Ctrl+Alt+Arrows.
+        let ca = ModifierFlags::CTRL | ModifierFlags::ALT;
+        keymap
+            .bind(ShortcutId::FocusPaneLeft, KeyChord::new(ca, KeyToken::Left))
+            .unwrap();
+        keymap
+            .bind(
+                ShortcutId::FocusPaneRight,
+                KeyChord::new(ca, KeyToken::Right),
+            )
+            .unwrap();
+        keymap
+            .bind(ShortcutId::FocusPaneUp, KeyChord::new(ca, KeyToken::Up))
+            .unwrap();
+        keymap
+            .bind(ShortcutId::FocusPaneDown, KeyChord::new(ca, KeyToken::Down))
+            .unwrap();
+        // Unbind NextTab and DetachPane.
+        keymap.unbind(ShortcutId::NextTab).unwrap();
+        keymap.unbind(ShortcutId::DetachPane).unwrap();
+
+        let items = home_shortcut_items_for_keymap(&keymap, true, true);
+        let find = |label: &str| {
+            items
+                .iter()
+                .find(|i| i.label.as_str() == label)
+                .map(|i| i.shortcut.to_string())
+        };
+        assert_eq!(find("Split right").as_deref(), Some("Ctrl+Shift+R"));
+        assert_eq!(find("Move focus").as_deref(), Some("Ctrl+Alt+Arrows"));
+        assert_eq!(find("Switch tabs").as_deref(), Some("Ctrl+1-9"));
+        assert_eq!(find("Detach pane"), None);
+
+        // Unbind all FocusPane* -> Move focus row omitted completely.
+        for id in [
+            ShortcutId::FocusPaneLeft,
+            ShortcutId::FocusPaneRight,
+            ShortcutId::FocusPaneUp,
+            ShortcutId::FocusPaneDown,
+        ] {
+            keymap.unbind(id).unwrap();
+        }
+        let items2 = home_shortcut_items_for_keymap(&keymap, true, true);
+        assert!(!items2.iter().any(|i| i.label.as_str() == "Move focus"));
     }
 
     #[test]
-    fn ctrl_shift_e_is_toggle_sidebar() {
-        assert_eq!(
-            classify_ctrl_shift_shortcut(0, "e"),
-            CtrlShiftAction::ToggleSidebar
-        );
-        assert_eq!(
-            classify_ctrl_shift_shortcut(0, "E"),
-            CtrlShiftAction::ToggleSidebar
-        );
-    }
+    fn global_release_latch_swallows_rebound_chord_regardless_of_release_order() {
+        let mut latch = GlobalShortcutReleaseLatch::default();
+        // Simulate Ctrl+Shift+S firing and releasing Ctrl, then Shift, then unshifted 's'.
+        latch.arm_chord("S", 0, input::MOD_CTRL | input::MOD_SHIFT, false);
+        assert!(latch.on_key_released("", 29, input::MOD_SHIFT)); // LCtrl
+        assert!(latch.on_key_released("", 27, 0)); // LShift
+        assert!(latch.on_key_released("s", 0, 0)); // 's' (same scancode 0x1F)
+        // Subsequent normal releases must pass through.
+        assert!(!latch.on_key_released("s", 0, 0));
+        assert!(!latch.on_key_released("", 29, 0));
 
-    #[test]
-    fn tab_and_digits_are_not_terminal_ctrl_shift_shortcuts() {
-        assert_eq!(classify_ctrl_shift_shortcut(2, ""), CtrlShiftAction::None);
-        for digit in '0'..='9' {
-            assert_eq!(
-                classify_ctrl_shift_shortcut(0, &digit.to_string()),
-                CtrlShiftAction::None
-            );
-        }
-    }
-
-    #[test]
-    fn ctrl_shift_reserved_layer_classifies_all_chords() {
-        for text in ["\\", "|"] {
-            assert_eq!(
-                classify_ctrl_shift_shortcut(0, text),
-                CtrlShiftAction::SplitHorizontal
-            );
-        }
-        for text in ["-", "_"] {
-            assert_eq!(
-                classify_ctrl_shift_shortcut(0, text),
-                CtrlShiftAction::SplitVertical
-            );
-        }
-        for text in ["b", "B"] {
-            assert_eq!(
-                classify_ctrl_shift_shortcut(0, text),
-                CtrlShiftAction::ToggleBroadcast
-            );
-        }
-        for text in ["w", "W"] {
-            assert_eq!(
-                classify_ctrl_shift_shortcut(0, text),
-                CtrlShiftAction::ClosePane
-            );
-        }
-        for text in ["d", "D"] {
-            assert_eq!(
-                classify_ctrl_shift_shortcut(0, text),
-                CtrlShiftAction::DetachSession
-            );
-        }
-        assert_eq!(
-            classify_ctrl_shift_shortcut(5, ""),
-            CtrlShiftAction::FocusPane(FocusDir::Up)
-        );
-        assert_eq!(
-            classify_ctrl_shift_shortcut(6, ""),
-            CtrlShiftAction::FocusPane(FocusDir::Down)
-        );
-        assert_eq!(
-            classify_ctrl_shift_shortcut(7, ""),
-            CtrlShiftAction::FocusPane(FocusDir::Left)
-        );
-        assert_eq!(
-            classify_ctrl_shift_shortcut(8, ""),
-            CtrlShiftAction::FocusPane(FocusDir::Right)
-        );
-        for text in ["f", "F"] {
-            assert_eq!(
-                classify_ctrl_shift_shortcut(0, text),
-                CtrlShiftAction::ToggleSearch
-            );
-        }
-        assert_eq!(
-            classify_ctrl_shift_shortcut(1, ""),
-            CtrlShiftAction::ToggleZoom
-        );
-    }
-
-    #[test]
-    fn reserved_shortcut_layer_classifies_ctrl_shift_alt_arrows_and_zoom() {
-        let cs = input::MOD_CTRL | input::MOD_SHIFT;
-        let csa = input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT;
-        assert_eq!(
-            classify_reserved_shortcut(1, "", cs),
-            CtrlShiftAction::ToggleZoom
-        );
-        assert_eq!(
-            classify_reserved_shortcut(5, "", csa),
-            CtrlShiftAction::ResizePane(FocusDir::Up)
-        );
-        assert_eq!(
-            classify_reserved_shortcut(6, "", csa),
-            CtrlShiftAction::ResizePane(FocusDir::Down)
-        );
-        assert_eq!(
-            classify_reserved_shortcut(7, "", csa),
-            CtrlShiftAction::ResizePane(FocusDir::Left)
-        );
-        assert_eq!(
-            classify_reserved_shortcut(8, "", csa),
-            CtrlShiftAction::ResizePane(FocusDir::Right)
-        );
-        // Plain Ctrl+Alt+Arrows and Ctrl+Shift+Alt+letter must stay unclassified.
-        assert_eq!(
-            classify_reserved_shortcut(5, "", input::MOD_CTRL | input::MOD_ALT),
-            CtrlShiftAction::None
-        );
-        assert_eq!(
-            classify_reserved_shortcut(0, "a", csa),
-            CtrlShiftAction::None
-        );
-        assert_eq!(
-            classify_reserved_shortcut(1, "", csa),
-            CtrlShiftAction::None
-        );
-        // Enter and Arrow specials all carry PS/2 scancodes for RDP key-up suppression.
-        for special in [1, 5, 6, 7, 8] {
-            assert!(
-                input::char_to_ps2_scancode("", special).is_some(),
-                "special {special} must have a PS/2 scancode for RDP suppression"
-            );
-        }
-    }
-
-    #[test]
-    fn ctrl_shift_clipboard_and_unrelated_keys_stay_out_of_global_layer() {
-        // Text-editing chords (Ctrl+Shift+C/V) stay terminal-only.
-        for text in ["c", "C", "v", "V", "z", "Z"] {
-            assert_eq!(classify_ctrl_shift_shortcut(0, text), CtrlShiftAction::None);
-        }
-        // Slint modifier tokens must never match any shortcut.
-        for token in '\u{f}'..='\u{18}' {
-            assert_eq!(
-                classify_ctrl_shift_shortcut(0, &token.to_string()),
-                CtrlShiftAction::None
-            );
-        }
-        assert_eq!(classify_ctrl_shift_shortcut(9, ""), CtrlShiftAction::None);
+        // Fresh unrelated KeyPressed clears stale latch entries defensively.
+        latch.arm_chord("", 24, 0, false); // F10
+        latch.on_fresh_key_pressed("a", 0, 0);
+        assert!(!latch.on_key_released("", 24, 0));
     }
 }

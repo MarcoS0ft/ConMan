@@ -17,6 +17,7 @@
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 use cm_core::terminal::{Key, KeyEvent, KeyModifiers, MouseAction, MouseButton, MouseEvent};
+use cm_core::{KeyChord, KeyToken, ModifierFlags};
 use cm_core::{RdpInputEvent, RdpMouseButton};
 
 pub(crate) const MOD_CTRL: i32 = 1;
@@ -36,7 +37,212 @@ pub(crate) fn is_modifier_special(special: i32) -> bool {
     (SPECIAL_MODIFIER_FIRST..=SPECIAL_MODIFIER_LAST).contains(&special)
 }
 
+/// Map a physical modifier `special` code (`27..=34`) to its packed `MOD_*` bit.
+#[must_use]
+pub(crate) fn modifier_bit_for_special(special: i32) -> i32 {
+    match special {
+        27 | 28 => MOD_SHIFT,
+        29 | 30 => MOD_CTRL,
+        31 | 32 => MOD_ALT,
+        33 | 34 => MOD_META,
+        _ => 0,
+    }
+}
+
+/// Format currently held bindable modifiers as a live preview prefix for the
+/// shortcut recorder (e.g. `"Ctrl+Shift+…"`), or `""` when none are held.
+#[must_use]
+pub(crate) fn format_held_modifiers_preview(mods: i32) -> String {
+    let mut out = String::new();
+    if mods & MOD_CTRL != 0 {
+        out.push_str("Ctrl+");
+    }
+    if mods & MOD_SHIFT != 0 {
+        out.push_str("Shift+");
+    }
+    if mods & MOD_ALT != 0 {
+        out.push_str("Alt+");
+    }
+    if !out.is_empty() {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+/// Convert a Slint key callback payload `(text, special, mods)` into a
+/// normalized [`KeyChord`], or `None` for standalone modifiers, `Escape`,
+/// `Meta`/`Super` chords, or unbindable non-ASCII characters.
+#[must_use]
+pub(crate) fn event_to_key_chord(text: &str, special: i32, mods_bits: i32) -> Option<KeyChord> {
+    if is_modifier_special(special) || (mods_bits & MOD_META) != 0 || special == 4 {
+        return None;
+    }
+
+    let mut mods = ModifierFlags::NONE;
+    if mods_bits & MOD_CTRL != 0 {
+        mods |= ModifierFlags::CTRL;
+    }
+    if mods_bits & MOD_SHIFT != 0 || special == 35 {
+        mods |= ModifierFlags::SHIFT;
+    }
+    if mods_bits & MOD_ALT != 0 {
+        mods |= ModifierFlags::ALT;
+    }
+
+    let key = if special != 0 {
+        match special {
+            1 => KeyToken::Enter,
+            2 | 35 => KeyToken::Tab,
+            3 => KeyToken::Backspace,
+            5 => KeyToken::Up,
+            6 => KeyToken::Down,
+            7 => KeyToken::Left,
+            8 => KeyToken::Right,
+            9 => KeyToken::Home,
+            10 => KeyToken::End,
+            11 => KeyToken::PageUp,
+            12 => KeyToken::PageDown,
+            13 => KeyToken::Insert,
+            14 => KeyToken::Delete,
+            15 => KeyToken::F1,
+            16 => KeyToken::F2,
+            17 => KeyToken::F3,
+            18 => KeyToken::F4,
+            19 => KeyToken::F5,
+            20 => KeyToken::F6,
+            21 => KeyToken::F7,
+            22 => KeyToken::F8,
+            23 => KeyToken::F9,
+            24 => KeyToken::F10,
+            25 => KeyToken::F11,
+            26 => KeyToken::F12,
+            _ => return None,
+        }
+    } else {
+        let mut chars = text.chars();
+        let raw_ch = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        let ch = if mods.ctrl() && ('\u{1}'..='\u{1a}').contains(&raw_ch) {
+            char::from(b'a' + (raw_ch as u8 - 1))
+        } else {
+            raw_ch
+        };
+        if ch == ' ' {
+            KeyToken::Space
+        } else if ch.is_ascii() {
+            let mut buf = [0u8; 1];
+            let s = ch.encode_utf8(&mut buf);
+            KeyToken::from_token_with_mods(s, mods.shift()).ok()?
+        } else {
+            return None;
+        }
+    };
+
+    Some(KeyChord::new(mods, key))
+}
+
+/// Convert any bindable [`KeyToken`] into the `(text, special)` representation
+/// accepted by [`char_to_ps2_scancode`].
+#[must_use]
+pub(crate) const fn key_token_to_slint_key(token: KeyToken) -> (&'static str, i32) {
+    match token {
+        KeyToken::A => ("A", 0),
+        KeyToken::B => ("B", 0),
+        KeyToken::C => ("C", 0),
+        KeyToken::D => ("D", 0),
+        KeyToken::E => ("E", 0),
+        KeyToken::F => ("F", 0),
+        KeyToken::G => ("G", 0),
+        KeyToken::H => ("H", 0),
+        KeyToken::I => ("I", 0),
+        KeyToken::J => ("J", 0),
+        KeyToken::K => ("K", 0),
+        KeyToken::L => ("L", 0),
+        KeyToken::M => ("M", 0),
+        KeyToken::N => ("N", 0),
+        KeyToken::O => ("O", 0),
+        KeyToken::P => ("P", 0),
+        KeyToken::Q => ("Q", 0),
+        KeyToken::R => ("R", 0),
+        KeyToken::S => ("S", 0),
+        KeyToken::T => ("T", 0),
+        KeyToken::U => ("U", 0),
+        KeyToken::V => ("V", 0),
+        KeyToken::W => ("W", 0),
+        KeyToken::X => ("X", 0),
+        KeyToken::Y => ("Y", 0),
+        KeyToken::Z => ("Z", 0),
+        KeyToken::Digit0 => ("0", 0),
+        KeyToken::Digit1 => ("1", 0),
+        KeyToken::Digit2 => ("2", 0),
+        KeyToken::Digit3 => ("3", 0),
+        KeyToken::Digit4 => ("4", 0),
+        KeyToken::Digit5 => ("5", 0),
+        KeyToken::Digit6 => ("6", 0),
+        KeyToken::Digit7 => ("7", 0),
+        KeyToken::Digit8 => ("8", 0),
+        KeyToken::Digit9 => ("9", 0),
+        KeyToken::Minus => ("-", 0),
+        KeyToken::Equal => ("=", 0),
+        KeyToken::BracketLeft => ("[", 0),
+        KeyToken::BracketRight => ("]", 0),
+        KeyToken::Backslash => ("\\", 0),
+        KeyToken::Semicolon => (";", 0),
+        KeyToken::Quote => ("'", 0),
+        KeyToken::Backquote => ("`", 0),
+        KeyToken::Comma => (",", 0),
+        KeyToken::Period => (".", 0),
+        KeyToken::Slash => ("/", 0),
+        KeyToken::Space => (" ", 0),
+        KeyToken::Enter => ("", 1),
+        KeyToken::Tab => ("", 2),
+        KeyToken::Backspace => ("", 3),
+        KeyToken::Up => ("", 5),
+        KeyToken::Down => ("", 6),
+        KeyToken::Left => ("", 7),
+        KeyToken::Right => ("", 8),
+        KeyToken::Home => ("", 9),
+        KeyToken::End => ("", 10),
+        KeyToken::PageUp => ("", 11),
+        KeyToken::PageDown => ("", 12),
+        KeyToken::Insert => ("", 13),
+        KeyToken::Delete => ("", 14),
+        KeyToken::F1 => ("", 15),
+        KeyToken::F2 => ("", 16),
+        KeyToken::F3 => ("", 17),
+        KeyToken::F4 => ("", 18),
+        KeyToken::F5 => ("", 19),
+        KeyToken::F6 => ("", 20),
+        KeyToken::F7 => ("", 21),
+        KeyToken::F8 => ("", 22),
+        KeyToken::F9 => ("", 23),
+        KeyToken::F10 => ("", 24),
+        KeyToken::F11 => ("", 25),
+        KeyToken::F12 => ("", 26),
+    }
+}
+
+/// Resolve any bindable [`KeyToken`] to its PS/2 `(scancode, extended)` pair.
+#[must_use]
+pub(crate) fn key_token_to_ps2_scancode(token: KeyToken) -> Option<(u8, bool)> {
+    let (text, special) = key_token_to_slint_key(token);
+    char_to_ps2_scancode(text, special)
+}
+
+/// Resolve any Slint key event (including precomposed `Ctrl+letter` control
+/// bytes) to its PS/2 `(scancode, extended)` pair for RDP key-up suppression.
+#[must_use]
+pub(crate) fn rdp_scancode_for_event(text: &str, special: i32, mods: i32) -> Option<(u8, bool)> {
+    rdp_scancode_for_key(text, special).or_else(|| {
+        event_to_key_chord(text, special, mods)
+            .and_then(|chord| key_token_to_ps2_scancode(chord.key))
+    })
+}
+
 /// True when a surface key callback carries exact `Ctrl+,` (no Shift/Alt/Meta).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn is_ctrl_comma_shortcut(text: &str, special: i32, mods: i32) -> bool {
     const ALL_MODS: i32 = MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_META;
@@ -67,6 +273,7 @@ pub(crate) fn map_key(text: &str, special: i32, mods_bits: i32) -> Vec<KeyEvent>
     }
 
     if special != 0 {
+        let mut mods = mods;
         let key = match special {
             1 => Key::Enter,
             2 => Key::Tab,
@@ -82,6 +289,11 @@ pub(crate) fn map_key(text: &str, special: i32, mods_bits: i32) -> Vec<KeyEvent>
             12 => Key::PageDown,
             13 => Key::Insert,
             14 => Key::Delete,
+            15..=26 => Key::F((special - 14) as u8),
+            35 => {
+                mods.shift = true;
+                Key::Tab
+            }
             101..=112 => Key::F((special - 100) as u8),
             _ => return Vec::new(),
         };
@@ -192,6 +404,7 @@ pub(crate) fn char_to_ps2_scancode(text: &str, special: i32) -> Option<(u8, bool
             10 => Some((0x4F, true)),  // End
             11 => Some((0x49, true)),  // Page Up
             12 => Some((0x51, true)),  // Page Down
+            13 => Some((0x52, true)),  // Insert
             14 => Some((0x53, true)),  // Delete
             15 => Some((0x3B, false)), // F1
             16 => Some((0x3C, false)), // F2
@@ -205,6 +418,7 @@ pub(crate) fn char_to_ps2_scancode(text: &str, special: i32) -> Option<(u8, bool
             24 => Some((0x44, false)), // F10
             25 => Some((0x57, false)), // F11
             26 => Some((0x58, false)), // F12
+            35 => Some((0x0F, false)), // Backtab (Shift+Tab)
             _ => None,
         };
     }
@@ -675,6 +889,91 @@ mod tests {
     fn function_keys() {
         assert_eq!(map_key("", 101, 0)[0].key, Key::F(1));
         assert_eq!(map_key("", 112, 0)[0].key, Key::F(12));
+        for n in 1u8..=12 {
+            assert_eq!(map_key("", i32::from(n) + 14, 0)[0].key, Key::F(n));
+        }
+        let backtab = map_key("", 35, MOD_CTRL);
+        assert_eq!(backtab.len(), 1);
+        assert_eq!(backtab[0].key, Key::Tab);
+        assert!(backtab[0].mods.ctrl && backtab[0].mods.shift);
+    }
+
+    #[test]
+    fn ps2_scancode_covers_insert_backtab_f1_to_f12_and_all_key_tokens() {
+        assert_eq!(char_to_ps2_scancode("", 13), Some((0x52, true)));
+        assert_eq!(char_to_ps2_scancode("", 35), Some((0x0F, false)));
+        let expected_f: [(i32, u8); 12] = [
+            (15, 0x3B),
+            (16, 0x3C),
+            (17, 0x3D),
+            (18, 0x3E),
+            (19, 0x3F),
+            (20, 0x40),
+            (21, 0x41),
+            (22, 0x42),
+            (23, 0x43),
+            (24, 0x44),
+            (25, 0x57),
+            (26, 0x58),
+        ];
+        for (special, scancode) in expected_f {
+            assert_eq!(char_to_ps2_scancode("", special), Some((scancode, false)));
+        }
+        for token in KeyToken::ALL {
+            assert!(
+                key_token_to_ps2_scancode(token).is_some(),
+                "every bindable KeyToken ({token:?}) must map to a PS/2 scancode"
+            );
+        }
+    }
+
+    #[test]
+    fn event_to_key_chord_normalizes_shifted_control_and_special_keys() {
+        assert_eq!(
+            event_to_key_chord("|", 0, MOD_CTRL | MOD_SHIFT),
+            Some(KeyChord::new(
+                ModifierFlags::CTRL | ModifierFlags::SHIFT,
+                KeyToken::Backslash
+            ))
+        );
+        assert_eq!(
+            event_to_key_chord("_", 0, MOD_CTRL | MOD_SHIFT),
+            Some(KeyChord::new(
+                ModifierFlags::CTRL | ModifierFlags::SHIFT,
+                KeyToken::Minus
+            ))
+        );
+        assert_eq!(
+            event_to_key_chord("\u{b}", 0, MOD_CTRL),
+            Some(KeyChord::new(ModifierFlags::CTRL, KeyToken::K))
+        );
+        assert_eq!(
+            event_to_key_chord("", 35, MOD_CTRL),
+            Some(KeyChord::new(
+                ModifierFlags::CTRL | ModifierFlags::SHIFT,
+                KeyToken::Tab
+            ))
+        );
+        assert_eq!(
+            event_to_key_chord("", 25, 0),
+            Some(KeyChord::new(ModifierFlags::NONE, KeyToken::F11))
+        );
+        assert_eq!(
+            event_to_key_chord(" ", 0, MOD_CTRL | MOD_SHIFT),
+            Some(KeyChord::new(
+                ModifierFlags::CTRL | ModifierFlags::SHIFT,
+                KeyToken::Space
+            ))
+        );
+        // Standalone modifiers, Escape, and Meta chords return None.
+        assert_eq!(event_to_key_chord("", 4, 0), None);
+        assert_eq!(event_to_key_chord("", 29, MOD_CTRL), None);
+        assert_eq!(event_to_key_chord("k", 0, MOD_META), None);
+        // Precomposed Ctrl+K resolves its PS/2 scancode via rdp_scancode_for_event.
+        assert_eq!(
+            rdp_scancode_for_event("\u{b}", 0, MOD_CTRL),
+            Some((0x25, false))
+        );
     }
 
     #[test]

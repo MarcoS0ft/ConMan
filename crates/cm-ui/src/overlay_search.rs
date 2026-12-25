@@ -8,6 +8,9 @@
 
 use std::rc::Rc;
 
+#[cfg(test)]
+use cm_core::Keymap;
+use cm_core::ShortcutId;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{AppWindow, SessionActionEntry, TabItem, TabListEntry};
@@ -102,7 +105,7 @@ pub(crate) struct FilteredSessionActions {
 struct ActionSpec {
     id: SessionActionId,
     label: &'static str,
-    shortcut: &'static str,
+    shortcut: String,
     enabled: bool,
     is_pane_section: bool,
 }
@@ -120,17 +123,39 @@ fn matches_tokens(tokens: &[String], haystacks: &[&str]) -> bool {
         })
 }
 
-/// Build and filter the visible `SessionActionsMenu` rows for `query` and `caps`.
-///
-/// Matches case-insensitively across all whitespace-separated tokens against
-/// each visible action's label and shortcut hint. A section divider is placed
-/// before the first visible pane action only when at least one session action
-/// is also visible.
+/// Build and filter the visible `SessionActionsMenu` rows for `query` and `caps`
+/// using the default [`Keymap`].
+#[cfg(test)]
 #[must_use]
 pub(crate) fn filter_session_actions(
     query: &str,
     caps: &SessionActionCapabilities,
 ) -> FilteredSessionActions {
+    filter_session_actions_for_keymap(query, caps, &Keymap::default())
+}
+
+/// Build and filter the visible `SessionActionsMenu` rows for `query`, `caps`,
+/// and the active runtime [`Keymap`].
+#[cfg(test)]
+#[must_use]
+pub(crate) fn filter_session_actions_for_keymap(
+    query: &str,
+    caps: &SessionActionCapabilities,
+    keymap: &Keymap,
+) -> FilteredSessionActions {
+    filter_session_actions_with_lookup(query, caps, |id| {
+        crate::shortcuts::shortcut_keys_for(keymap, id)
+    })
+}
+
+fn filter_session_actions_with_lookup<F>(
+    query: &str,
+    caps: &SessionActionCapabilities,
+    mut shortcut_for: F,
+) -> FilteredSessionActions
+where
+    F: FnMut(ShortcutId) -> String,
+{
     let tokens = tokenize(query);
     let mut specs = Vec::with_capacity(24);
 
@@ -138,14 +163,14 @@ pub(crate) fn filter_session_actions(
         specs.push(ActionSpec {
             id: SessionActionId::CopySelection,
             label: "Copy Selection",
-            shortcut: "Ctrl+Shift+C",
+            shortcut: shortcut_for(ShortcutId::CopySelection),
             enabled: caps.has_selection,
             is_pane_section: false,
         });
         specs.push(ActionSpec {
             id: SessionActionId::CopyVisible,
             label: "Copy Visible Screen",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: true,
             is_pane_section: false,
         });
@@ -153,7 +178,7 @@ pub(crate) fn filter_session_actions(
             specs.push(ActionSpec {
                 id: SessionActionId::CopyAll,
                 label: "Copy All Scrollback",
-                shortcut: "",
+                shortcut: String::new(),
                 enabled: true,
                 is_pane_section: false,
             });
@@ -162,7 +187,7 @@ pub(crate) fn filter_session_actions(
             specs.push(ActionSpec {
                 id: SessionActionId::Paste,
                 label: "Paste",
-                shortcut: "Ctrl+Shift+V",
+                shortcut: shortcut_for(ShortcutId::Paste),
                 enabled: true,
                 is_pane_section: false,
             });
@@ -170,7 +195,7 @@ pub(crate) fn filter_session_actions(
         specs.push(ActionSpec {
             id: SessionActionId::Find,
             label: "Find",
-            shortcut: "Ctrl+Shift+F",
+            shortcut: shortcut_for(ShortcutId::FindInTerminal),
             enabled: true,
             is_pane_section: false,
         });
@@ -180,42 +205,42 @@ pub(crate) fn filter_session_actions(
         specs.push(ActionSpec {
             id: SessionActionId::RdpCtrlAltDelete,
             label: "Send Ctrl+Alt+Delete",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: true,
             is_pane_section: false,
         });
         specs.push(ActionSpec {
             id: SessionActionId::RdpWindowsKey,
             label: "Send Windows/Super",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: true,
             is_pane_section: false,
         });
         specs.push(ActionSpec {
             id: SessionActionId::RdpAltTab,
             label: "Send Alt+Tab",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: true,
             is_pane_section: false,
         });
         specs.push(ActionSpec {
             id: SessionActionId::RdpReleaseModifiers,
             label: "Release Modifiers",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: true,
             is_pane_section: false,
         });
         specs.push(ActionSpec {
             id: SessionActionId::RdpClipboardPaste,
             label: "Paste text",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: caps.rdp_clipboard_paste_available,
             is_pane_section: false,
         });
         specs.push(ActionSpec {
             id: SessionActionId::RdpClipboardCopy,
             label: "Copy offered text",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: caps.rdp_clipboard_copy_available,
             is_pane_section: false,
         });
@@ -225,35 +250,35 @@ pub(crate) fn filter_session_actions(
         specs.push(ActionSpec {
             id: SessionActionId::SplitPane,
             label: "Split pane",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: caps.can_split,
             is_pane_section: true,
         });
         specs.push(ActionSpec {
             id: SessionActionId::SplitRight,
             label: "Split right",
-            shortcut: "Ctrl+Shift+\\",
+            shortcut: shortcut_for(ShortcutId::SplitRight),
             enabled: caps.can_split,
             is_pane_section: true,
         });
         specs.push(ActionSpec {
             id: SessionActionId::SplitDown,
             label: "Split down",
-            shortcut: "Ctrl+Shift+-",
+            shortcut: shortcut_for(ShortcutId::SplitDown),
             enabled: caps.can_split,
             is_pane_section: true,
         });
         specs.push(ActionSpec {
             id: SessionActionId::SplitRightWith,
             label: "Split right with\u{2026}",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: caps.can_split,
             is_pane_section: true,
         });
         specs.push(ActionSpec {
             id: SessionActionId::SplitDownWith,
             label: "Split down with\u{2026}",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: caps.can_split,
             is_pane_section: true,
         });
@@ -267,21 +292,21 @@ pub(crate) fn filter_session_actions(
             } else {
                 "Zoom pane"
             },
-            shortcut: "Ctrl+Shift+Enter",
+            shortcut: shortcut_for(ShortcutId::ZoomPane),
             enabled: true,
             is_pane_section: true,
         });
         specs.push(ActionSpec {
             id: SessionActionId::EqualizePanes,
             label: "Equalize panes",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: true,
             is_pane_section: true,
         });
         specs.push(ActionSpec {
             id: SessionActionId::SwapWithNextPane,
             label: "Swap with next pane",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: true,
             is_pane_section: true,
         });
@@ -291,7 +316,7 @@ pub(crate) fn filter_session_actions(
         specs.push(ActionSpec {
             id: SessionActionId::MovePaneToNewTab,
             label: "Move pane to new tab",
-            shortcut: "",
+            shortcut: String::new(),
             enabled: true,
             is_pane_section: true,
         });
@@ -299,7 +324,7 @@ pub(crate) fn filter_session_actions(
             specs.push(ActionSpec {
                 id: SessionActionId::MovePaneToTab,
                 label: "Move pane to tab\u{2026}",
-                shortcut: "",
+                shortcut: String::new(),
                 enabled: true,
                 is_pane_section: true,
             });
@@ -310,7 +335,7 @@ pub(crate) fn filter_session_actions(
         specs.push(ActionSpec {
             id: SessionActionId::ClosePane,
             label: "Close pane",
-            shortcut: "Ctrl+Shift+W",
+            shortcut: shortcut_for(ShortcutId::ClosePane),
             enabled: true,
             is_pane_section: true,
         });
@@ -320,7 +345,7 @@ pub(crate) fn filter_session_actions(
         specs.push(ActionSpec {
             id: SessionActionId::DetachSession,
             label: "Detach session",
-            shortcut: "Ctrl+Shift+D",
+            shortcut: shortcut_for(ShortcutId::DetachPane),
             enabled: true,
             is_pane_section: true,
         });
@@ -334,7 +359,7 @@ pub(crate) fn filter_session_actions(
             } else {
                 "Broadcast input"
             },
-            shortcut: "Ctrl+Shift+B",
+            shortcut: shortcut_for(ShortcutId::BroadcastInput),
             enabled: true,
             is_pane_section: true,
         });
@@ -345,7 +370,7 @@ pub(crate) fn filter_session_actions(
     let mut inserted_divider = false;
 
     for spec in specs {
-        if !matches_tokens(&tokens, &[spec.label, spec.shortcut]) {
+        if !matches_tokens(&tokens, &[spec.label, spec.shortcut.as_str()]) {
             continue;
         }
         let divider_before = if spec.is_pane_section {
@@ -399,11 +424,23 @@ pub(crate) fn filter_tab_list_entries(
 }
 
 /// Recompute and push filtered `SessionActionsMenu` entries from current
-/// `AppWindow` properties.
+/// `AppWindow` properties (reading live shortcut strings from `shortcut-items`
+/// so no controller `RefCell` borrow is needed).
 pub(crate) fn refresh_session_actions(ui: &AppWindow) {
     let query = ui.get_session_actions_query();
     let caps = SessionActionCapabilities::from_ui(ui);
-    let filtered = filter_session_actions(query.as_str(), &caps);
+    let shortcut_items = ui.get_shortcut_items();
+    let filtered = filter_session_actions_with_lookup(query.as_str(), &caps, |id| {
+        if let Some(item) = shortcut_items.row_data(id.index()) {
+            if item.is_unbound {
+                String::new()
+            } else {
+                item.keys.to_string()
+            }
+        } else {
+            crate::shortcuts::shortcut_keys(id).to_owned()
+        }
+    });
     let count = i32::try_from(filtered.entries.len()).unwrap_or(0);
     ui.set_session_actions_has_divider(filtered.has_section_divider);
     ui.set_session_actions_entries(ModelRc::from(Rc::new(VecModel::from(filtered.entries))));

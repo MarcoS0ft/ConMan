@@ -19,6 +19,19 @@ import {
 } from "../components.slint";
 import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 
+// Live projection of one configurable shortcut row (length 24, indexed by
+// `cm_core::ShortcutId::index()`).
+export struct SettingsShortcutItem {
+    id: int,
+    action: string,
+    keys: string,
+    is-unbound: bool,
+    is-modified: bool,
+    is-essential: bool,
+    visible: bool,
+    error-text: string,
+}
+
 // Pure stateless filter mask computed in Rust (`crate::settings_search`).
 export struct SettingsFilterMask {
     any-match: bool,
@@ -129,80 +142,199 @@ component SectionNavButton inherits Rectangle {
 }
 
 // ── ShortcutRow ──────────────────────────────────────────────────────────────
-// One row in the keymap display table.
+// One row in the keymap table. When `editable` is true (native desktop builds),
+// clicking or keyboard-activating the key badge starts inline chord recording;
+// modified rows show a compact Reset icon button, and rejected chords render
+// an inline error caption directly beneath the row.
 component ShortcutRow {
+    in property <int> shortcut-id: -1;
     in property <string> keys;
     in property <string> action;
     in property <bool> narrow: self.width < 280px;
-    height: narrow ? 48px : Theme.tree-row-height + 2px;
+    in property <bool> editable: false;
+    in property <bool> is-unbound: false;
+    in property <bool> is-modified: false;
+    in property <bool> is-recording: false;
+    in property <string> recording-preview: "";
+    in property <string> error-text: "";
+    callback start-recording(int);
+    callback reset-clicked(int);
 
-    if !narrow : HorizontalLayout {
-        padding-left: Theme.space-2; padding-right: Theme.space-2;
-        spacing: Theme.space-3;
-        // Key badge
-        shortcut-key-badge-wide := Rectangle {
-            width: Theme.settings-shortcut-label-width;
-            VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    height: 17px;
-                    border-radius: Theme.radius-xs;
-                    background: Theme.color-elevated;
-                    border-width: 1px; border-color: Theme.color-stroke;
-                    HorizontalLayout {
-                        padding-left: Theme.space-2; padding-right: Theme.space-2;
-                        Text {
-                            text: keys;
-                            color: Theme.color-text-secondary;
-                            font-size: Theme.font-xs;
-                            font-family: Theme.font-family-mono;
-                            font-weight: 600; vertical-alignment: center;
+    property <string> display-keys:
+        root.is-recording
+            ? (root.recording-preview != "" ? root.recording-preview : "Press shortcut\u{2026}")
+            : root.is-unbound ? "Unbound" : root.keys;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        if !root.narrow : HorizontalLayout {
+            height: Theme.tree-row-height + 2px;
+            padding-left: Theme.space-2; padding-right: Theme.space-2;
+            spacing: Theme.space-3;
+            // Key badge (interactive button when `editable` is true).
+            shortcut-key-badge-wide := Rectangle {
+                width: Theme.settings-shortcut-label-width;
+                VerticalLayout {
+                    alignment: center;
+                    pill-wide := Rectangle {
+                        height: 20px;
+                        border-radius: Theme.radius-xs;
+                        background: root.is-recording ? Theme.color-accent-subtle
+                            : root.is-unbound ? Theme.color-card
+                            : Theme.color-elevated;
+                        border-width: root.is-recording ? 2px : 1px;
+                        border-color: root.is-recording ? Theme.color-accent : Theme.color-stroke;
+                        HorizontalLayout {
+                            padding-left: Theme.space-2; padding-right: Theme.space-2;
+                            Text {
+                                text: root.display-keys;
+                                color: root.is-recording ? Theme.color-accent
+                                    : root.is-unbound ? Theme.color-text-disabled
+                                    : Theme.color-text-secondary;
+                                font-size: Theme.font-xs;
+                                font-family: Theme.font-family-mono;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                        }
+                        if root.editable && root.shortcut-id >= 0 : pill-wide-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: "Shortcut for " + root.action + ": " + root.display-keys;
+                            accessible-action-default => { root.start-recording(root.shortcut-id); }
+                            clicked => { root.start-recording(root.shortcut-id); }
+                        }
+                        if root.editable && root.shortcut-id >= 0 : FocusScope {
+                            width: 0px;
+                            height: 0px;
+                            key-pressed(e) => {
+                                if (e.text == Key.Return || e.text == Key.Space) {
+                                    root.start-recording(root.shortcut-id);
+                                    accept
+                                } else {
+                                    reject
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-        shortcut-action-wide := Text {
-            text: action;
-            color: Theme.color-text-secondary;
-            font-size: Theme.font-base; font-family: Theme.font-family;
-            vertical-alignment: center; horizontal-stretch: 1;
-            min-width: 0px;
-            overflow: elide;
-        }
-    }
-
-    if narrow : VerticalLayout {
-        padding-left: Theme.space-1; padding-right: Theme.space-1;
-        padding-top: Theme.space-1; padding-bottom: Theme.space-1;
-        spacing: Theme.space-1;
-        shortcut-key-badge-narrow := Rectangle {
-            width: min(Theme.settings-shortcut-label-width, parent.width - Theme.space-2);
-            height: 17px;
-            border-radius: Theme.radius-xs;
-            background: Theme.color-elevated;
-            border-width: 1px; border-color: Theme.color-stroke;
-            HorizontalLayout {
-                padding-left: Theme.space-2; padding-right: Theme.space-2;
-                Text {
-                    text: keys;
-                    color: Theme.color-text-secondary;
-                    font-size: Theme.font-xs;
-                    font-family: Theme.font-family-mono;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                    overflow: elide;
+            shortcut-action-wide := Text {
+                text: root.action;
+                color: Theme.color-text-secondary;
+                font-size: Theme.font-base; font-family: Theme.font-family;
+                vertical-alignment: center; horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
+            }
+            if root.editable && root.is-modified && root.shortcut-id >= 0 : VerticalLayout {
+                alignment: center;
+                shortcut-reset-wide := IconButton {
+                    size: 20px;
+                    glyph-size: 12px;
+                    glyph: "\u{EA82}"; // cod-discard / undo
+                    tooltip: "Reset " + root.action + " shortcut";
+                    tooltip-align-right: true;
+                    clicked => { root.reset-clicked(root.shortcut-id); }
                 }
             }
         }
-        shortcut-action-narrow := Text {
-            text: action;
-            color: Theme.color-text-secondary;
-            font-size: Theme.font-sm;
-            font-family: Theme.font-family;
-            horizontal-stretch: 1;
-            min-width: 0px;
-            overflow: elide;
+
+        if root.narrow : VerticalLayout {
+            height: 48px;
+            padding-left: Theme.space-1; padding-right: Theme.space-1;
+            padding-top: Theme.space-1; padding-bottom: Theme.space-1;
+            spacing: Theme.space-1;
+            HorizontalLayout {
+                spacing: Theme.space-1;
+                shortcut-key-badge-narrow := Rectangle {
+                    width: min(
+                        Theme.settings-shortcut-label-width,
+                        max(0px, root.width - Theme.space-2 - (root.editable && root.is-modified ? 24px : 0px))
+                    );
+                    height: 20px;
+                    border-radius: Theme.radius-xs;
+                    background: root.is-recording ? Theme.color-accent-subtle
+                        : root.is-unbound ? Theme.color-card
+                        : Theme.color-elevated;
+                    border-width: root.is-recording ? 2px : 1px;
+                    border-color: root.is-recording ? Theme.color-accent : Theme.color-stroke;
+                    HorizontalLayout {
+                        padding-left: Theme.space-2; padding-right: Theme.space-2;
+                        Text {
+                            text: root.display-keys;
+                            color: root.is-recording ? Theme.color-accent
+                                : root.is-unbound ? Theme.color-text-disabled
+                                : Theme.color-text-secondary;
+                            font-size: Theme.font-xs;
+                            font-family: Theme.font-family-mono;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+                    }
+                    if root.editable && root.shortcut-id >= 0 : pill-narrow-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Shortcut for " + root.action + ": " + root.display-keys;
+                        accessible-action-default => { root.start-recording(root.shortcut-id); }
+                        clicked => { root.start-recording(root.shortcut-id); }
+                    }
+                    if root.editable && root.shortcut-id >= 0 : FocusScope {
+                        width: 0px;
+                        height: 0px;
+                        key-pressed(e) => {
+                            if (e.text == Key.Return || e.text == Key.Space) {
+                                root.start-recording(root.shortcut-id);
+                                accept
+                            } else {
+                                reject
+                            }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                if root.editable && root.is-modified && root.shortcut-id >= 0 : shortcut-reset-narrow := IconButton {
+                    size: 20px;
+                    glyph-size: 12px;
+                    glyph: "\u{EA82}";
+                    tooltip: "Reset " + root.action + " shortcut";
+                    tooltip-align-right: true;
+                    clicked => { root.reset-clicked(root.shortcut-id); }
+                }
+            }
+            shortcut-action-narrow := Text {
+                text: root.action;
+                color: Theme.color-text-secondary;
+                font-size: Theme.font-sm;
+                font-family: Theme.font-family;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
+            }
+        }
+
+        if root.error-text != "" : Rectangle {
+            HorizontalLayout {
+                padding-left: Theme.space-2;
+                padding-right: Theme.space-2;
+                padding-bottom: Theme.space-1;
+                shortcut-error-text := Text {
+                    text: root.error-text;
+                    color: Theme.color-error-foreground;
+                    font-size: Theme.font-xs;
+                    font-family: Theme.font-family;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                }
+            }
         }
     }
 }
@@ -213,6 +345,13 @@ export component SettingsPanel inherits Rectangle {
     // True in native desktop builds (`controller`); false in browser/WASM
     // (`application_ui`), gating native-only rows and sections cleanly.
     in property <bool> native-settings-available: false;
+    // Dedicated gate for interactive chord recording & reset controls.
+    // `true` on native desktop, `false` on browser/WASM (read-only defaults).
+    in property <bool> shortcuts-editable: false;
+    in property <int> recording-shortcut-id: -1;
+    in property <string> recording-preview: "";
+    in property <bool> any-shortcut-modified: false;
+    in property <[SettingsShortcutItem]> shortcut-items;
     in property <bool> detach-available: false;
     in property <bool> broadcast-available: false;
 
@@ -325,6 +464,26 @@ export component SettingsPanel inherits Rectangle {
     callback agent-mode-scope-read-changed(bool);
     callback agent-mode-scope-write-changed(bool);
     callback agent-mode-scope-execute-changed(bool);
+    callback start-shortcut-recording(int);
+    callback cancel-shortcut-recording();
+    callback reset-shortcut(int);
+    callback reset-all-shortcuts();
+
+    pure function shortcut-keys-for(idx: int, fallback: string) -> string {
+        (idx >= 0 && idx < root.shortcut-items.length) ? root.shortcut-items[idx].keys : fallback
+    }
+    pure function shortcut-unbound(idx: int) -> bool {
+        (idx >= 0 && idx < root.shortcut-items.length) ? root.shortcut-items[idx].is-unbound : false
+    }
+    pure function shortcut-modified(idx: int) -> bool {
+        (idx >= 0 && idx < root.shortcut-items.length) ? root.shortcut-items[idx].is-modified : false
+    }
+    pure function shortcut-visible(idx: int) -> bool {
+        (idx >= 0 && idx < root.shortcut-items.length) ? root.shortcut-items[idx].visible : root.filter.row-shortcuts
+    }
+    pure function shortcut-error(idx: int) -> string {
+        (idx >= 0 && idx < root.shortcut-items.length) ? root.shortcut-items[idx].error-text : ""
+    }
 
     pure function section-target-y(sec: int) -> length {
         sec == 0 ? sec-appearance.y
@@ -343,6 +502,9 @@ export component SettingsPanel inherits Rectangle {
 
     callback jump-to-section(int);
     jump-to-section(sec) => {
+        if (root.recording-shortcut-id >= 0) {
+            root.cancel-shortcut-recording();
+        }
         if (root.search-query != "") {
             root.search-query = "";
             root.search-edited("");
@@ -413,6 +575,11 @@ export component SettingsPanel inherits Rectangle {
         width: 100%;
         height: 100%;
         scroll-event(e) => { accept }
+        clicked => {
+            if (root.recording-shortcut-id >= 0) {
+                root.cancel-shortcut-recording();
+            }
+        }
     }
 
     VerticalLayout {
@@ -1446,7 +1613,33 @@ export component SettingsPanel inherits Rectangle {
                                 padding-bottom: Theme.space-2;
                                 spacing: Theme.space-2;
 
-                                SectionHeader { label: "KEYBOARD SHORTCUTS"; }
+                                if !root.narrow-layout : HorizontalLayout {
+                                    spacing: Theme.space-2;
+                                    SectionHeader {
+                                        label: "KEYBOARD SHORTCUTS";
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                    }
+                                    if root.shortcuts-editable && root.any-shortcut-modified : reset-all-shortcuts-btn := SecondaryButton {
+                                        text: "Reset all";
+                                        min-width: 72px;
+                                        preferred-width: 88px;
+                                        clicked => { root.reset-all-shortcuts(); }
+                                    }
+                                }
+                                if root.narrow-layout : VerticalLayout {
+                                    spacing: Theme.space-1;
+                                    SectionHeader { label: "KEYBOARD SHORTCUTS"; }
+                                    if root.shortcuts-editable && root.any-shortcut-modified : HorizontalLayout {
+                                        alignment: start;
+                                        reset-all-shortcuts-btn-narrow := SecondaryButton {
+                                            text: "Reset all";
+                                            min-width: 72px;
+                                            preferred-width: 88px;
+                                            clicked => { root.reset-all-shortcuts(); }
+                                        }
+                                    }
+                                }
 
                                 if !root.filtering || root.filter.row-shortcuts : VerticalLayout {
                                     spacing: 0px;
@@ -1457,7 +1650,9 @@ export component SettingsPanel inherits Rectangle {
                                             padding-left: Theme.space-2;
                                             padding-right: Theme.space-2;
                                             Text {
-                                                text: "Ctrl ⇧  —  app layer (never forwarded to the terminal)";
+                                                text: root.shortcuts-editable
+                                                    ? "App & session  —  click a shortcut to rebind (Esc cancels, Backspace unbinds)"
+                                                    : "App & session  —  never forwarded to the terminal";
                                                 color: Theme.color-text-disabled; font-size: Theme.font-xs;
                                                 font-family: Theme.font-family; font-weight: 600;
                                                 vertical-alignment: center;
@@ -1468,15 +1663,139 @@ export component SettingsPanel inherits Rectangle {
                                         }
                                     }
 
-                                    ShortcutRow { keys: "Ctrl ⇧ \\";   action: "Split right"; narrow: root.narrow-layout; }
-                                    ShortcutRow { keys: "Ctrl ⇧ −";    action: "Split down"; narrow: root.narrow-layout; }
-                                    ShortcutRow { keys: "Ctrl ⇧ W";    action: "Close focused pane"; narrow: root.narrow-layout; }
-                                    if root.detach-available : settings-detach-shortcut := ShortcutRow { keys: "Ctrl ⇧ D";    action: "Detach session (keep alive)"; narrow: root.narrow-layout; }
-                                    if root.broadcast-available : settings-broadcast-shortcut := ShortcutRow { keys: "Ctrl ⇧ B";    action: "Toggle broadcast to all panes"; narrow: root.narrow-layout; }
-                                    ShortcutRow { keys: "Ctrl ⇧ ←/→";  action: "Focus prev / next pane (H-split)"; narrow: root.narrow-layout; }
-                                    ShortcutRow { keys: "Ctrl ⇧ ↑/↓";  action: "Focus prev / next pane (V-split)"; narrow: root.narrow-layout; }
-                                    ShortcutRow { keys: "Ctrl ⇧ T";    action: "Open new local tab"; narrow: root.narrow-layout; }
-                                    ShortcutRow { keys: "Ctrl ⇧ E";    action: "Toggle the side panel"; narrow: root.narrow-layout; }
+                                    if !root.filtering || root.shortcut-visible(7) : settings-split-right-shortcut := ShortcutRow {
+                                        shortcut-id: 7; keys: root.shortcut-keys-for(7, "Ctrl+Shift+\\"); action: "Split right"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(7); is-modified: root.shortcut-modified(7);
+                                        is-recording: root.recording-shortcut-id == 7; recording-preview: root.recording-preview; error-text: root.shortcut-error(7);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(8) : settings-split-down-shortcut := ShortcutRow {
+                                        shortcut-id: 8; keys: root.shortcut-keys-for(8, "Ctrl+Shift+-"); action: "Split down"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(8); is-modified: root.shortcut-modified(8);
+                                        is-recording: root.recording-shortcut-id == 8; recording-preview: root.recording-preview; error-text: root.shortcut-error(8);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(9) : settings-close-pane-shortcut := ShortcutRow {
+                                        shortcut-id: 9; keys: root.shortcut-keys-for(9, "Ctrl+Shift+W"); action: "Close focused pane"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(9); is-modified: root.shortcut-modified(9);
+                                        is-recording: root.recording-shortcut-id == 9; recording-preview: root.recording-preview; error-text: root.shortcut-error(9);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if root.detach-available && (!root.filtering || root.shortcut-visible(10)) : settings-detach-shortcut := ShortcutRow {
+                                        shortcut-id: 10; keys: root.shortcut-keys-for(10, "Ctrl+Shift+D"); action: "Detach session (keep alive)"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(10); is-modified: root.shortcut-modified(10);
+                                        is-recording: root.recording-shortcut-id == 10; recording-preview: root.recording-preview; error-text: root.shortcut-error(10);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if root.broadcast-available && (!root.filtering || root.shortcut-visible(11)) : settings-broadcast-shortcut := ShortcutRow {
+                                        shortcut-id: 11; keys: root.shortcut-keys-for(11, "Ctrl+Shift+B"); action: "Toggle broadcast to all panes"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(11); is-modified: root.shortcut-modified(11);
+                                        is-recording: root.recording-shortcut-id == 11; recording-preview: root.recording-preview; error-text: root.shortcut-error(11);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(12) : settings-zoom-pane-shortcut := ShortcutRow {
+                                        shortcut-id: 12; keys: root.shortcut-keys-for(12, "Ctrl+Shift+Enter"); action: "Zoom focused pane"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(12); is-modified: root.shortcut-modified(12);
+                                        is-recording: root.recording-shortcut-id == 12; recording-preview: root.recording-preview; error-text: root.shortcut-error(12);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(13) : ShortcutRow {
+                                        shortcut-id: 13; keys: root.shortcut-keys-for(13, "Ctrl+Shift+Left"); action: "Focus pane left"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(13); is-modified: root.shortcut-modified(13);
+                                        is-recording: root.recording-shortcut-id == 13; recording-preview: root.recording-preview; error-text: root.shortcut-error(13);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(14) : ShortcutRow {
+                                        shortcut-id: 14; keys: root.shortcut-keys-for(14, "Ctrl+Shift+Right"); action: "Focus pane right"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(14); is-modified: root.shortcut-modified(14);
+                                        is-recording: root.recording-shortcut-id == 14; recording-preview: root.recording-preview; error-text: root.shortcut-error(14);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(15) : ShortcutRow {
+                                        shortcut-id: 15; keys: root.shortcut-keys-for(15, "Ctrl+Shift+Up"); action: "Focus pane up"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(15); is-modified: root.shortcut-modified(15);
+                                        is-recording: root.recording-shortcut-id == 15; recording-preview: root.recording-preview; error-text: root.shortcut-error(15);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(16) : ShortcutRow {
+                                        shortcut-id: 16; keys: root.shortcut-keys-for(16, "Ctrl+Shift+Down"); action: "Focus pane down"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(16); is-modified: root.shortcut-modified(16);
+                                        is-recording: root.recording-shortcut-id == 16; recording-preview: root.recording-preview; error-text: root.shortcut-error(16);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(17) : ShortcutRow {
+                                        shortcut-id: 17; keys: root.shortcut-keys-for(17, "Ctrl+Shift+Alt+Left"); action: "Resize pane left"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(17); is-modified: root.shortcut-modified(17);
+                                        is-recording: root.recording-shortcut-id == 17; recording-preview: root.recording-preview; error-text: root.shortcut-error(17);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(18) : ShortcutRow {
+                                        shortcut-id: 18; keys: root.shortcut-keys-for(18, "Ctrl+Shift+Alt+Right"); action: "Resize pane right"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(18); is-modified: root.shortcut-modified(18);
+                                        is-recording: root.recording-shortcut-id == 18; recording-preview: root.recording-preview; error-text: root.shortcut-error(18);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(19) : ShortcutRow {
+                                        shortcut-id: 19; keys: root.shortcut-keys-for(19, "Ctrl+Shift+Alt+Up"); action: "Resize pane up"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(19); is-modified: root.shortcut-modified(19);
+                                        is-recording: root.recording-shortcut-id == 19; recording-preview: root.recording-preview; error-text: root.shortcut-error(19);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(20) : ShortcutRow {
+                                        shortcut-id: 20; keys: root.shortcut-keys-for(20, "Ctrl+Shift+Alt+Down"); action: "Resize pane down"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(20); is-modified: root.shortcut-modified(20);
+                                        is-recording: root.recording-shortcut-id == 20; recording-preview: root.recording-preview; error-text: root.shortcut-error(20);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(21) : settings-find-shortcut := ShortcutRow {
+                                        shortcut-id: 21; keys: root.shortcut-keys-for(21, "Ctrl+Shift+F"); action: "Find in terminal"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(21); is-modified: root.shortcut-modified(21);
+                                        is-recording: root.recording-shortcut-id == 21; recording-preview: root.recording-preview; error-text: root.shortcut-error(21);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(22) : settings-copy-shortcut := ShortcutRow {
+                                        shortcut-id: 22; keys: root.shortcut-keys-for(22, "Ctrl+Shift+C"); action: "Copy selection"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(22); is-modified: root.shortcut-modified(22);
+                                        is-recording: root.recording-shortcut-id == 22; recording-preview: root.recording-preview; error-text: root.shortcut-error(22);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(23) : settings-paste-shortcut := ShortcutRow {
+                                        shortcut-id: 23; keys: root.shortcut-keys-for(23, "Ctrl+Shift+V"); action: "Paste"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(23); is-modified: root.shortcut-modified(23);
+                                        is-recording: root.recording-shortcut-id == 23; recording-preview: root.recording-preview; error-text: root.shortcut-error(23);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(5) : settings-new-tab-shortcut := ShortcutRow {
+                                        shortcut-id: 5; keys: root.shortcut-keys-for(5, "Ctrl+Shift+T"); action: "Open new local tab"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(5); is-modified: root.shortcut-modified(5);
+                                        is-recording: root.recording-shortcut-id == 5; recording-preview: root.recording-preview; error-text: root.shortcut-error(5);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(6) : settings-toggle-sidebar-shortcut := ShortcutRow {
+                                        shortcut-id: 6; keys: root.shortcut-keys-for(6, "Ctrl+Shift+E"); action: "Toggle the side panel"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(6); is-modified: root.shortcut-modified(6);
+                                        is-recording: root.recording-shortcut-id == 6; recording-preview: root.recording-preview; error-text: root.shortcut-error(6);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
 
                                     settings-global-shortcuts-header := Rectangle {
                                         height: 24px;
@@ -1495,12 +1814,45 @@ export component SettingsPanel inherits Rectangle {
                                         }
                                     }
 
-                                    ShortcutRow { keys: "Ctrl ,"; action: "Open settings"; narrow: root.narrow-layout; }
-                                    ShortcutRow { keys: "Ctrl Tab"; action: "Switch to next tab"; narrow: root.narrow-layout; }
-                                    ShortcutRow { keys: "Ctrl ⇧ Tab"; action: "Switch to previous tab"; narrow: root.narrow-layout; }
-                                    ShortcutRow { keys: "Ctrl 0"; action: "Jump to Home"; narrow: root.narrow-layout; }
-                                    ShortcutRow { keys: "Ctrl 1-9"; action: "Jump to connection N"; narrow: root.narrow-layout; }
-                                    global-ctrl-k-shortcut := ShortcutRow { keys: "Ctrl K"; action: "Open command palette"; narrow: root.narrow-layout; }
+                                    if !root.filtering || root.shortcut-visible(1) : settings-open-settings-shortcut := ShortcutRow {
+                                        shortcut-id: 1; keys: root.shortcut-keys-for(1, "Ctrl+,"); action: "Open settings"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(1); is-modified: root.shortcut-modified(1);
+                                        is-recording: root.recording-shortcut-id == 1; recording-preview: root.recording-preview; error-text: root.shortcut-error(1);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(2) : ShortcutRow {
+                                        shortcut-id: 2; keys: root.shortcut-keys-for(2, "Ctrl+Tab"); action: "Switch to next tab"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(2); is-modified: root.shortcut-modified(2);
+                                        is-recording: root.recording-shortcut-id == 2; recording-preview: root.recording-preview; error-text: root.shortcut-error(2);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(3) : ShortcutRow {
+                                        shortcut-id: 3; keys: root.shortcut-keys-for(3, "Ctrl+Shift+Tab"); action: "Switch to previous tab"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(3); is-modified: root.shortcut-modified(3);
+                                        is-recording: root.recording-shortcut-id == 3; recording-preview: root.recording-preview; error-text: root.shortcut-error(3);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.shortcut-visible(4) : ShortcutRow {
+                                        shortcut-id: 4; keys: root.shortcut-keys-for(4, "Ctrl+0"); action: "Jump to Home"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(4); is-modified: root.shortcut-modified(4);
+                                        is-recording: root.recording-shortcut-id == 4; recording-preview: root.recording-preview; error-text: root.shortcut-error(4);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
+                                    if !root.filtering || root.filter.row-shortcuts : ShortcutRow {
+                                        keys: "Ctrl+1-9"; action: "Jump to connection N"; narrow: root.narrow-layout;
+                                        editable: false;
+                                    }
+                                    if !root.filtering || root.shortcut-visible(0) : global-ctrl-k-shortcut := ShortcutRow {
+                                        shortcut-id: 0; keys: root.shortcut-keys-for(0, "Ctrl+K"); action: "Open command palette"; narrow: root.narrow-layout;
+                                        editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(0); is-modified: root.shortcut-modified(0);
+                                        is-recording: root.recording-shortcut-id == 0; recording-preview: root.recording-preview; error-text: root.shortcut-error(0);
+                                        start-recording(id) => { root.start-shortcut-recording(id); }
+                                        reset-clicked(id) => { root.reset-shortcut(id); }
+                                    }
                                 }
                             }
                         }

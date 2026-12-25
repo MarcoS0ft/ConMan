@@ -7,7 +7,7 @@
 // import { CommandPalette, PaletteAction } from "screens/command_palette.slint";
 
 import { Theme } from "../theme.slint";
-import { KindTag, StatusDot } from "../components.slint";
+import { IconButton, KeyEncoding, KindTag, StatusDot } from "../components.slint";
 import { LineEdit, ScrollView } from "std-widgets.slint";
 
 // One row. `category` is a group header shown when it differs from the previous row's
@@ -15,13 +15,15 @@ import { LineEdit, ScrollView } from "std-widgets.slint";
 // `status`/`kind` decorate connection rows.
 // `control-kind`: 0 = standard closing action, 1 = non-closing boolean toggle pill,
 // 2 = non-closing cycle control, 3 = non-closing numeric stepper.
+// `shortcut-id`: 0..23 when backed by a configurable `ShortcutId` on editable hosts, else -1.
 export struct PaletteAction {
     category: string,        // "CONNECT TO" | "ACTIONS" | "TABS" | "QUICK SETTINGS" | "SETTINGS"
     first-in-group: bool,
     label: string,
     detail: string,          // secondary text, e.g. "ops@10.0.4.11"
     kind: string,            // protocol chip ("" → none), e.g. "SSH", "RDP", "TELNET", "LOCAL"
-    shortcut: string,        // e.g. "Ctrl ⇧ \"
+    shortcut: string,        // e.g. "Ctrl+Shift+\\"
+    shortcut-id: int,
     glyph: string,           // Nerd Font codepoint ("" → none)
     status: string,          // StatusDot state ("" → none)
     selected: bool,
@@ -43,13 +45,23 @@ export component CommandPalette inherits Rectangle {
     // an immediate reopen (e.g. "Split right with…" from inside the palette)
     // still resets scroll/selection and reclaims focus onto `input`.
     in property <int>                 open-revision: 0;
+    // Bumped when inline shortcut recording finishes or cancels so `input`
+    // reclaims focus without resetting scroll or selection.
+    in property <int>                 focus-input-revision: 0;
+    in property <bool>                shortcuts-editable: false;
+    in property <int>                 recording-shortcut-id: -1;
+    in property <string>              recording-preview: "";
     in property <[PaletteAction]>     actions;
     // Keyboard-selection index (0 = first item). Owned by the palette's
     // FocusScope and reset on open and on each query change.
     in-out property <int>             selected-index: 0;
     callback edited(string);
     callback dismissed(bool /* from-escape */);
-    callback open-settings();
+    callback shortcut-pressed(string, int, int) -> bool;
+    callback start-shortcut-recording(int);
+    callback cancel-shortcut-recording();
+    callback record-key-pressed(string, int, int) -> bool;
+    callback record-key-released(string, int, int) -> bool;
     // activated(idx, from-enter): dispatches a standard closing action at `idx`.
     callback activated(int, bool /* from-enter */);
     // stepped(idx, delta): toggles or steps an inline live control at `idx`
@@ -95,17 +107,37 @@ export component CommandPalette inherits Rectangle {
         }
     }
 
-    TouchArea {}   // absorb clicks
+    changed focus-input-revision => {
+        if (root.open && root.recording-shortcut-id < 0) {
+            input.focus();
+        }
+    }
+
+    TouchArea {
+        clicked => {
+            if (root.recording-shortcut-id >= 0) {
+                root.cancel-shortcut-recording();
+            }
+        }
+    }   // absorb clicks
 
     palette-keyboard := FocusScope {
         width: 100%;
         height: 100%;
         capture-key-pressed(e) => {
-            if (e.text == Key.Escape) {
+            if (root.recording-shortcut-id >= 0) {
+                root.record-key-pressed(
+                    e.text,
+                    KeyEncoding.special-key(e.text),
+                    KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta));
+                accept
+            } else if (e.text == Key.Escape) {
                 root.dismissed(true);
                 accept
-            } else if (e.modifiers.control && !e.modifiers.shift && !e.modifiers.alt && !e.modifiers.meta && e.text == ",") {
-                root.open-settings();
+            } else if (root.shortcut-pressed(
+                    e.text,
+                    KeyEncoding.special-key(e.text),
+                    KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta))) {
                 accept
             } else if (e.text == Key.UpArrow) {
                 root.selected-index = max(0, root.selected-index - 1);
@@ -150,7 +182,13 @@ export component CommandPalette inherits Rectangle {
             }
         }
         capture-key-released(e) => {
-            if (e.text == Key.Escape || e.text == Key.UpArrow
+            if (root.recording-shortcut-id >= 0) {
+                root.record-key-released(
+                    e.text,
+                    KeyEncoding.special-key(e.text),
+                    KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta));
+                accept
+            } else if (e.text == Key.Escape || e.text == Key.UpArrow
                     || e.text == Key.DownArrow || e.text == Key.Return) {
                 accept
             } else if ((e.text == Key.LeftArrow || e.text == Key.RightArrow)
@@ -328,8 +366,67 @@ export component CommandPalette inherits Rectangle {
                                 font-size: Theme.font-sm; font-family: Theme.font-family-mono; } }
                         if act.kind != "" : VerticalLayout { alignment: center;
                             KindTag { text: act.kind; } }
-                        // Shortcut badge — font-size uses Theme.font-xs token (was 10px).
-                        if act.shortcut != "" : VerticalLayout { alignment: center;
+                        // Shortcut badge — clickable/rebindable when `shortcuts-editable && act.shortcut-id >= 0`.
+                        if act.shortcut-id >= 0 && root.shortcuts-editable : VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: Theme.space-1;
+                                alignment: center;
+                                if act.shortcut != "" || root.recording-shortcut-id == act.shortcut-id : palette-shortcut-pill := Rectangle {
+                                    height: 20px;
+                                    border-radius: Theme.radius-xs;
+                                    background: root.recording-shortcut-id == act.shortcut-id
+                                        ? Theme.color-accent-subtle
+                                        : pill-ta.has-hover ? Theme.color-hover : transparent;
+                                    border-width: root.recording-shortcut-id == act.shortcut-id ? 2px : (pill-ta.has-hover ? 1px : 0px);
+                                    border-color: root.recording-shortcut-id == act.shortcut-id
+                                        ? Theme.color-accent
+                                        : Theme.color-stroke;
+                                    accessible-role: button;
+                                    accessible-label: "Change shortcut for " + act.label;
+                                    accessible-action-default => {
+                                        root.selected-index = idx;
+                                        root.start-shortcut-recording(act.shortcut-id);
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-1;
+                                        padding-right: Theme.space-1;
+                                        Text {
+                                            text: root.recording-shortcut-id == act.shortcut-id
+                                                ? (root.recording-preview != "" ? root.recording-preview : "Press shortcut\u{2026}")
+                                                : act.shortcut;
+                                            color: root.recording-shortcut-id == act.shortcut-id
+                                                ? Theme.color-accent
+                                                : Theme.color-text-secondary;
+                                            font-size: Theme.font-xs;
+                                            font-family: Theme.font-family-mono;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    pill-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.selected-index = idx;
+                                            root.start-shortcut-recording(act.shortcut-id);
+                                        }
+                                    }
+                                }
+                                if idx == root.selected-index || row-touch.has-hover || root.recording-shortcut-id == act.shortcut-id : palette-rebind-btn := IconButton {
+                                    size: 22px;
+                                    glyph-size: 12px;
+                                    glyph: "\u{F03EB}"; // Edit (pencil)
+                                    tooltip: "Change shortcut for " + act.label;
+                                    tooltip-below: true;
+                                    tooltip-align-right: true;
+                                    clicked => {
+                                        root.selected-index = idx;
+                                        root.start-shortcut-recording(act.shortcut-id);
+                                    }
+                                }
+                            }
+                        }
+                        if (act.shortcut-id < 0 || !root.shortcuts-editable) && act.shortcut != "" : VerticalLayout { alignment: center;
                             Text { text: act.shortcut; color: Theme.color-text-secondary;
                                 font-size: Theme.font-xs; font-family: Theme.font-family-mono;
                                 font-weight: 700; } }

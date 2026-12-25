@@ -23,7 +23,7 @@ use slint::{ComponentHandle, Image, Model, SharedString, VecModel};
 
 use crate::input;
 use crate::keys::KeysPanel;
-use crate::shortcuts::{CtrlShiftAction, classify_ctrl_shift_shortcut, classify_reserved_shortcut};
+use crate::shortcuts::{ShortcutId, ShortcutScope, fixed_tab_index_digit};
 use crate::{AppWindow, ConnRow, KbdPromptRow, TabItem, ToastEntry};
 
 use super::*;
@@ -37,7 +37,7 @@ pub(super) struct PendingTerminalBufferCopy {
 pub(super) fn wire_sessions(ctx: &Ctx) {
     ctx.ui.set_qc_save_available(true);
     wire_key_input(ctx);
-    wire_global_ctrl_shift_key(ctx);
+    wire_global_shortcuts(ctx);
     wire_session_actions(ctx);
     wire_pointer(ctx);
     wire_rdp_pointer(ctx);
@@ -82,11 +82,17 @@ fn wire_key_input(ctx: &Ctx) {
                 // modifier snapshots cannot leak through menu navigation.
                 return;
             }
-            if ui.get_blocking_modal_open() {
+            if ui.get_blocking_modal_open() || ui.get_recording_shortcut() {
                 return;
             }
-            if input::is_ctrl_comma_shortcut(text.as_str(), special, mods) {
+            let matched_shortcut = input::event_to_key_chord(text.as_str(), special, mods)
+                .and_then(|chord| state.borrow().keymap.lookup(chord));
+            if matched_shortcut == Some(ShortcutId::OpenSettings) {
                 ui.invoke_toggle_settings_page();
+                return;
+            }
+            if matched_shortcut == Some(ShortcutId::CommandPalette) {
+                ui.invoke_open_palette();
                 return;
             }
             if ui.get_settings_page_open() {
@@ -97,44 +103,32 @@ fn wire_key_input(ctx: &Ctx) {
             }
             // while the terminal search overlay is open, the terminal
             // FocusScope still forwards keys here — route them to the query
-            // box instead of the session/Ctrl+Shift dispatch below. `Ctrl⇧F` closes it (handled
-            // inside `handle_search_key`); opening it is the ordinary
-            // Ctrl+Shift dispatch case below, reached only when not open.
+            // box instead of the session/shortcut dispatch below. The bound
+            // `FindInTerminal` chord closes it inside `handle_search_key`.
             if ui.get_terminal_search_open() {
                 search::handle_search_key(&ui, &state, text.as_str(), special, mods);
                 return;
             }
 
-            // ──: Reserved shortcut layer (GUI_DESIGN §5) ──
-            // Intercepted before forwarding to the session so these chords
-            // never reach the remote shell. Shared via `classify_reserved_shortcut`
-            // and `dispatch_ctrl_shift_shortcut` with the RDP and Home/global
-            // paths; text-editing chords (Ctrl+Shift+C/V) stay terminal-only.
-            let t = text.as_str();
-            if dispatch_ctrl_shift_shortcut(
-                &state,
-                &tab_model_kb,
-                &ui,
-                classify_reserved_shortcut(special, t, mods),
-            ) {
-                return;
-            }
-            let ctrl_shift = mods
-                & (input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT | input::MOD_META)
-                == (input::MOD_CTRL | input::MOD_SHIFT);
-            if ctrl_shift {
-                match (special, t) {
-                    // Ctrl+Shift+C → copy the focused pane's selection.
-                    (0, "c" | "C") if focused_pane_is_terminal(&state.borrow()) => {
+            // ── Dynamic shortcut layer ──
+            // Intercepted before forwarding to the session so configured chords
+            // never reach the remote shell.
+            if let Some(id) = matched_shortcut {
+                match id {
+                    ShortcutId::CopySelection if focused_pane_is_terminal(&state.borrow()) => {
                         do_copy(&state);
                         return;
                     }
-                    // Ctrl+Shift+V → paste the OS clipboard.
-                    (0, "v" | "V") if focused_pane_is_terminal(&state.borrow()) => {
+                    ShortcutId::Paste if focused_pane_is_terminal(&state.borrow()) => {
                         do_paste(&state);
                         return;
                     }
-                    _ => {}
+                    ShortcutId::CopySelection | ShortcutId::Paste => {}
+                    other => {
+                        if dispatch_shortcut(&state, &tab_model_kb, &ui, other) {
+                            return;
+                        }
+                    }
                 }
             }
 
@@ -283,79 +277,313 @@ fn active_tab_is_home(state: &Rc<RefCell<State>>, ui: &AppWindow) -> bool {
     }
 }
 
-fn wire_global_ctrl_shift_key(ctx: &Ctx) {
-    ctx.ui.on_global_ctrl_shift_key({
+fn dispatch_tab_navigation_index(ui: &AppWindow, digit_offset: usize) {
+    let tabs = ui.get_tabs();
+    let count = tabs.row_count();
+    if count == 0 {
+        return;
+    }
+    let home_offset = usize::from(tabs.row_data(0).is_some_and(|t| t.is_home));
+    ui.invoke_defer_tab_select((home_offset + digit_offset) as i32);
+}
+
+fn dispatch_tab_navigation_shortcut(ui: &AppWindow, id: ShortcutId) -> bool {
+    let tabs = ui.get_tabs();
+    let count = tabs.row_count();
+    if count == 0 {
+        return true;
+    }
+    let active = ui.get_active_tab().max(0) as usize;
+    match id {
+        ShortcutId::NextTab => {
+            ui.invoke_defer_tab_select(((active + 1) % count) as i32);
+            true
+        }
+        ShortcutId::PrevTab => {
+            ui.invoke_defer_tab_select(((active + count - 1) % count) as i32);
+            true
+        }
+        ShortcutId::JumpToHome => {
+            if tabs.row_data(0).is_some_and(|t| t.is_home) {
+                ui.invoke_defer_tab_select(0);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn wire_global_shortcuts(ctx: &Ctx) {
+    ctx.ui.on_global_shortcut_pressed({
         let state = ctx.state.clone();
         let tab_model = ctx.tab_model.clone();
         let weak = ctx.ui.as_weak();
-        move |text, special| {
+        move |text, special, mods| {
             let Some(ui) = weak.upgrade() else {
                 return false;
             };
+            state
+                .borrow_mut()
+                .global_shortcut_latch
+                .on_fresh_key_pressed(text.as_str(), special, mods);
             if close::guard_terminal_key(&state, &ui, special)
                 || ui.get_blocking_modal_open()
-                || ui.get_session_actions_open()
-                || ui.get_tab_list_open()
+                || ui.get_recording_shortcut()
             {
                 return false;
             }
-            let action = classify_ctrl_shift_shortcut(special, text.as_str());
-            if ui.get_settings_page_open() {
-                return match action {
-                    CtrlShiftAction::NewTab | CtrlShiftAction::ToggleSidebar => {
-                        dispatch_ctrl_shift_shortcut(&state, &tab_model, &ui, action)
+
+            let Some(chord) = input::event_to_key_chord(text.as_str(), special, mods) else {
+                return state.borrow().global_shortcut_latch.is_tab_nav_latched();
+            };
+
+            // Fixed indexed tab jumping (Ctrl+1..=9).
+            if let Some(digit_offset) = fixed_tab_index_digit(chord)
+                && !ui.get_editable_focus_active()
+            {
+                state.borrow_mut().global_shortcut_latch.arm_chord(
+                    text.as_str(),
+                    special,
+                    mods,
+                    true,
+                );
+                dispatch_tab_navigation_index(&ui, digit_offset);
+                return true;
+            }
+
+            let matched = state.borrow().keymap.lookup(chord);
+            if let Some(id) = matched {
+                match id {
+                    ShortcutId::CommandPalette => {
+                        ui.invoke_dismiss_tab_list();
+                        ui.invoke_dismiss_session_actions();
+                        state.borrow_mut().global_shortcut_latch.arm_chord(
+                            text.as_str(),
+                            special,
+                            mods,
+                            false,
+                        );
+                        ui.invoke_open_palette();
+                        return true;
                     }
-                    CtrlShiftAction::None => false,
-                    _ => true,
+                    ShortcutId::OpenSettings => {
+                        ui.invoke_dismiss_tab_list();
+                        ui.invoke_dismiss_session_actions();
+                        state.borrow_mut().global_shortcut_latch.arm_chord(
+                            text.as_str(),
+                            special,
+                            mods,
+                            false,
+                        );
+                        ui.invoke_toggle_settings_page();
+                        return true;
+                    }
+                    ShortcutId::NextTab | ShortcutId::PrevTab | ShortcutId::JumpToHome => {
+                        if ui.get_editable_focus_active() {
+                            return false;
+                        }
+                        state.borrow_mut().global_shortcut_latch.arm_chord(
+                            text.as_str(),
+                            special,
+                            mods,
+                            true,
+                        );
+                        return dispatch_tab_navigation_shortcut(&ui, id);
+                    }
+                    _ => {}
+                }
+            }
+
+            if state.borrow().global_shortcut_latch.is_tab_nav_latched() {
+                return true;
+            }
+
+            if (ui.get_launchpad_open() || ui.get_settings_page_open())
+                && !ui.get_session_actions_open()
+                && !ui.get_tab_list_open()
+                && let Some(id) = matched
+            {
+                if ui.get_settings_page_open() {
+                    return match id.scope() {
+                        ShortcutScope::ShellAndSession => {
+                            state.borrow_mut().global_shortcut_latch.arm_chord(
+                                text.as_str(),
+                                special,
+                                mods,
+                                false,
+                            );
+                            dispatch_shortcut(&state, &tab_model, &ui, id)
+                        }
+                        ShortcutScope::Session => {
+                            state.borrow_mut().global_shortcut_latch.arm_chord(
+                                text.as_str(),
+                                special,
+                                mods,
+                                false,
+                            );
+                            true
+                        }
+                        ShortcutScope::PaneSpatial | ShortcutScope::TerminalOnly => false,
+                        ShortcutScope::Global | ShortcutScope::TabNavigation => false,
+                    };
+                }
+                // Home / Launchpad: dispatch ShellAndSession and consume
+                // Session chords as safe no-ops, letting PaneSpatial and
+                // TerminalOnly pass through to Launchpad inputs.
+                return match id.scope() {
+                    ShortcutScope::ShellAndSession | ShortcutScope::Session => {
+                        state.borrow_mut().global_shortcut_latch.arm_chord(
+                            text.as_str(),
+                            special,
+                            mods,
+                            false,
+                        );
+                        dispatch_shortcut(&state, &tab_model, &ui, id)
+                    }
+                    ShortcutScope::PaneSpatial
+                    | ShortcutScope::TerminalOnly
+                    | ShortcutScope::Global
+                    | ShortcutScope::TabNavigation => false,
                 };
             }
-            // Let Ctrl+Shift+Arrow and Ctrl+Shift+Enter pass through on Home /
-            // editable inputs for standard text editing and Launchpad submit.
-            if matches!(
-                action,
-                CtrlShiftAction::FocusPane(_) | CtrlShiftAction::ToggleZoom
-            ) {
+
+            false
+        }
+    });
+
+    ctx.ui.on_global_shortcut_released({
+        let state = ctx.state.clone();
+        move |text, special, mods| {
+            state
+                .borrow_mut()
+                .global_shortcut_latch
+                .on_key_released(text.as_str(), special, mods)
+        }
+    });
+
+    ctx.ui.on_global_overlay_shortcut_pressed({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move |text, special, mods| {
+            let Some(ui) = weak.upgrade() else {
+                return false;
+            };
+            if ui.get_blocking_modal_open() || ui.get_recording_shortcut() {
                 return false;
             }
-            dispatch_ctrl_shift_shortcut(&state, &tab_model, &ui, action)
+            let Some(chord) = input::event_to_key_chord(text.as_str(), special, mods) else {
+                return false;
+            };
+            match state.borrow().keymap.lookup(chord) {
+                Some(ShortcutId::CommandPalette) => {
+                    ui.invoke_dismiss_tab_list();
+                    ui.invoke_dismiss_session_actions();
+                    state.borrow_mut().global_shortcut_latch.arm_chord(
+                        text.as_str(),
+                        special,
+                        mods,
+                        false,
+                    );
+                    ui.invoke_open_palette();
+                    true
+                }
+                Some(ShortcutId::OpenSettings) => {
+                    ui.invoke_dismiss_tab_list();
+                    ui.invoke_dismiss_session_actions();
+                    state.borrow_mut().global_shortcut_latch.arm_chord(
+                        text.as_str(),
+                        special,
+                        mods,
+                        false,
+                    );
+                    ui.invoke_toggle_settings_page();
+                    true
+                }
+                _ => false,
+            }
+        }
+    });
+
+    ctx.ui.on_palette_shortcut_pressed({
+        let state = ctx.state.clone();
+        let weak = ctx.ui.as_weak();
+        move |text, special, mods| {
+            let Some(ui) = weak.upgrade() else {
+                return false;
+            };
+            if ui.get_blocking_modal_open() || ui.get_recording_shortcut() {
+                return false;
+            }
+            let Some(chord) = input::event_to_key_chord(text.as_str(), special, mods) else {
+                return false;
+            };
+            if state
+                .borrow()
+                .keymap
+                .matches(ShortcutId::OpenSettings, chord)
+            {
+                state.borrow_mut().global_shortcut_latch.arm_chord(
+                    text.as_str(),
+                    special,
+                    mods,
+                    false,
+                );
+                ui.invoke_close_palette();
+                ui.invoke_open_settings_page();
+                return true;
+            }
+            false
         }
     });
 }
 
-/// Unified dispatcher for the reserved `Ctrl+Shift` layer, called from
+/// Unified dispatcher for dynamic session/pane/shell shortcuts, called from
 /// `wire_key_input` (terminal), `wire_rdp_key_down` (RDP), and
-/// `wire_global_ctrl_shift_key` (Home). Returns `true` when the action was
-/// consumed.
-pub(super) fn dispatch_ctrl_shift_shortcut(
+/// `wire_global_shortcuts` (Home/Settings). Returns `true` when consumed.
+pub(super) fn dispatch_shortcut(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
     ui: &AppWindow,
-    action: CtrlShiftAction,
+    id: ShortcutId,
 ) -> bool {
-    match action {
-        CtrlShiftAction::SplitHorizontal => {
+    match id {
+        ShortcutId::CommandPalette => {
+            ui.invoke_open_palette();
+            true
+        }
+        ShortcutId::OpenSettings => {
+            ui.invoke_toggle_settings_page();
+            true
+        }
+        ShortcutId::NextTab | ShortcutId::PrevTab | ShortcutId::JumpToHome => {
+            if ui.get_editable_focus_active() {
+                return false;
+            }
+            dispatch_tab_navigation_shortcut(ui, id)
+        }
+        ShortcutId::SplitRight => {
             if !active_tab_is_home(state, ui) {
                 panes::do_split(state, tab_model, ui, PaneLayout::HSplit);
             }
             true
         }
-        CtrlShiftAction::SplitVertical => {
+        ShortcutId::SplitDown => {
             if !active_tab_is_home(state, ui) {
                 panes::do_split(state, tab_model, ui, PaneLayout::VSplit);
             }
             true
         }
-        CtrlShiftAction::ToggleBroadcast => {
+        ShortcutId::BroadcastInput => {
             panes::toggle_broadcast(state, ui);
             true
         }
-        CtrlShiftAction::ClosePane => {
+        ShortcutId::ClosePane => {
             if let Some(pane_id) = panes::focused_pane_id(state) {
                 close::request_pane_close(state, tab_model, ui, pane_id);
             }
             true
         }
-        CtrlShiftAction::DetachSession => {
+        ShortcutId::DetachPane => {
             if !active_tab_is_home(state, ui)
                 && let Some(pane_id) = panes::focused_pane_id(state)
             {
@@ -363,39 +591,81 @@ pub(super) fn dispatch_ctrl_shift_shortcut(
             }
             true
         }
-        CtrlShiftAction::FocusPane(dir) => {
+        ShortcutId::FocusPaneUp => {
             if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
                 return false;
             }
-            dispatch_focus_dir(state, ui, dir);
+            dispatch_focus_dir(state, ui, FocusDir::Up);
             true
         }
-        CtrlShiftAction::ResizePane(dir) => {
+        ShortcutId::FocusPaneDown => {
             if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
                 return false;
             }
-            let _ = panes::keyboard_resize_pane(state, ui, dir);
+            dispatch_focus_dir(state, ui, FocusDir::Down);
             true
         }
-        CtrlShiftAction::ToggleZoom => {
+        ShortcutId::FocusPaneLeft => {
+            if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
+                return false;
+            }
+            dispatch_focus_dir(state, ui, FocusDir::Left);
+            true
+        }
+        ShortcutId::FocusPaneRight => {
+            if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
+                return false;
+            }
+            dispatch_focus_dir(state, ui, FocusDir::Right);
+            true
+        }
+        ShortcutId::ResizePaneUp => {
+            if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
+                return false;
+            }
+            let _ = panes::keyboard_resize_pane(state, ui, FocusDir::Up);
+            true
+        }
+        ShortcutId::ResizePaneDown => {
+            if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
+                return false;
+            }
+            let _ = panes::keyboard_resize_pane(state, ui, FocusDir::Down);
+            true
+        }
+        ShortcutId::ResizePaneLeft => {
+            if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
+                return false;
+            }
+            let _ = panes::keyboard_resize_pane(state, ui, FocusDir::Left);
+            true
+        }
+        ShortcutId::ResizePaneRight => {
+            if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
+                return false;
+            }
+            let _ = panes::keyboard_resize_pane(state, ui, FocusDir::Right);
+            true
+        }
+        ShortcutId::ZoomPane => {
             if active_tab_is_home(state, ui) || ui.get_editable_focus_active() {
                 return false;
             }
             panes::toggle_zoom_active_tab(state, ui);
             true
         }
-        CtrlShiftAction::NewTab => {
+        ShortcutId::NewTab => {
             ui.invoke_new_tab();
             true
         }
         // Goes through the real `toggle-sidebar` callback (not a bare
         // property flip) so the collapsed state persists the same as
         // the chrome button does.
-        CtrlShiftAction::ToggleSidebar => {
+        ShortcutId::ToggleSidePanel => {
             ui.invoke_toggle_sidebar();
             true
         }
-        CtrlShiftAction::ToggleSearch => {
+        ShortcutId::FindInTerminal => {
             if ui.get_terminal_search_open() {
                 search::close_search(ui, state);
             } else if !active_tab_is_home(state, ui) && focused_pane_is_terminal(&state.borrow()) {
@@ -403,7 +673,7 @@ pub(super) fn dispatch_ctrl_shift_shortcut(
             }
             true
         }
-        CtrlShiftAction::None => false,
+        ShortcutId::CopySelection | ShortcutId::Paste => false,
     }
 }
 
@@ -2296,8 +2566,9 @@ fn wire_rdp_key_down(ctx: &Ctx) {
             if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 return;
             }
-            if ui.get_blocking_modal_open() {
-                if let Some(scancode) = input::rdp_scancode_for_key(text.as_str(), special) {
+            if ui.get_blocking_modal_open() || ui.get_recording_shortcut() {
+                if let Some(scancode) = input::rdp_scancode_for_event(text.as_str(), special, mods)
+                {
                     state
                         .borrow_mut()
                         .suppressed_rdp_shortcut_keys
@@ -2305,15 +2576,35 @@ fn wire_rdp_key_down(ctx: &Ctx) {
                 }
                 return;
             }
-            if input::is_ctrl_comma_shortcut(text.as_str(), special, mods) {
+            let matched_chord = input::event_to_key_chord(text.as_str(), special, mods);
+            let matched_shortcut =
+                matched_chord.and_then(|chord| state.borrow().keymap.lookup(chord));
+            if let Some(ShortcutId::OpenSettings) = matched_shortcut {
                 if state.borrow().rdp_modifiers_held {
                     ui.invoke_rdp_release_keys();
                 }
                 ui.invoke_toggle_settings_page();
-                // Record comma scancode (0x33) AFTER invoke_rdp_release_keys()
-                // and invoke_toggle_settings_page() because rdp_release_keys
-                // clears suppressed_rdp_shortcut_keys.
-                if let Some(scancode) = input::char_to_ps2_scancode(",", 0) {
+                // Record trigger scancode AFTER invoke_rdp_release_keys() and
+                // invoke_toggle_settings_page() because rdp_release_keys clears
+                // suppressed_rdp_shortcut_keys.
+                if let Some(scancode) =
+                    matched_chord.and_then(|c| input::key_token_to_ps2_scancode(c.key))
+                {
+                    state
+                        .borrow_mut()
+                        .suppressed_rdp_shortcut_keys
+                        .insert(scancode);
+                }
+                return;
+            }
+            if let Some(ShortcutId::CommandPalette) = matched_shortcut {
+                if state.borrow().rdp_modifiers_held {
+                    ui.invoke_rdp_release_keys();
+                }
+                ui.invoke_open_palette();
+                if let Some(scancode) =
+                    matched_chord.and_then(|c| input::key_token_to_ps2_scancode(c.key))
+                {
                     state
                         .borrow_mut()
                         .suppressed_rdp_shortcut_keys
@@ -2330,7 +2621,8 @@ fn wire_rdp_key_down(ctx: &Ctx) {
                         .insert((0x01, false));
                     return;
                 }
-                if let Some(scancode) = input::rdp_scancode_for_key(text.as_str(), special) {
+                if let Some(scancode) = input::rdp_scancode_for_event(text.as_str(), special, mods)
+                {
                     state
                         .borrow_mut()
                         .suppressed_rdp_shortcut_keys
@@ -2338,20 +2630,30 @@ fn wire_rdp_key_down(ctx: &Ctx) {
                 }
                 return;
             }
-            let action = classify_reserved_shortcut(special, text.as_str(), mods);
-            if action != CtrlShiftAction::None {
-                let release_modifiers = state.borrow().rdp_modifiers_held;
-                if release_modifiers {
-                    ui.invoke_rdp_release_keys();
+            if let Some(id) = matched_shortcut
+                && id.scope() != ShortcutScope::TerminalOnly
+            {
+                let suppressed_in_rdp = match id.scope() {
+                    ShortcutScope::PaneSpatial | ShortcutScope::TabNavigation => {
+                        !ui.get_editable_focus_active()
+                    }
+                    _ => true,
+                };
+                if suppressed_in_rdp {
+                    if state.borrow().rdp_modifiers_held {
+                        ui.invoke_rdp_release_keys();
+                    }
+                    if let Some(scancode) =
+                        matched_chord.and_then(|c| input::key_token_to_ps2_scancode(c.key))
+                    {
+                        state
+                            .borrow_mut()
+                            .suppressed_rdp_shortcut_keys
+                            .insert(scancode);
+                    }
+                    dispatch_shortcut(&state, &tab_model, &ui, id);
+                    return;
                 }
-                if let Some(scancode) = input::char_to_ps2_scancode(text.as_str(), special) {
-                    state
-                        .borrow_mut()
-                        .suppressed_rdp_shortcut_keys
-                        .insert(scancode);
-                }
-                dispatch_ctrl_shift_shortcut(&state, &tab_model, &ui, action);
-                return;
             }
             let mut st = state.borrow_mut();
             let active = st.active;
@@ -2361,7 +2663,9 @@ fn wire_rdp_key_down(ctx: &Ctx) {
                 let events = input::map_rdp_key_down(text.as_str(), special, mods);
                 if !events.is_empty() {
                     send_to_focused_pane(tab, SessionInput::Rdp(events));
-                    if let Some(scancode) = input::char_to_ps2_scancode(text.as_str(), special) {
+                    if let Some(scancode) =
+                        input::rdp_scancode_for_event(text.as_str(), special, mods)
+                    {
                         st.suppressed_rdp_shortcut_keys.remove(&scancode);
                     }
                     if input::is_modifier_special(special) || mods != 0 {
@@ -2383,7 +2687,7 @@ fn wire_rdp_key_up(ctx: &Ctx) {
             if close::guard_rdp_key_up(&state, &ui, text.as_str(), special) {
                 return;
             }
-            if let Some(scancode) = input::rdp_scancode_for_key(text.as_str(), special)
+            if let Some(scancode) = input::rdp_scancode_for_event(text.as_str(), special, mods)
                 && state
                     .borrow_mut()
                     .suppressed_rdp_shortcut_keys
@@ -2391,7 +2695,10 @@ fn wire_rdp_key_up(ctx: &Ctx) {
             {
                 return;
             }
-            if ui.get_settings_page_open() || ui.get_blocking_modal_open() {
+            if ui.get_settings_page_open()
+                || ui.get_blocking_modal_open()
+                || ui.get_recording_shortcut()
+            {
                 return;
             }
             if ui.get_session_actions_open() || ui.get_tab_list_open() {

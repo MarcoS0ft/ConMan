@@ -19,7 +19,7 @@ use cm_core::{
 use slint::{Model, SharedString, VecModel};
 
 use crate::settings_search::SettingsSection;
-use crate::shortcuts::{ShortcutId, shortcut_keys};
+use crate::shortcuts::{Keymap, ShortcutId, shortcut_keys, shortcut_keys_for};
 use crate::tree::conn_host_kind;
 use crate::{AppWindow, PaletteAction};
 
@@ -495,6 +495,7 @@ pub(crate) fn initial_palette_entries() -> (Vec<PaletteAction>, Vec<PalettePaylo
         false,
         caps.workspace_writable,
     ));
+    apply_keymap_to_candidates(&mut candidates, &Keymap::default(), false);
     candidates
         .into_iter()
         .map(|candidate| (candidate.action, candidate.payload))
@@ -1260,11 +1261,13 @@ fn candidate_matches_tokens(candidate: &PaletteCandidate, tokens: &[String]) -> 
     let detail = candidate.action.detail.to_lowercase();
     let category = candidate.action.category.to_lowercase();
     let kind = candidate.action.kind.to_lowercase();
+    let shortcut = candidate.action.shortcut.to_lowercase();
     tokens.iter().all(|token| {
         label.contains(token)
             || detail.contains(token)
             || category.contains(token)
             || kind.contains(token)
+            || (!shortcut.is_empty() && shortcut.contains(token))
             || candidate
                 .keywords
                 .iter()
@@ -1274,6 +1277,45 @@ fn candidate_matches_tokens(candidate: &PaletteCandidate, tokens: &[String]) -> 
                 .iter()
                 .any(|term| term.to_lowercase().contains(token))
     })
+}
+
+fn command_shortcut_id(cmd: PaletteCommand) -> Option<ShortcutId> {
+    match cmd {
+        PaletteCommand::NewLocalTab => Some(ShortcutId::NewTab),
+        PaletteCommand::ToggleSidebar => Some(ShortcutId::ToggleSidePanel),
+        PaletteCommand::OpenSettings => Some(ShortcutId::OpenSettings),
+        PaletteCommand::SplitRight => Some(ShortcutId::SplitRight),
+        PaletteCommand::SplitDown => Some(ShortcutId::SplitDown),
+        PaletteCommand::ClosePane => Some(ShortcutId::ClosePane),
+        PaletteCommand::DetachSession => Some(ShortcutId::DetachPane),
+        PaletteCommand::ToggleBroadcast => Some(ShortcutId::BroadcastInput),
+        PaletteCommand::ToggleZoomPane => Some(ShortcutId::ZoomPane),
+        PaletteCommand::CopySelection => Some(ShortcutId::CopySelection),
+        PaletteCommand::Paste => Some(ShortcutId::Paste),
+        PaletteCommand::Find => Some(ShortcutId::FindInTerminal),
+        _ => None,
+    }
+}
+
+fn apply_keymap_to_candidates(
+    all: &mut [PaletteCandidate],
+    keymap: &Keymap,
+    shortcuts_editable: bool,
+) {
+    for candidate in all {
+        if let PalettePayload::Command(cmd) = candidate.payload
+            && let Some(id) = command_shortcut_id(cmd)
+        {
+            candidate.action.shortcut = SharedString::from(shortcut_keys_for(keymap, id));
+            candidate.action.shortcut_id = if shortcuts_editable {
+                id.index() as i32
+            } else {
+                -1
+            };
+        } else {
+            candidate.action.shortcut_id = -1;
+        }
+    }
 }
 
 fn finalize_palette_candidates(
@@ -1313,6 +1355,7 @@ pub(crate) fn filter_saved_connections_entries(
                 detail: SharedString::from(detail.as_str()),
                 kind: SharedString::from(conn.kind),
                 shortcut: SharedString::from(""),
+                shortcut_id: -1,
                 glyph: SharedString::from(conn.glyph),
                 status: SharedString::from(""),
                 selected: false,
@@ -1344,6 +1387,7 @@ pub(crate) fn filter_split_picker_entries(
                 detail: SharedString::from(""),
                 kind: SharedString::from("LOCAL"),
                 shortcut: SharedString::from(""),
+                shortcut_id: -1,
                 glyph: SharedString::from("\u{EA60}"), // cod-add
                 status: SharedString::from(""),
                 selected: false,
@@ -1363,6 +1407,7 @@ pub(crate) fn filter_split_picker_entries(
                 detail: SharedString::from(conn.group_path.as_str()),
                 kind: SharedString::from(conn.kind),
                 shortcut: SharedString::from(""),
+                shortcut_id: -1,
                 glyph: SharedString::from(conn.glyph),
                 status: SharedString::from(""),
                 selected: false,
@@ -1414,6 +1459,7 @@ pub(crate) fn filter_move_pane_picker_entries(
                     detail: SharedString::from(detail.as_str()),
                     kind: SharedString::from(""),
                     shortcut: SharedString::from(""),
+                    shortcut_id: -1,
                     glyph: SharedString::from(glyph),
                     status: SharedString::from(""),
                     selected: false,
@@ -1442,6 +1488,32 @@ pub(crate) fn filter_palette_entries_for(
     saved_layouts: &[NamedLayout],
     focused: FocusedSessionKind,
     active_ctx: PaletteActiveTabContext,
+) -> Vec<(PaletteAction, PalettePayload)> {
+    filter_palette_entries_for_keymap(
+        query,
+        detached_labels,
+        tab_entries,
+        saved_connections,
+        saved_layouts,
+        focused,
+        active_ctx,
+        &Keymap::default(),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(crate) fn filter_palette_entries_for_keymap(
+    query: &str,
+    detached_labels: &[String],
+    tab_entries: &[PaletteTabEntry],
+    saved_connections: &[SavedConnectionEntry],
+    saved_layouts: &[NamedLayout],
+    focused: FocusedSessionKind,
+    active_ctx: PaletteActiveTabContext,
+    keymap: &Keymap,
+    shortcuts_editable: bool,
 ) -> Vec<(PaletteAction, PalettePayload)> {
     let mut all = initial_palette_candidates(active_ctx.capabilities);
     if active_ctx.capabilities.pane_split_commands_available && active_ctx.can_split_active() {
@@ -1683,6 +1755,7 @@ pub(crate) fn filter_palette_entries_for(
                 detail: SharedString::from(detail.as_str()),
                 kind: SharedString::from(conn.kind),
                 shortcut: SharedString::from(""),
+                shortcut_id: -1,
                 glyph: SharedString::from(conn.glyph),
                 status: SharedString::from(""),
                 selected: false,
@@ -1815,6 +1888,7 @@ pub(crate) fn filter_palette_entries_for(
     if active_ctx.settings_page_open {
         all.retain(|c| !c.payload.is_occluded_by_settings());
     }
+    apply_keymap_to_candidates(&mut all, keymap, shortcuts_editable);
     finalize_palette_candidates(all, query)
 }
 

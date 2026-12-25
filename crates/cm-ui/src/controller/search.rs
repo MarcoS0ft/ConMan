@@ -309,9 +309,12 @@ pub(super) fn handle_search_key(
     special: i32,
     mods: i32,
 ) {
-    let ctrl_shift =
-        mods & (input::MOD_CTRL | input::MOD_SHIFT) == (input::MOD_CTRL | input::MOD_SHIFT);
-    if ctrl_shift && matches!(text, "f" | "F") {
+    if let Some(chord) = input::event_to_key_chord(text, special, mods)
+        && state
+            .borrow()
+            .keymap
+            .matches(cm_core::ShortcutId::FindInTerminal, chord)
+    {
         close_search(ui, state);
         return;
     }

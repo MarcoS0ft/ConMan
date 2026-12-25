@@ -353,12 +353,26 @@ pub fn attach_application_ui(
     browser_clipboard::initialize(window, &state, config.browser_clipboard.as_ref());
     import_export::initialize(window, &state, config.browser_import_export.as_ref());
     sessions::wire(window, &state);
-    // Build the launchpad shortcuts snapshot after `sessions::wire` so pane
-    // capability flags are guaranteed finalized first.
+    // Build the launchpad & Settings shortcuts snapshots after `sessions::wire`
+    // so pane capability flags are guaranteed finalized first. Browser/WASM
+    // stays strictly read-only defaults (`shortcuts-editable == false`).
+    let default_keymap = cm_core::Keymap::default();
+    window.set_shortcuts_editable(false);
+    window.set_any_shortcut_modified(false);
     window.set_launchpad_shortcuts(ModelRc::from(Rc::new(VecModel::from(
-        crate::shortcuts::home_shortcut_items_for_capabilities(
+        crate::shortcuts::home_shortcut_items_for_keymap(
+            &default_keymap,
             window.get_pane_detach_available(),
             window.get_pane_broadcast_available(),
+        ),
+    ))));
+    window.set_shortcut_items(ModelRc::from(Rc::new(VecModel::from(
+        crate::shortcuts::settings_shortcut_items(
+            &default_keymap,
+            "",
+            window.get_pane_detach_available(),
+            window.get_pane_broadcast_available(),
+            None,
         ),
     ))));
     palette::wire(window, &state);
@@ -764,6 +778,48 @@ mod tests {
             .collect();
         assert!(!labels.iter().any(|l| l == "Detach pane"));
         assert!(!labels.iter().any(|l| l == "Broadcast input"));
+    }
+
+    #[test]
+    fn browser_shortcuts_are_read_only_and_dispatch_default_keymap() {
+        let (_app, window, _controller) = attach_for_test();
+        assert!(
+            !window.get_shortcuts_editable(),
+            "browser/WASM composition must keep shortcuts-editable == false"
+        );
+        assert!(!window.get_any_shortcut_modified());
+        assert_eq!(
+            window.get_shortcut_items().row_count(),
+            cm_core::ShortcutId::COUNT
+        );
+        // Detach/Broadcast remain hidden in capability-gated browser mode.
+        assert!(!window.get_pane_detach_available());
+        assert!(!window.get_pane_broadcast_available());
+        let cs = crate::input::MOD_CTRL | crate::input::MOD_SHIFT;
+        assert!(!window.invoke_global_shortcut_pressed("d".into(), 0, cs));
+        assert!(!window.invoke_global_shortcut_pressed("b".into(), 0, cs));
+
+        // Default Ctrl+, toggles Settings via dynamic Keymap::default() and arms release latch.
+        assert!(!window.get_settings_page_open());
+        assert!(window.invoke_global_shortcut_pressed(",".into(), 0, crate::input::MOD_CTRL));
+        assert!(window.get_settings_page_open());
+        assert!(window.invoke_global_shortcut_released(",".into(), 0, crate::input::MOD_CTRL));
+        assert!(window.invoke_global_shortcut_released("".into(), 29, 0));
+        // Subsequent release passes through.
+        assert!(!window.invoke_global_shortcut_released(",".into(), 0, 0));
+
+        // Default Ctrl+K opens CommandPalette with non-editable shortcut rows (`shortcut_id == -1`).
+        assert!(window.invoke_global_shortcut_pressed("k".into(), 0, crate::input::MOD_CTRL));
+        assert!(window.get_palette_open());
+        let pal_actions = window.get_palette_actions();
+        assert!(pal_actions.row_count() > 0);
+        for i in 0..pal_actions.row_count() {
+            let act = pal_actions.row_data(i).unwrap();
+            assert_eq!(
+                act.shortcut_id, -1,
+                "browser palette actions must never expose inline shortcut recording"
+            );
+        }
     }
 
     #[test]

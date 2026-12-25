@@ -772,11 +772,19 @@ struct State {
     /// introspection/automation calls that bypass Slint's global capture).
     close_modal_rdp_keys: BTreeSet<(String, i32)>,
     /// Physical PS/2 scancodes `(scancode, extended)` for RDP key-downs
-    /// consumed by the reserved Ctrl+Shift layer whose matching key-ups must
+    /// consumed by the dynamic shortcut layer whose matching key-ups must
     /// also be suppressed before reaching the remote session. Keyed by
     /// scancode rather than `(text, special)` so releasing Shift before the
     /// main key (`'_'` → `'-'`, `'B'` → `'b'`, `'|'` → `'\\'`) still matches.
     suppressed_rdp_shortcut_keys: BTreeSet<(u8, bool)>,
+    /// Live validated keyboard shortcut map loaded from `AppSettings::keymap`
+    /// and updated in place on rebind, unbind, reset, or config reload.
+    keymap: cm_core::Keymap,
+    /// Chord-agnostic release-swallow latch for shortcuts consumed at the
+    /// global / overlay / palette capture layer.
+    global_shortcut_latch: crate::shortcuts::GlobalShortcutReleaseLatch,
+    /// Active inline chord-recording target and validation/conflict error.
+    shortcut_recorder: settings_ctl::ShortcutRecorderState,
     /// True after a modifier (or modified key) was forwarded to an RDP session
     /// and before `rdp-release-keys` cleared remote modifier state.
     rdp_modifiers_held: bool,
@@ -1474,6 +1482,9 @@ fn assemble(
         close_modal_global_keys: BTreeSet::new(),
         close_modal_rdp_keys: BTreeSet::new(),
         suppressed_rdp_shortcut_keys: BTreeSet::new(),
+        keymap: stored_settings.keymap.clone(),
+        global_shortcut_latch: crate::shortcuts::GlobalShortcutReleaseLatch::default(),
+        shortcut_recorder: settings_ctl::ShortcutRecorderState::default(),
         rdp_modifiers_held: false,
         quit_confirmed: false,
         update_restart_deadline: None,

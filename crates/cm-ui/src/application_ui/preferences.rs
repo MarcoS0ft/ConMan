@@ -84,14 +84,28 @@ pub(super) fn wire_preferences(ui: &crate::AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |query| {
             let Some(ui) = weak.upgrade() else { return };
-            let mask = crate::settings_search::compute_settings_filter(
+            let default_keymap = cm_core::Keymap::default();
+            let detach = ui.get_pane_detach_available();
+            let broadcast = ui.get_pane_broadcast_available();
+            let mask = crate::settings_search::compute_settings_filter_with_keymap(
                 query.as_str(),
                 ui.get_native_settings_available(),
                 ui.get_agent_mode_available(),
-                ui.get_pane_detach_available(),
-                ui.get_pane_broadcast_available(),
+                detach,
+                broadcast,
+                &default_keymap,
+            );
+            let items = crate::shortcuts::settings_shortcut_items(
+                &default_keymap,
+                query.as_str(),
+                detach,
+                broadcast,
+                None,
             );
             ui.set_settings_filter(mask);
+            ui.set_shortcut_items(slint::ModelRc::from(std::rc::Rc::new(
+                slint::VecModel::from(items),
+            )));
         }
     });
     macro_rules! changed {

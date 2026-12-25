@@ -73,8 +73,8 @@ pub use application_ui::{
 };
 pub use generated_ui::{
     AppWindow, ConnRow, CredRow, KbdPromptRow, PaletteAction, PaneCell, PaneDivider, RecentItem,
-    RemoteCursor, SavedLayoutItem, SessionActionEntry, SettingsFilterMask, ShortcutRefItem,
-    TabItem, TabListEntry, Theme, ToastEntry,
+    RemoteCursor, SavedLayoutItem, SessionActionEntry, SettingsFilterMask, SettingsShortcutItem,
+    ShortcutRefItem, TabItem, TabListEntry, Theme, ToastEntry,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

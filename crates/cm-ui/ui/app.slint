@@ -4,12 +4,13 @@ import { Theme } from "theme.slint";
 export { Theme }
 import {
     KindTag, StatusDot, StatusPill, IconButton, ActivityBarButton,
-    PrimaryButton, SecondaryButton, EmptyState, Toast, EditableFocus
+    PrimaryButton, SecondaryButton, EmptyState, Toast, EditableFocus, KeyEncoding
 } from "components.slint";
 import { CheckBox, ListView, Palette, LineEdit, ScrollView } from "std-widgets.slint";
 import { Modal, QuickConnectForm, HostKeyDialog, CertDialog, KbdInteractiveDialog, KbdPromptRow, ImportPasswordDialog, BrowserImportExportDialog, DeleteConfirmationDialog } from "screens/dialogs.slint";
 import { CommandPalette, PaletteAction } from "screens/command_palette.slint";
-import { SettingsPanel, SettingsFilterMask } from "screens/settings_panel.slint";
+import { SettingsPanel, SettingsFilterMask, SettingsShortcutItem } from "screens/settings_panel.slint";
+export { SettingsShortcutItem }
 import { ConnectingOverlay, ErrorOverlay, SearchOverlay } from "screens/session_overlays.slint";
 import { Launchpad, RecentItem, SavedLayoutItem, ShortcutRefItem } from "screens/launchpad.slint";
 export { SavedLayoutItem }
@@ -427,30 +428,8 @@ component TerminalSurface inherits Rectangle {
         key-pressed(e) => {
             root.key-input(
                     e.text,
-                    (e.text == Key.Return) ? 1
-                        : (e.text == Key.Tab) ? 2
-                        : (e.text == Key.Backspace) ? 3
-                        : (e.text == Key.Escape) ? 4
-                        : (e.text == Key.UpArrow) ? 5
-                        : (e.text == Key.DownArrow) ? 6
-                        : (e.text == Key.LeftArrow) ? 7
-                        : (e.text == Key.RightArrow) ? 8
-                        : (e.text == Key.Home) ? 9
-                        : (e.text == Key.End) ? 10
-                        : (e.text == Key.PageUp) ? 11
-                        : (e.text == Key.PageDown) ? 12
-                        : (e.text == Key.Insert) ? 13
-                        : (e.text == Key.Delete) ? 14
-                        : (e.text == Key.Shift) ? 27
-                        : (e.text == Key.ShiftR) ? 28
-                        : (e.text == Key.Control) ? 29
-                        : (e.text == Key.ControlR) ? 30
-                        : (e.text == Key.Alt) ? 31
-                        : (e.text == Key.AltGr) ? 32
-                        : (e.text == Key.Meta) ? 33
-                        : (e.text == Key.MetaR) ? 34
-                        : 0,
-                    root.mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta));
+                    KeyEncoding.special-key(e.text),
+                    KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta));
             accept
         }
 
@@ -597,50 +576,6 @@ component RdpSurface inherits Rectangle {
         }
     }
 
-    pure function mods(c: bool, a: bool, s: bool, m: bool) -> int {
-        (c ? 1 : 0) + (a ? 2 : 0) + (s ? 4 : 0) + (m ? 8 : 0)
-    }
-
-    // Maps Slint Key.* strings to the same special codes used by TerminalSurface
-    // (plus F1–F12) so the Rust input module can produce the right PS/2 scancodes.
-    pure function special(text: string) -> int {
-        (text == Key.Return)    ? 1
-        : (text == Key.Tab)       ? 2
-        : (text == Key.Backspace) ? 3
-        : (text == Key.Escape)    ? 4
-        : (text == Key.UpArrow)   ? 5
-        : (text == Key.DownArrow) ? 6
-        : (text == Key.LeftArrow) ? 7
-        : (text == Key.RightArrow)? 8
-        : (text == Key.Home)      ? 9
-        : (text == Key.End)       ? 10
-        : (text == Key.PageUp)    ? 11
-        : (text == Key.PageDown)  ? 12
-        : (text == Key.Insert)    ? 13
-        : (text == Key.Delete)    ? 14
-        : (text == Key.F1)        ? 15
-        : (text == Key.F2)        ? 16
-        : (text == Key.F3)        ? 17
-        : (text == Key.F4)        ? 18
-        : (text == Key.F5)        ? 19
-        : (text == Key.F6)        ? 20
-        : (text == Key.F7)        ? 21
-        : (text == Key.F8)        ? 22
-        : (text == Key.F9)        ? 23
-        : (text == Key.F10)       ? 24
-        : (text == Key.F11)       ? 25
-        : (text == Key.F12)       ? 26
-        : (text == Key.Shift)     ? 27
-        : (text == Key.ShiftR)    ? 28
-        : (text == Key.Control)   ? 29
-        : (text == Key.ControlR)  ? 30
-        : (text == Key.Alt)       ? 31
-        : (text == Key.AltGr)     ? 32
-        : (text == Key.Meta)      ? 33
-        : (text == Key.MetaR)     ? 34
-        : 0
-    }
-
     background: Theme.color-terminal-canvas-bg;
     forward-focus: rdp-fs;
     init => {
@@ -657,8 +592,8 @@ component RdpSurface inherits Rectangle {
         key-pressed(e) => {
             root.key-down(
                 e.text,
-                root.special(e.text),
-                root.mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta)
+                KeyEncoding.special-key(e.text),
+                KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta)
             );
             accept
         }
@@ -666,8 +601,8 @@ component RdpSurface inherits Rectangle {
         key-released(e) => {
             root.key-up(
                 e.text,
-                root.special(e.text),
-                root.mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta)
+                KeyEncoding.special-key(e.text),
+                KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta)
             );
             accept
         }
@@ -717,7 +652,7 @@ component RdpSurface inherits Rectangle {
                         : e.kind == PointerEventKind.move ? 3
                         : 0,
                     rdp-ta.mouse-x, rdp-ta.mouse-y,
-                    root.mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta),
+                    KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta),
                     root.width, root.height);
             }
             scroll-event(e) => {
@@ -1216,8 +1151,7 @@ component TabListMenu inherits Rectangle {
     callback search-focus-changed(bool);
     callback tab-selected(int /* orig tab_idx */, bool /* from-enter */);
     callback dismissed(bool /* from-escape */);
-    callback open-palette();
-    callback open-settings();
+    callback shortcut-pressed(string, int, int) -> bool;
 
     accessible-role: groupbox;
     accessible-label: "All tabs menu";
@@ -1309,16 +1243,10 @@ component TabListMenu inherits Rectangle {
                         root.tab-selected(root.tabs[root.selected-index].tab-idx, true);
                     }
                     accept
-                } else if (e.modifiers.control &&
-                    (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
-                    root.open-palette();
-                    accept
-                } else if (e.modifiers.control
-                    && !e.modifiers.shift
-                    && !e.modifiers.alt
-                    && !e.modifiers.meta
-                    && e.text == ",") {
-                    root.open-settings();
+                } else if (root.shortcut-pressed(
+                        e.text,
+                        KeyEncoding.special-key(e.text),
+                        KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta))) {
                     accept
                 } else {
                     reject
@@ -1551,8 +1479,7 @@ component SessionActionsMenu inherits Rectangle {
     callback search-focus-changed(bool);
     callback action-activated(int /* SessionActionId */, bool /* from-enter */);
     callback dismissed(bool /* from-escape */);
-    callback open-palette();
-    callback open-settings();
+    callback shortcut-pressed(string, int, int) -> bool;
 
     changed terminal => { root.refresh-requested(); }
     changed rdp => { root.refresh-requested(); }
@@ -1671,16 +1598,10 @@ component SessionActionsMenu inherits Rectangle {
                         }
                     }
                     accept
-                } else if (e.modifiers.control &&
-                    (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
-                    root.open-palette();
-                    accept
-                } else if (e.modifiers.control
-                    && !e.modifiers.shift
-                    && !e.modifiers.alt
-                    && !e.modifiers.meta
-                    && e.text == ",") {
-                    root.open-settings();
+                } else if (root.shortcut-pressed(
+                        e.text,
+                        KeyEncoding.special-key(e.text),
+                        KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta))) {
                     accept
                 } else {
                     reject
@@ -2501,6 +2422,8 @@ component PaneSlot inherits Rectangle {
     in property <string> kind: "";
     in property <bool>   split-available: false;
     in property <bool>   can-split: false;
+    in property <string> split-right-shortcut: "";
+    in property <string> split-down-shortcut: "";
     in property <bool>   detach-available: false;
     in property <int> geometry-refresh: 0;
     in property <bool>   is-focused;
@@ -2935,6 +2858,7 @@ component PaneSlot inherits Rectangle {
                         glyph-size: Theme.icon-xs;
                         enabled: root.can-split;
                         tooltip: "Split right";
+                        tooltip-shortcut: root.split-right-shortcut;
                         tooltip-below: true;
                         tooltip-align-right: true;
                         clicked => { root.split-right(); }
@@ -2949,6 +2873,7 @@ component PaneSlot inherits Rectangle {
                         glyph-size: Theme.icon-xs;
                         enabled: root.can-split;
                         tooltip: "Split down";
+                        tooltip-shortcut: root.split-down-shortcut;
                         tooltip-below: true;
                         tooltip-align-right: true;
                         clicked => { root.split-down(); }
@@ -3903,6 +3828,8 @@ export component AppWindow inherits Window {
         if (self.palette-open) {
             root.palette-escape-swallowed = false;
             root.palette-enter-swallowed = false;
+        } else if (root.palette-recording-shortcut-id >= 0) {
+            root.cancel-shortcut-recording();
         }
     }
     property <bool>                  palette-escape-swallowed: false;
@@ -4244,10 +4171,6 @@ export component AppWindow inherits Window {
     // Remains true between a modal-owned key-down and its matching key-up,
     // even if Escape/mouse closes the modal between those transitions.
     in-out property <bool> close-confirm-key-guard-active: false;
-    // One owner for every global tab-navigation chord. The delayed switch
-    // avoids removing a focused conditional session surface during its own
-    // key event; ownership lasts through the final Ctrl release.
-    property <bool> tab-shortcut-chord-active: false;
     property <int> session-focus-request: 0;
     out property <bool> editable-focus-active: EditableFocus.active;
     out property <int> editable-focus-revision: EditableFocus.revision;
@@ -4271,40 +4194,9 @@ export component AppWindow inherits Window {
         root.tree-drop-group-index = -1;
         root.tree-auto-scroll-dir = 0;
     }
-    callback tab-navigation-key(KeyEvent) -> EventResult;
-    tab-navigation-key(e) => {
-        if (EditableFocus.active || !e.modifiers.control
-            || e.modifiers.alt || e.modifiers.meta) {
-            reject
-        } else if (e.text == Key.Tab || e.text == Key.Backtab) {
-            if (root.tabs.length > 0) {
-                root.tab-shortcut-chord-active = true;
-                root.defer-tab-select((e.text == Key.Backtab || e.modifiers.shift)
-                    ? Math.mod(root.active-tab - 1, root.tabs.length)
-                    : Math.mod(root.active-tab + 1, root.tabs.length));
-            }
-            accept
-        } else if (!e.modifiers.shift && e.text >= "0" && e.text <= "9") {
-            root.tab-shortcut-chord-active = true;
-            if (e.text == "0") {
-                if (root.tabs.length > 0 && root.tabs[0].is-home) {
-                    root.defer-tab-select(0);
-                }
-            } else {
-                root.defer-tab-select(
-                    (root.tabs.length > 0 && root.tabs[0].is-home ? 1 : 0)
-                    + (e.text == "1" ? 0 : e.text == "2" ? 1
-                        : e.text == "3" ? 2 : e.text == "4" ? 3 : e.text == "5" ? 4
-                        : e.text == "6" ? 5 : e.text == "7" ? 6 : e.text == "8" ? 7 : 8));
-            }
-            accept
-        } else {
-            reject
-        }
-    }
     // Single canonical blocking-modal truth shared by Slint shortcuts and Rust
     // surface handlers. Async host-key/cert/kbd prompts and close/rename/editor
-    // modals all suppress global `Ctrl+,` / `Ctrl+K` while open.
+    // modals all suppress global shortcuts and cancel active shortcut recording.
     out property <bool> blocking-modal-open:
         root.close-confirm-open
         || root.close-confirm-key-guard-active
@@ -4326,13 +4218,42 @@ export component AppWindow inherits Window {
         || root.group-grid-confirm-open;
     changed blocking-modal-open => {
         if (self.blocking-modal-open) {
+            if (root.recording-shortcut) {
+                root.cancel-shortcut-recording();
+            }
             root.dismiss-tab-list();
             root.dismiss-session-actions();
         }
     }
 
+    // ── Configurable shortcuts & inline recorder state ───────────────────
+    in property <bool> shortcuts-editable: false;
+    in-out property <int> recording-shortcut-id: -1;
+    in-out property <int> palette-recording-shortcut-id: -1;
+    in-out property <string> shortcut-recording-preview: "";
+    in-out property <int> palette-focus-input-revision: 0;
+    in property <bool> any-shortcut-modified: false;
+    in property <[SettingsShortcutItem]> shortcut-items;
+    out property <bool> recording-shortcut:
+        root.recording-shortcut-id >= 0 || root.palette-recording-shortcut-id >= 0;
+
+    pure function shortcut-display(id: int, fallback: string) -> string {
+        (id >= 0 && id < root.shortcut-items.length)
+            ? (root.shortcut-items[id].is-unbound ? "" : root.shortcut-items[id].keys)
+            : fallback
+    }
+
+    public function focus-global-shortcuts() {
+        global-shortcuts.focus();
+    }
+
     // ── Settings page overlay (Decision C3) ──────────────────────────
     in-out property <bool> settings-page-open: false;
+    changed settings-page-open => {
+        if (!self.settings-page-open && root.recording-shortcut-id >= 0) {
+            root.cancel-shortcut-recording();
+        }
+    }
     in-out property <int> settings-active-section: 0;
     in-out property <int> settings-open-revision: 0;
     in-out property <int> settings-scroll-revision: 0;
@@ -4340,8 +4261,6 @@ export component AppWindow inherits Window {
     in property <SettingsFilterMask> settings-filter;
     in property <bool> native-settings-available: false;
     property <bool> settings-escape-swallowed: false;
-    property <bool> settings-comma-release-swallowed: false;
-    property <bool> settings-ctrl-release-swallowed: false;
 
     callback settings-search-edited(string);
     callback settings-page-closed();
@@ -4352,6 +4271,9 @@ export component AppWindow inherits Window {
     // has-focus(false) cleanly and never strands EditableFocus.owner-count > 0.
     callback dismiss-settings-page();
     dismiss-settings-page => {
+        if (root.recording-shortcut-id >= 0) {
+            root.cancel-shortcut-recording();
+        }
         if (root.settings-page-open) {
             global-shortcuts.focus();
             root.settings-page-open = false;
@@ -4414,6 +4336,9 @@ export component AppWindow inherits Window {
 
     callback close-palette();
     close-palette => {
+        if (root.palette-recording-shortcut-id >= 0) {
+            root.cancel-shortcut-recording();
+        }
         root.palette-open = false;
         root.palette-query = "";
         root.palette-selected = 0;
@@ -4726,7 +4651,17 @@ export component AppWindow inherits Window {
     callback delete-cred-row(string, bool);  // id, is_folder
 
     callback key-input(string, int, int);
-    callback global-ctrl-shift-key(string /* text */, int /* special */) -> bool;
+    callback global-shortcut-pressed(string /* text */, int /* special */, int /* mods */) -> bool;
+    callback global-shortcut-released(string /* text */, int /* special */, int /* mods */) -> bool;
+    callback global-overlay-shortcut-pressed(string /* text */, int /* special */, int /* mods */) -> bool;
+    callback palette-shortcut-pressed(string /* text */, int /* special */, int /* mods */) -> bool;
+    callback start-shortcut-recording(int);
+    callback start-palette-shortcut-recording(int);
+    callback cancel-shortcut-recording();
+    callback shortcut-record-key-pressed(string /* text */, int /* special */, int /* mods */) -> bool;
+    callback shortcut-record-key-released(string /* text */, int /* special */, int /* mods */) -> bool;
+    callback reset-shortcut(int);
+    callback reset-all-shortcuts();
     callback pointer(int, int, length, length, int, length, length);
     callback rdp-pointer(int, int, length, length, int, length, length);
     callback scroll(length, length);
@@ -4741,18 +4676,6 @@ export component AppWindow inherits Window {
     callback rdp-key-down(string /* text */, int /* special */, int /* mods */);
     callback rdp-key-up(string /* text */, int /* special */, int /* mods */);
     callback rdp-release-keys();
-
-    pure function is-ctrl-shift-chord(e: KeyEvent) -> bool {
-        e.modifiers.control && e.modifiers.shift && !e.modifiers.alt && !e.modifiers.meta
-    }
-
-    pure function ctrl-shift-special(text: string) -> int {
-        (text == Key.UpArrow) ? 5
-        : (text == Key.DownArrow) ? 6
-        : (text == Key.LeftArrow) ? 7
-        : (text == Key.RightArrow) ? 8
-        : 0
-    }
 
     // ── Main shell ───────────────────────────────────────────────
     // Two-column shell: a full-height NAV column (activity bar + side panel,
@@ -4799,10 +4722,6 @@ export component AppWindow inherits Window {
             if (e.text != Key.Escape) {
                 root.settings-escape-swallowed = false;
             }
-            if (e.text != "," && e.text != "<" && e.text != Key.Control && e.text != Key.ControlR) {
-                root.settings-comma-release-swallowed = false;
-                root.settings-ctrl-release-swallowed = false;
-            }
             if (root.close-confirm-open || root.close-confirm-key-guard-active) {
                 root.close-confirm-key-down(
                     e.text,
@@ -4811,6 +4730,12 @@ export component AppWindow inherits Window {
                         : e.text == Key.Tab ? 2
                         : e.text == Key.Return || e.text == Key.Space ? 4
                         : 0);
+                accept
+            } else if (root.recording-shortcut) {
+                root.shortcut-record-key-pressed(
+                    e.text,
+                    KeyEncoding.special-key(e.text),
+                    KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta));
                 accept
             } else if (root.divider-drag-active && e.text == Key.Escape) {
                 root.divider-drag-active = false;
@@ -4872,21 +4797,10 @@ export component AppWindow inherits Window {
                         root.request-tab-select(target-idx);
                     }
                     accept
-                } else if (!root.blocking-modal-open && e.modifiers.control &&
-                    (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
-                    root.dismiss-tab-list();
-                    root.open-palette();
-                    accept
-                } else if (!root.blocking-modal-open
-                    && e.modifiers.control
-                    && !e.modifiers.shift
-                    && !e.modifiers.alt
-                    && !e.modifiers.meta
-                    && e.text == ",") {
-                    root.dismiss-tab-list();
-                    root.settings-comma-release-swallowed = true;
-                    root.settings-ctrl-release-swallowed = true;
-                    root.toggle-settings-page();
+                } else if (!root.blocking-modal-open && root.global-overlay-shortcut-pressed(
+                        e.text,
+                        KeyEncoding.special-key(e.text),
+                        KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta))) {
                     accept
                 } else if (root.tab-list-search-focused) {
                     reject
@@ -4919,55 +4833,24 @@ export component AppWindow inherits Window {
                         }
                     }
                     accept
-                } else if (!root.blocking-modal-open && e.modifiers.control &&
-                    (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
-                    root.dismiss-session-actions();
-                    root.open-palette();
-                    accept
-                } else if (!root.blocking-modal-open
-                    && e.modifiers.control
-                    && !e.modifiers.shift
-                    && !e.modifiers.alt
-                    && !e.modifiers.meta
-                    && e.text == ",") {
-                    root.dismiss-session-actions();
-                    root.settings-comma-release-swallowed = true;
-                    root.settings-ctrl-release-swallowed = true;
-                    root.toggle-settings-page();
+                } else if (!root.blocking-modal-open && root.global-overlay-shortcut-pressed(
+                        e.text,
+                        KeyEncoding.special-key(e.text),
+                        KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta))) {
                     accept
                 } else if (root.session-actions-search-focused) {
                     reject
                 } else {
                     accept
                 }
-            } else if (!root.blocking-modal-open
-                && e.modifiers.control
-                && !e.modifiers.shift
-                && !e.modifiers.alt
-                && !e.modifiers.meta
-                && e.text == ",") {
-                root.settings-comma-release-swallowed = true;
-                root.settings-ctrl-release-swallowed = true;
-                root.toggle-settings-page();
-                accept
             } else if (!root.blocking-modal-open && root.settings-page-open && e.text == Key.Escape) {
                 root.settings-escape-swallowed = true;
                 root.close-settings-page();
                 accept
-            } else if (!root.blocking-modal-open && e.modifiers.control &&
-                (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
-                root.dismiss-tab-list();
-                root.dismiss-session-actions();
-                root.open-palette();
-                accept
-            } else if (root.tab-navigation-key(e) == accept) {
-                accept
-            } else if (root.tab-shortcut-chord-active) {
-                accept
-            } else if ((root.launchpad-open || root.settings-page-open)
-                && !root.session-actions-open && !root.tab-list-open
-                && root.is-ctrl-shift-chord(e)
-                && root.global-ctrl-shift-key(e.text, root.ctrl-shift-special(e.text))) {
+            } else if (root.global-shortcut-pressed(
+                    e.text,
+                    KeyEncoding.special-key(e.text),
+                    KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta))) {
                 accept
             } else {
                 reject
@@ -4976,6 +4859,12 @@ export component AppWindow inherits Window {
         capture-key-released(e) => {
             if (root.close-confirm-open || root.close-confirm-key-guard-active) {
                 root.close-confirm-key-up(e.text);
+                accept
+            } else if (root.recording-shortcut) {
+                root.shortcut-record-key-released(
+                    e.text,
+                    KeyEncoding.special-key(e.text),
+                    KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta));
                 accept
             } else if (root.divider-escape-swallowed && e.text == Key.Escape) {
                 root.divider-escape-swallowed = false;
@@ -5022,12 +4911,10 @@ export component AppWindow inherits Window {
             } else if (root.settings-escape-swallowed && e.text == Key.Escape) {
                 root.settings-escape-swallowed = false;
                 accept
-            } else if (root.settings-comma-release-swallowed && (e.text == "," || e.text == "<")) {
-                root.settings-comma-release-swallowed = false;
-                accept
-            } else if (root.settings-ctrl-release-swallowed
-                && (e.text == Key.Control || e.text == Key.ControlR)) {
-                root.settings-ctrl-release-swallowed = false;
+            } else if (root.global-shortcut-released(
+                    e.text,
+                    KeyEncoding.special-key(e.text),
+                    KeyEncoding.pack-mods(e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta))) {
                 accept
             } else if (root.tab-list-open) {
                 if (e.text == Key.Escape || e.text == Key.UpArrow
@@ -5048,14 +4935,6 @@ export component AppWindow inherits Window {
                     accept
                 }
             } else if (root.tab-rename-open || root.layout-name-open || root.group-grid-confirm-open) {
-                accept
-            } else if (e.modifiers.control &&
-                (e.text == "k" || e.text == "K" || e.text == "\u{b}")) {
-                accept
-            } else if (root.tab-shortcut-chord-active) {
-                if (e.text == Key.Control || e.text == Key.ControlR) {
-                    root.tab-shortcut-chord-active = false;
-                }
                 accept
             } else {
                 reject
@@ -5088,12 +4967,14 @@ export component AppWindow inherits Window {
                     settings-panel-btn := ActivityBarButton {
                         glyph: "\u{F0493}"; active: root.settings-page-open;
                         tooltip: "Settings";
+                        tooltip-shortcut: root.shortcut-display(1, "Ctrl+,");
                         clicked => { root.toggle-settings-page(); }
                     }
                     // Sidebar toggle is an action, never an active panel.
                     sidebar-toggle-btn := ActivityBarButton {
                         glyph: "\u{EB6A}"; active: false;
                         tooltip: root.sidebar-collapsed ? "Show side panel" : "Hide side panel";
+                        tooltip-shortcut: root.shortcut-display(6, "Ctrl+Shift+E");
                         clicked => { root.toggle-sidebar(); }
                     }
                 }
@@ -5918,6 +5799,8 @@ export component AppWindow inherits Window {
                             kind: cell.kind;
                             split-available: root.pane-split-available;
                             can-split: root.can-split-active-tab;
+                            split-right-shortcut: root.shortcut-display(7, "Ctrl+Shift+\\");
+                            split-down-shortcut: root.shortcut-display(8, "Ctrl+Shift+-");
                             detach-available: root.pane-detach-available;
                             frame: cell.frame;
                             terminal-background: root.terminal-background;
@@ -6124,6 +6007,7 @@ export component AppWindow inherits Window {
                                 glyph: "\u{EA76}";
                                 size: 24px; glyph-size: Theme.icon-sm;
                                 tooltip: "Turn off broadcast";
+                                tooltip-shortcut: root.shortcut-display(11, "Ctrl+Shift+B");
                                 clicked => { root.toggle-broadcast(); }
                             }
                         }
@@ -6345,6 +6229,11 @@ export component AppWindow inherits Window {
                 open: root.settings-page-open && !root.blocking-modal-open;
                 preferences-writable: root.workspace-writable;
                 native-settings-available: root.native-settings-available;
+                shortcuts-editable: root.shortcuts-editable;
+                recording-shortcut-id: root.recording-shortcut-id;
+                recording-preview: root.shortcut-recording-preview;
+                any-shortcut-modified: root.any-shortcut-modified;
+                shortcut-items: root.shortcut-items;
                 detach-available: root.pane-detach-available;
                 broadcast-available: root.pane-broadcast-available;
                 active-section      <=> root.settings-active-section;
@@ -6431,6 +6320,13 @@ export component AppWindow inherits Window {
                 agent-mode-scope-read-changed(v)    => { root.agent-mode-scope-read-changed(v); }
                 agent-mode-scope-write-changed(v)   => { root.agent-mode-scope-write-changed(v); }
                 agent-mode-scope-execute-changed(v) => { root.agent-mode-scope-execute-changed(v); }
+                start-shortcut-recording(id) => {
+                    global-shortcuts.focus();
+                    root.start-shortcut-recording(id);
+                }
+                cancel-shortcut-recording() => { root.cancel-shortcut-recording(); }
+                reset-shortcut(id) => { root.reset-shortcut(id); }
+                reset-all-shortcuts() => { root.reset-all-shortcuts(); }
             }
             // ── Drag-to-split & intra-tab pane rearrange drop-zone overlay ──
             // Single top-level session-area layer active only while a drag is
@@ -6906,6 +6802,7 @@ export component AppWindow inherits Window {
                     size: tab-strip.strip-btn-size;
                     glyph: "\u{EB56}"; // cod-split-horizontal
                     tooltip: "Split right";
+                    tooltip-shortcut: root.shortcut-display(7, "Ctrl+Shift+\\");
                     tooltip-below: true;
                     enabled: root.can-split-active-tab;
                     clicked => { root.split-pane-h(); }
@@ -6919,6 +6816,7 @@ export component AppWindow inherits Window {
                     size: tab-strip.strip-btn-size;
                     glyph: "\u{EB57}"; // cod-split-vertical
                     tooltip: "Split down";
+                    tooltip-shortcut: root.shortcut-display(8, "Ctrl+Shift+-");
                     tooltip-below: true;
                     enabled: root.can-split-active-tab;
                     clicked => { root.split-pane-v(); }
@@ -6953,6 +6851,7 @@ export component AppWindow inherits Window {
                         size: tab-strip.strip-btn-size;
                         glyph: "\u{EA60}";
                         tooltip: "New tab (right-click for more)";
+                        tooltip-shortcut: root.shortcut-display(5, "Ctrl+Shift+T");
                         tooltip-below: true;
                         tooltip-align-right: true;
                         clicked => { root.new-tab(); }
@@ -7284,19 +7183,8 @@ export component AppWindow inherits Window {
                 }
                 root.dismiss-tab-list();
             }
-            open-palette => {
-                if (!root.blocking-modal-open) {
-                    root.dismiss-tab-list();
-                    root.open-palette();
-                }
-            }
-            open-settings => {
-                if (!root.blocking-modal-open) {
-                    root.dismiss-tab-list();
-                    root.settings-comma-release-swallowed = true;
-                    root.settings-ctrl-release-swallowed = true;
-                    root.toggle-settings-page();
-                }
+            shortcut-pressed(text, special, mods) => {
+                !root.blocking-modal-open && root.global-overlay-shortcut-pressed(text, special, mods)
             }
         }
     }
@@ -7353,19 +7241,8 @@ export component AppWindow inherits Window {
                 }
                 root.dismiss-session-actions();
             }
-            open-palette => {
-                if (!root.blocking-modal-open) {
-                    root.dismiss-session-actions();
-                    root.open-palette();
-                }
-            }
-            open-settings => {
-                if (!root.blocking-modal-open) {
-                    root.dismiss-session-actions();
-                    root.settings-comma-release-swallowed = true;
-                    root.settings-ctrl-release-swallowed = true;
-                    root.toggle-settings-page();
-                }
+            shortcut-pressed(text, special, mods) => {
+                !root.blocking-modal-open && root.global-overlay-shortcut-pressed(text, special, mods)
             }
         }
     }
@@ -7381,6 +7258,10 @@ export component AppWindow inherits Window {
             placeholder: root.palette-placeholder;
             hint: root.palette-hint;
             open-revision: root.palette-open-revision;
+            focus-input-revision: root.palette-focus-input-revision;
+            shortcuts-editable: root.shortcuts-editable;
+            recording-shortcut-id: root.palette-recording-shortcut-id;
+            recording-preview: root.shortcut-recording-preview;
             actions: root.palette-actions;
             selected-index <=> root.palette-selected;
             edited(q) => { root.palette-edited(q); }
@@ -7390,11 +7271,20 @@ export component AppWindow inherits Window {
                 }
                 palette-modal.dismissed();
             }
-            open-settings => {
-                root.settings-comma-release-swallowed = true;
-                root.settings-ctrl-release-swallowed = true;
-                root.close-palette();
-                root.open-settings-page();
+            shortcut-pressed(text, special, mods) => {
+                root.palette-shortcut-pressed(text, special, mods)
+            }
+            start-shortcut-recording(id) => {
+                root.start-palette-shortcut-recording(id);
+            }
+            cancel-shortcut-recording() => {
+                root.cancel-shortcut-recording();
+            }
+            record-key-pressed(text, special, mods) => {
+                root.shortcut-record-key-pressed(text, special, mods)
+            }
+            record-key-released(text, special, mods) => {
+                root.shortcut-record-key-released(text, special, mods)
             }
             activated(idx, from-enter) => {
                 if (from-enter) {

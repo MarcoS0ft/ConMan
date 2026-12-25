@@ -183,6 +183,8 @@ fn ctrl_k_is_global_across_settings_and_rdp_focus() {
 
     rdp_reserved_ctrl_shift_chords_split_without_forwarding_keys();
     home_reserved_ctrl_shift_chords_dispatch_globally();
+    configurable_shortcuts_rebind_projection_rdp_suppression_and_persistence();
+    shortcut_recorder_validation_cancel_unbind_reset_and_latch_safety();
 }
 
 /// P14.2 Item 8 + review fixes:
@@ -605,13 +607,13 @@ fn home_reserved_ctrl_shift_chords_dispatch_globally() {
     );
 
     // Finding #3(b): Ctrl+Shift+Left/Right on Home must NOT be consumed by
-    // wire_global_ctrl_shift_key so LineEdit word selection continues to work.
+    // wire_global_shortcuts so LineEdit word selection continues to work.
     assert!(
-        !h.ui.invoke_global_ctrl_shift_key("".into(), 7),
+        !h.ui.invoke_global_shortcut_pressed("".into(), 7, 1 | 4),
         "Ctrl+Shift+Left on Home must return false (unconsumed)"
     );
     assert!(
-        !h.ui.invoke_global_ctrl_shift_key("".into(), 8),
+        !h.ui.invoke_global_shortcut_pressed("".into(), 8, 1 | 4),
         "Ctrl+Shift+Right on Home must return false (unconsumed)"
     );
 
@@ -853,4 +855,608 @@ fn dispatch_ctrl_k(ui: &cm_ui::AppWindow) {
     ui.window().dispatch_event(WindowEvent::KeyReleased {
         text: Key::Control.into(),
     });
+}
+
+fn dispatch_ctrl_alt_text(ui: &cm_ui::AppWindow, text: &str) {
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Alt.into(),
+    });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Alt.into(),
+    });
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+}
+
+/// P1.4b end-to-end test:
+/// - Rebinding `Split right` in Settings via the inline recorder updates:
+///   (1) `conman.ini` persistence, (2) Settings row + `any-shortcut-modified`,
+///   (3) Home `launchpad-shortcuts`, (4) `Ctrl+K` badge & search,
+///   (5) `SessionActionsMenu` shortcut hint, (6) hover tooltip description
+///   (`accessible-description`, keeping `accessible-label` stable),
+///   (7) live Terminal dispatch (new chord splits, old chord does not),
+///   (8) dynamic RDP dispatch & key-up suppression with zero unmatched `KeyUp`
+///   leak for rebound `SplitRight`, `OpenSettings` (`Ctrl+Shift+S` and
+///   `F10` across the 1ms refocus timer), `BroadcastInput` (`Ctrl+Alt+B`),
+///   and `TerminalOnly` `CopySelection` (`Ctrl+Alt+C` still reaching RDP).
+/// - `Settings › Reload` applies external `conman.ini` edits live.
+fn configurable_shortcuts_rebind_projection_rdp_suppression_and_persistence() {
+    use cm_core::{AppConfigStore, ShortcutId};
+    use cm_storage::SqliteRepository;
+    use std::sync::Arc;
+
+    let sqlite = Arc::new(SqliteRepository::open_in_memory().expect("in-memory sqlite"));
+    let config_store = Arc::new(support::MemoryConfigStore::default());
+    let provider =
+        support::MockSessionProvider::new(cm_core::StreamStagingBudget::native_gateway());
+    let h = support::harness_from_parts(sqlite, config_store.clone(), provider.clone(), true, None);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    pump_ticks(1);
+
+    assert!(h.ui.get_shortcuts_editable());
+    assert!(!h.ui.get_any_shortcut_modified());
+    assert_eq!(h.ui.get_shortcut_items().row_count(), ShortcutId::COUNT);
+
+    // 1. Open Settings and rebind `Split right` (7) to `Ctrl+Shift+R`.
+    h.ui.invoke_open_settings_page();
+    pump_ticks(1);
+    h.ui.invoke_start_shortcut_recording(ShortcutId::SplitRight.index() as i32);
+    assert_eq!(
+        h.ui.get_recording_shortcut_id(),
+        ShortcutId::SplitRight.index() as i32
+    );
+    assert!(h.ui.get_recording_shortcut());
+    // Live held-modifier preview updates as modifiers are pressed.
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    assert_eq!(
+        h.ui.get_shortcut_recording_preview().as_str(),
+        "Ctrl+\u{2026}"
+    );
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    assert_eq!(
+        h.ui.get_shortcut_recording_preview().as_str(),
+        "Ctrl+Shift+\u{2026}"
+    );
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "R".into() });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: "R".into() });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    pump_ticks(1);
+
+    assert!(!h.ui.get_recording_shortcut());
+    assert!(h.ui.get_any_shortcut_modified());
+    let split_row =
+        h.ui.get_shortcut_items()
+            .row_data(ShortcutId::SplitRight.index())
+            .expect("split right row");
+    assert_eq!(split_row.keys.as_str(), "Ctrl+Shift+R");
+    assert!(split_row.is_modified);
+    assert!(!split_row.is_unbound);
+    assert_eq!(
+        config_store
+            .get_value("shortcut-split-right")
+            .unwrap()
+            .as_deref(),
+        Some("Ctrl+Shift+R"),
+        "rebound shortcut must persist into conman.ini"
+    );
+
+    // 2. Verify Home `launchpad-shortcuts` projection updated live.
+    let home_shortcuts = h.ui.get_launchpad_shortcuts();
+    let home_split = (0..home_shortcuts.row_count())
+        .filter_map(|i| home_shortcuts.row_data(i))
+        .find(|r| r.label.as_str() == "Split right")
+        .expect("Split right must stay on Home");
+    assert_eq!(home_split.shortcut.as_str(), "Ctrl+Shift+R");
+
+    // 3. Verify hover tooltip shortcut description updated while label stayed exact.
+    h.ui.invoke_close_settings_page();
+    pump_ticks(1);
+    let split_btn = find_by_id(&h.ui, "AppWindow::split-right-btn");
+    assert_eq!(split_btn.accessible_label().as_deref(), Some("Split right"));
+    assert_eq!(
+        split_btn.accessible_description().as_deref(),
+        Some("Ctrl+Shift+R")
+    );
+
+    // 4. Verify `SessionActionsMenu` shortcut hint updated live.
+    h.ui.invoke_session_actions_refresh();
+    let sa_entries = h.ui.get_session_actions_entries();
+    let sa_split = (0..sa_entries.row_count())
+        .filter_map(|i| sa_entries.row_data(i))
+        .find(|e| e.label.as_str() == "Split right")
+        .expect("Split right must exist in SessionActionsMenu");
+    assert_eq!(sa_split.shortcut.as_str(), "Ctrl+Shift+R");
+
+    // 5. Verify `Ctrl+K` Command Palette badge updated live & matches new chord.
+    h.ui.invoke_open_palette();
+    h.ui.invoke_palette_edited("ctrl+shift+r".into());
+    pump_ticks(1);
+    let pal_actions = h.ui.get_palette_actions();
+    let pal_split = (0..pal_actions.row_count())
+        .filter_map(|i| pal_actions.row_data(i))
+        .find(|a| a.label.as_str() == "Split right")
+        .expect("searching new chord in Ctrl+K must find Split right");
+    assert_eq!(pal_split.shortcut.as_str(), "Ctrl+Shift+R");
+    assert_eq!(pal_split.shortcut_id, ShortcutId::SplitRight.index() as i32);
+    h.ui.invoke_close_palette();
+    pump_ticks(1);
+
+    // 6. Verify Terminal dispatch: old Ctrl+Shift+\ does NOT split, new Ctrl+Shift+R DOES.
+    find_by_id(&h.ui, "TerminalSurface::ta").mock_single_click(PointerEventButton::Left);
+    pump_ticks(1);
+    let active_tab = h.ui.get_active_tab() as usize;
+    assert_eq!(h.ui.get_tabs().row_data(active_tab).unwrap().pane_count, 1);
+    dispatch_ctrl_shift_text(&h.ui, "|");
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(active_tab).unwrap().pane_count,
+        1,
+        "old default Ctrl+Shift+\\ must no longer split after rebinding SplitRight"
+    );
+    dispatch_ctrl_shift_text(&h.ui, "R");
+    pump_ticks(1);
+    assert_eq!(
+        h.ui.get_tabs().row_data(active_tab).unwrap().pane_count,
+        2,
+        "newly bound Ctrl+Shift+R must split the focused terminal pane"
+    );
+
+    // 7. Rebind OpenSettings -> Ctrl+Shift+S, BroadcastInput -> Ctrl+Alt+B,
+    //    CopySelection -> Ctrl+Alt+C, then open an RDP tab and verify dynamic
+    //    dispatch & zero unmatched KeyUp leaks across all chords.
+    h.ui.invoke_open_settings_page();
+    pump_ticks(1);
+    h.ui.invoke_start_shortcut_recording(ShortcutId::OpenSettings.index() as i32);
+    dispatch_ctrl_shift_text(&h.ui, "S");
+    h.ui.invoke_start_shortcut_recording(ShortcutId::BroadcastInput.index() as i32);
+    dispatch_ctrl_alt_text(&h.ui, "B");
+    h.ui.invoke_start_shortcut_recording(ShortcutId::CopySelection.index() as i32);
+    dispatch_ctrl_alt_text(&h.ui, "C");
+    h.ui.invoke_close_settings_page();
+    pump_ticks(1);
+
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1); // RDP
+    h.ui.set_qc_host("rdp-rebind.example.invalid".into());
+    h.ui.set_qc_username("synthetic-user".into());
+    h.ui.set_qc_secret("synthetic-password".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(1);
+    focus_rdp_without_advancing_session_timer(&h.ui);
+
+    // 7a. Physical WindowEvent Ctrl+Shift+R on focused RDP with Shift released
+    //     BEFORE unshifted 'r': opens split picker with ZERO 'R' (0x13) KeyDown/KeyUp!
+    let before_rdp_split = provider.rdp_keyboard_events().len();
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "R".into() });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: "r".into() });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    pump_ticks(1);
+    assert!(
+        h.ui.get_palette_open(),
+        "rebound Ctrl+Shift+R on RDP must open split picker"
+    );
+    let rdp_split_evs = &provider.rdp_keyboard_events()[before_rdp_split..];
+    assert!(
+        !rdp_split_evs.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyDown { scancode: 0x13, .. }
+                | RdpInputEvent::KeyUp { scancode: 0x13, .. }
+        )),
+        "rebound Ctrl+Shift+R must never leak R scancode (0x13) to RDP: {rdp_split_evs:?}"
+    );
+    dismiss_palette_with_escape(&h.ui);
+    pump_ticks(2);
+
+    // 7b. Rebound OpenSettings = Ctrl+Shift+S opens Settings, then closes Settings
+    //     with Ctrl & Shift released BEFORE 's' AFTER the 1ms refocus timer -> ZERO RDP PDUs!
+    dispatch_ctrl_shift_text(&h.ui, "S");
+    assert!(
+        h.ui.get_settings_page_open(),
+        "rebound Ctrl+Shift+S must open Settings from RDP"
+    );
+    let before_settings_close = provider.rdp_keyboard_events().len();
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "S".into() });
+    assert!(!h.ui.get_settings_page_open());
+    pump_ticks(2); // Focus returns to RdpSurface while keys are still held!
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: "s".into() });
+    assert_eq!(
+        provider.rdp_keyboard_events().len(),
+        before_settings_close,
+        "closing Settings via rebound Ctrl+Shift+S after 1ms refocus must leak zero RDP KeyUp PDUs"
+    );
+
+    // 7c. Rebind OpenSettings -> F10 (bare function key) and verify zero F10 (0x44) leak!
+    h.ui.invoke_open_settings_page();
+    pump_ticks(1);
+    h.ui.invoke_start_shortcut_recording(ShortcutId::OpenSettings.index() as i32);
+    dispatch_key_pair(&h.ui, Key::F10);
+    assert_eq!(
+        h.ui.get_shortcut_items()
+            .row_data(ShortcutId::OpenSettings.index())
+            .unwrap()
+            .keys
+            .as_str(),
+        "F10"
+    );
+    let before_f10_close = provider.rdp_keyboard_events().len();
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::F10.into(),
+    });
+    assert!(!h.ui.get_settings_page_open());
+    pump_ticks(2); // Focus returns to RdpSurface before F10 lifts!
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::F10.into(),
+    });
+    assert_eq!(
+        provider.rdp_keyboard_events().len(),
+        before_f10_close,
+        "closing Settings via rebound F10 after 1ms refocus must leak zero 0x44 KeyUp PDUs"
+    );
+
+    // 7d. Rebound BroadcastInput = Ctrl+Alt+B toggles broadcast on RDP with ZERO 'B' (0x30) leak!
+    let before_bc = provider.rdp_keyboard_events().len();
+    h.ui.invoke_rdp_key_down("B".into(), 0, 1 | 2);
+    h.ui.invoke_rdp_key_up("b".into(), 0, 0);
+    assert!(h.ui.get_broadcast_active());
+    let bc_evs = &provider.rdp_keyboard_events()[before_bc..];
+    assert!(
+        !bc_evs.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyDown { scancode: 0x30, .. }
+                | RdpInputEvent::KeyUp { scancode: 0x30, .. }
+        )),
+        "rebound Ctrl+Alt+B must never leak B scancode (0x30) to RDP: {bc_evs:?}"
+    );
+    h.ui.invoke_rdp_key_down("B".into(), 0, 1 | 2);
+    h.ui.invoke_rdp_key_up("B".into(), 0, 1 | 2);
+    assert!(!h.ui.get_broadcast_active());
+
+    // 7e. Rebound TerminalOnly CopySelection = Ctrl+Alt+C MUST still reach RDP untouched!
+    let before_copy_rdp = provider.rdp_keyboard_events().len();
+    h.ui.invoke_rdp_key_down("C".into(), 0, 1 | 2);
+    h.ui.invoke_rdp_key_up("C".into(), 0, 1 | 2);
+    let copy_rdp_evs = &provider.rdp_keyboard_events()[before_copy_rdp..];
+    assert!(
+        copy_rdp_evs
+            .iter()
+            .any(|ev| matches!(ev, RdpInputEvent::KeyDown { scancode: 0x2E, .. }))
+            && copy_rdp_evs
+                .iter()
+                .any(|ev| matches!(ev, RdpInputEvent::KeyUp { scancode: 0x2E, .. })),
+        "TerminalOnly CopySelection rebound to Ctrl+Alt+C must still forward to RDP: {copy_rdp_evs:?}"
+    );
+
+    // 8. External `conman.ini` edit + `Settings › Reload` applies live and updates search.
+    config_store
+        .set_value("shortcut-zoom-pane", "F11")
+        .expect("write external shortcut-zoom-pane");
+    h.ui.invoke_settings_reload_config();
+    pump_ticks(1);
+    let zoom_row =
+        h.ui.get_shortcut_items()
+            .row_data(ShortcutId::ZoomPane.index())
+            .expect("zoom row");
+    assert_eq!(zoom_row.keys.as_str(), "F11");
+    h.ui.invoke_settings_search_edited("f11".into());
+    assert!(h.ui.get_settings_filter().sec_shortcuts);
+    assert!(
+        h.ui.get_shortcut_items()
+            .row_data(ShortcutId::ZoomPane.index())
+            .unwrap()
+            .visible
+    );
+    assert!(
+        !h.ui
+            .get_shortcut_items()
+            .row_data(ShortcutId::SplitRight.index())
+            .unwrap()
+            .visible
+    );
+}
+
+/// P1.4b recorder validation, cancellation, unbind, reset, Ctrl+K recorder,
+/// and `EditableFocus` / modal latch safety.
+fn shortcut_recorder_validation_cancel_unbind_reset_and_latch_safety() {
+    use cm_core::{AppConfigStore, ShortcutId};
+    use cm_storage::SqliteRepository;
+    use std::sync::Arc;
+
+    let sqlite = Arc::new(SqliteRepository::open_in_memory().expect("in-memory sqlite"));
+    let config_store = Arc::new(support::MemoryConfigStore::default());
+    let provider =
+        support::MockSessionProvider::new(cm_core::StreamStagingBudget::native_gateway());
+    let h = support::harness_from_parts(sqlite, config_store.clone(), provider.clone(), true, None);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+    pump_ticks(1);
+
+    // Open Settings — auto-focuses `settings-search-input` (`EditableFocus.active == true`).
+    h.ui.invoke_open_settings_page();
+    pump_ticks(2);
+    assert!(
+        h.ui.get_editable_focus_active(),
+        "Settings search input must hold EditableFocus before starting recording"
+    );
+
+    // Start recording SplitRight -> must blur LineEdit so EditableFocus.active == false.
+    let split_idx = ShortcutId::SplitRight.index() as i32;
+    h.ui.invoke_start_shortcut_recording(split_idx);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_recording_shortcut_id(), split_idx);
+    assert!(
+        !h.ui.get_editable_focus_active(),
+        "starting shortcut recording must immediately release EditableFocus"
+    );
+
+    // 1. Conflict rejection: Ctrl+Shift+W is assigned to 'Close focused pane'.
+    dispatch_ctrl_shift_text(&h.ui, "W");
+    assert_eq!(
+        h.ui.get_recording_shortcut_id(),
+        split_idx,
+        "conflict must keep recording armed"
+    );
+    let err =
+        h.ui.get_shortcut_items()
+            .row_data(ShortcutId::SplitRight.index())
+            .unwrap()
+            .error_text
+            .to_string();
+    assert_eq!(
+        err, "Ctrl+Shift+W is already assigned to 'Close focused pane'",
+        "conflict error wording must match spec"
+    );
+
+    // 2. Unsafe bare letter ('a') & Ctrl+C rejection stay armed and emit 0 terminal keys.
+    let term_keys_before = provider.terminal_key_input_count();
+    dispatch_text(&h.ui, "a");
+    assert_eq!(h.ui.get_recording_shortcut_id(), split_idx);
+    assert!(
+        !h.ui
+            .get_shortcut_items()
+            .row_data(ShortcutId::SplitRight.index())
+            .unwrap()
+            .error_text
+            .is_empty()
+    );
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "c".into() });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: "c".into() });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    assert_eq!(h.ui.get_recording_shortcut_id(), split_idx);
+    assert_eq!(
+        provider.terminal_key_input_count(),
+        term_keys_before,
+        "recording must suspend all terminal input"
+    );
+
+    // 3. Global shortcuts suspended while recording: Ctrl+K and Ctrl+, do NOT fire.
+    dispatch_ctrl_k(&h.ui);
+    assert!(
+        !h.ui.get_palette_open(),
+        "Ctrl+K must be suspended (treated as conflict) while recording"
+    );
+    assert!(h.ui.get_settings_page_open());
+    assert_eq!(h.ui.get_recording_shortcut_id(), split_idx);
+
+    // 4. Esc cancels recording cleanly, keeps Settings open, clears error, preserves binding.
+    dispatch_key_pair(&h.ui, Key::Escape);
+    assert_eq!(h.ui.get_recording_shortcut_id(), -1);
+    assert!(!h.ui.get_recording_shortcut());
+    assert!(
+        h.ui.get_settings_page_open(),
+        "Esc while recording must cancel recording without closing Settings"
+    );
+    let split_after_esc =
+        h.ui.get_shortcut_items()
+            .row_data(ShortcutId::SplitRight.index())
+            .unwrap();
+    assert_eq!(split_after_esc.keys.as_str(), "Ctrl+Shift+\\");
+    assert_eq!(split_after_esc.error_text.as_str(), "");
+    assert_eq!(
+        config_store.get_value("shortcut-split-right").unwrap(),
+        None
+    );
+
+    // 5. Essential unbind rejection on CommandPalette (Backspace) and OpenSettings (Delete).
+    for (id, key, expected_label) in [
+        (
+            ShortcutId::CommandPalette,
+            Key::Backspace,
+            "Open command palette",
+        ),
+        (ShortcutId::OpenSettings, Key::Delete, "Open settings"),
+    ] {
+        h.ui.invoke_start_shortcut_recording(id.index() as i32);
+        dispatch_key_pair(&h.ui, key);
+        assert_eq!(
+            h.ui.get_recording_shortcut_id(),
+            id.index() as i32,
+            "essential unbind attempt must keep recording armed"
+        );
+        let item = h.ui.get_shortcut_items().row_data(id.index()).unwrap();
+        assert!(!item.is_unbound);
+        assert!(
+            item.error_text.as_str().contains(expected_label)
+                && item.error_text.as_str().contains("essential"),
+            "essential unbind error must name action: {:?}",
+            item.error_text
+        );
+        dispatch_key_pair(&h.ui, Key::Escape);
+    }
+
+    // 6. Optional unbind via bare Backspace (SplitDown).
+    h.ui.invoke_start_shortcut_recording(ShortcutId::SplitDown.index() as i32);
+    dispatch_key_pair(&h.ui, Key::Backspace);
+    assert!(!h.ui.get_recording_shortcut());
+    let down_item =
+        h.ui.get_shortcut_items()
+            .row_data(ShortcutId::SplitDown.index())
+            .unwrap();
+    assert!(down_item.is_unbound);
+    assert_eq!(down_item.keys.as_str(), "Unbound");
+    assert!(down_item.is_modified);
+    assert_eq!(
+        config_store
+            .get_value("shortcut-split-down")
+            .unwrap()
+            .as_deref(),
+        Some("none")
+    );
+    let home = h.ui.get_launchpad_shortcuts();
+    assert!(
+        !(0..home.row_count())
+            .filter_map(|i| home.row_data(i))
+            .any(|r| r.label.as_str() == "Split down"),
+        "unbound SplitDown must be omitted from Home launchpad-shortcuts"
+    );
+
+    // 7. Single-row Reset and Reset all.
+    h.ui.invoke_start_shortcut_recording(ShortcutId::ZoomPane.index() as i32);
+    dispatch_key_pair(&h.ui, Key::F11);
+    assert!(h.ui.get_any_shortcut_modified());
+    h.ui.invoke_reset_shortcut(ShortcutId::SplitDown.index() as i32);
+    let down_reset =
+        h.ui.get_shortcut_items()
+            .row_data(ShortcutId::SplitDown.index())
+            .unwrap();
+    assert!(!down_reset.is_unbound);
+    assert!(!down_reset.is_modified);
+    assert_eq!(down_reset.keys.as_str(), "Ctrl+Shift+-");
+    assert!(
+        h.ui.get_any_shortcut_modified(),
+        "ZoomPane is still F11 so any_shortcut_modified stays true"
+    );
+    h.ui.invoke_reset_all_shortcuts();
+    assert!(!h.ui.get_any_shortcut_modified());
+    assert_eq!(
+        h.ui.get_shortcut_items()
+            .row_data(ShortcutId::ZoomPane.index())
+            .unwrap()
+            .keys
+            .as_str(),
+        "Ctrl+Shift+Enter"
+    );
+    assert_eq!(
+        config_store
+            .get_value("shortcut-zoom-pane")
+            .unwrap()
+            .as_deref(),
+        Some("")
+    );
+
+    // 8. Auto-cancel safety on `blocking-modal-open` and closing Settings.
+    h.ui.invoke_start_shortcut_recording(split_idx);
+    pump_ticks(1);
+    assert!(h.ui.get_recording_shortcut());
+    h.ui.set_quick_connect_open(true);
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_recording_shortcut(),
+        "blocking-modal-open must immediately cancel shortcut recording"
+    );
+    assert_eq!(h.ui.get_recording_shortcut_id(), -1);
+    assert!(!h.ui.get_editable_focus_active());
+    h.ui.set_quick_connect_open(false);
+    pump_ticks(1);
+
+    h.ui.invoke_start_shortcut_recording(split_idx);
+    pump_ticks(1);
+    assert!(h.ui.get_recording_shortcut());
+    h.ui.set_settings_page_open(false);
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_recording_shortcut(),
+        "closing Settings must immediately cancel shortcut recording"
+    );
+    assert_eq!(h.ui.get_recording_shortcut_id(), -1);
+    assert!(!h.ui.get_editable_focus_active());
+
+    // 9. `Ctrl+K` inline shortcut recorder: Esc cancels without closing palette;
+    //    valid chord commits live in place without closing palette.
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    h.ui.invoke_start_palette_shortcut_recording(split_idx);
+    assert_eq!(h.ui.get_palette_recording_shortcut_id(), split_idx);
+    assert!(h.ui.get_recording_shortcut());
+    dispatch_key_pair(&h.ui, Key::Escape);
+    assert_eq!(h.ui.get_palette_recording_shortcut_id(), -1);
+    assert!(
+        h.ui.get_palette_open(),
+        "Esc while recording in Ctrl+K must not close CommandPalette"
+    );
+
+    h.ui.invoke_start_palette_shortcut_recording(split_idx);
+    dispatch_key_pair(&h.ui, Key::F8);
+    assert!(!h.ui.get_recording_shortcut());
+    assert!(
+        h.ui.get_palette_open(),
+        "committing a shortcut inside Ctrl+K must keep CommandPalette open"
+    );
+    let pal_actions = h.ui.get_palette_actions();
+    let pal_split = (0..pal_actions.row_count())
+        .filter_map(|i| pal_actions.row_data(i))
+        .find(|a| a.label.as_str() == "Split right")
+        .expect("Split right row in open palette");
+    assert_eq!(pal_split.shortcut.as_str(), "F8");
+    assert_eq!(
+        config_store
+            .get_value("shortcut-split-right")
+            .unwrap()
+            .as_deref(),
+        Some("F8")
+    );
+    h.ui.invoke_close_palette();
 }

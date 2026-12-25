@@ -9,11 +9,13 @@ use slint::{ComponentHandle, Model, SharedString, VecModel};
 
 #[cfg(test)]
 use crate::palette::connection_group_path;
+#[cfg(test)]
+use crate::palette::filter_palette_entries_for;
 pub(super) use crate::palette::{
     DEFAULT_PALETTE_PLACEHOLDER, MOVE_PANE_PALETTE_PLACEHOLDER, PaletteActiveTabContext,
     PaletteCapabilities, PaletteCommand, PaletteInlineControl, PaletteMode, PalettePayload,
     PaletteTabEntry, SAVED_CONNECTIONS_PALETTE_PLACEHOLDER, SPLIT_PALETTE_PLACEHOLDER,
-    SavedConnectionEntry, filter_move_pane_picker_entries, filter_palette_entries_for,
+    SavedConnectionEntry, filter_move_pane_picker_entries, filter_palette_entries_for_keymap,
     filter_saved_connections_entries, filter_split_picker_entries, initial_palette_entries,
     ordered_palette_connections, snapshot_palette_settings, step_density, step_font_size,
     step_terminal_theme, step_theme_mode, sync_palette_entries,
@@ -98,7 +100,7 @@ fn wire_open_palette(ctx: &Ctx) {
         let state = ctx.state.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
-                let (labels, saved, saved_layouts, focused, tabs, active_ctx) = {
+                let (labels, saved, saved_layouts, focused, tabs, active_ctx, keymap) = {
                     let mut st = state.borrow_mut();
                     st.palette_mode = PaletteMode::Normal;
                     let labels: Vec<String> = st.detached.iter().map(|d| d.label.clone()).collect();
@@ -118,7 +120,16 @@ fn wire_open_palette(ctx: &Ctx) {
                     };
                     let tabs = collect_palette_tabs(&st, &tab_model_op);
                     let active_ctx = collect_active_tab_context(&st, &ui);
-                    (labels, saved, saved_layouts, focused, tabs, active_ctx)
+                    let keymap = st.keymap.clone();
+                    (
+                        labels,
+                        saved,
+                        saved_layouts,
+                        focused,
+                        tabs,
+                        active_ctx,
+                        keymap,
+                    )
                 };
                 let q = SharedString::default();
                 ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
@@ -134,6 +145,8 @@ fn wire_open_palette(ctx: &Ctx) {
                     &saved_layouts,
                     focused,
                     active_ctx,
+                    &keymap,
+                    ui.get_shortcuts_editable(),
                 );
                 ui.invoke_dismiss_session_actions();
                 ui.invoke_dismiss_tab_list();
@@ -368,7 +381,7 @@ fn wire_palette_edited(ctx: &Ctx) {
             let mode = state.borrow().palette_mode;
             match mode {
                 PaletteMode::Normal => {
-                    let (labels, saved, saved_layouts, focused, tabs, active_ctx) = {
+                    let (labels, saved, saved_layouts, focused, tabs, active_ctx, keymap, editable) = {
                         let st = state.borrow();
                         let ui_opt = weak.upgrade();
                         let settings_open = ui_opt
@@ -376,6 +389,9 @@ fn wire_palette_edited(ctx: &Ctx) {
                             .is_some_and(|ui| ui.get_settings_page_open());
                         let layouts_avail =
                             ui_opt.as_ref().is_some_and(|ui| ui.get_layouts_available());
+                        let editable = ui_opt
+                            .as_ref()
+                            .is_some_and(|ui| ui.get_shortcuts_editable());
                         let labels: Vec<String> =
                             st.detached.iter().map(|d| d.label.clone()).collect();
                         let saved = ordered_palette_connections(
@@ -397,7 +413,17 @@ fn wire_palette_edited(ctx: &Ctx) {
                             .as_ref()
                             .map(|ui| collect_active_tab_context(&st, ui))
                             .unwrap_or_default();
-                        (labels, saved, saved_layouts, focused, tabs, active_ctx)
+                        let keymap = st.keymap.clone();
+                        (
+                            labels,
+                            saved,
+                            saved_layouts,
+                            focused,
+                            tabs,
+                            active_ctx,
+                            keymap,
+                            editable,
+                        )
                     };
                     rebuild_palette_model_for(
                         &pal_model,
@@ -409,6 +435,8 @@ fn wire_palette_edited(ctx: &Ctx) {
                         &saved_layouts,
                         focused,
                         active_ctx,
+                        &keymap,
+                        editable,
                     );
                 }
                 PaletteMode::SavedConnections => {
@@ -525,6 +553,18 @@ fn wire_palette_stepped(ctx: &Ctx) {
     });
 }
 
+pub(super) fn refresh_open_normal_palette_from_state(state: &Rc<RefCell<State>>, ui: &AppWindow) {
+    let (tab_model, pal_model, pal_payloads) = {
+        let st = state.borrow();
+        (
+            st.tab_model.clone(),
+            st.palette_model.clone(),
+            st.palette_payloads.clone(),
+        )
+    };
+    refresh_open_normal_palette(state, &tab_model, &pal_model, &pal_payloads, ui);
+}
+
 fn refresh_open_normal_palette(
     state: &Rc<RefCell<State>>,
     tab_model: &Rc<VecModel<TabItem>>,
@@ -537,7 +577,7 @@ fn refresh_open_normal_palette(
     }
     let query = ui.get_palette_query();
     let selected = ui.get_palette_selected();
-    let (labels, saved, saved_layouts, focused, tabs, active_ctx) = {
+    let (labels, saved, saved_layouts, focused, tabs, active_ctx, keymap) = {
         let st = state.borrow();
         if st.palette_mode != PaletteMode::Normal {
             return;
@@ -556,7 +596,16 @@ fn refresh_open_normal_palette(
         };
         let tabs = collect_palette_tabs(&st, tab_model);
         let active_ctx = collect_active_tab_context(&st, ui);
-        (labels, saved, saved_layouts, focused, tabs, active_ctx)
+        let keymap = st.keymap.clone();
+        (
+            labels,
+            saved,
+            saved_layouts,
+            focused,
+            tabs,
+            active_ctx,
+            keymap,
+        )
     };
     rebuild_palette_model_for(
         pal_model,
@@ -568,6 +617,8 @@ fn refresh_open_normal_palette(
         &saved_layouts,
         focused,
         active_ctx,
+        &keymap,
+        ui.get_shortcuts_editable(),
     );
     let count = pal_model.row_count() as i32;
     if count > 0 {
@@ -696,6 +747,8 @@ fn rebuild_palette_model(
         &[],
         sessions::FocusedSessionKind::None,
         PaletteActiveTabContext::default(),
+        &cm_core::Keymap::default(),
+        false,
     );
 }
 
@@ -710,8 +763,10 @@ fn rebuild_palette_model_for(
     saved_layouts: &[cm_core::NamedLayout],
     focused: sessions::FocusedSessionKind,
     active_ctx: PaletteActiveTabContext,
+    keymap: &cm_core::Keymap,
+    shortcuts_editable: bool,
 ) {
-    let filtered = filter_palette_entries_for(
+    let filtered = filter_palette_entries_for_keymap(
         query.as_str(),
         detached_labels,
         tab_entries,
@@ -719,6 +774,8 @@ fn rebuild_palette_model_for(
         saved_layouts,
         focused,
         active_ctx,
+        keymap,
+        shortcuts_editable,
     );
     apply_palette_entries(pal_model, pal_payloads, filtered);
 }

@@ -5,6 +5,8 @@
 //! [`compute_settings_filter`] directly without borrowing any controller
 //! `RefCell`, making re-entrancy structurally impossible.
 
+use cm_core::{Keymap, ShortcutId, ShortcutScope};
+
 use crate::SettingsFilterMask;
 
 /// Stable 0-based section indices matching `SettingsPanel` section anchors.
@@ -28,14 +30,51 @@ fn matches_tokens(tokens: &[String], haystack: &str) -> bool {
     tokens.is_empty() || tokens.iter().all(|tok| haystack.contains(tok.as_str()))
 }
 
-/// Compute the per-row and per-section visibility mask for `SettingsPanel`.
-///
-/// Splits `query` on ASCII whitespace into lowercase tokens; a row matches when
-/// **every** token appears in its combined section title, label, helper copy,
-/// and option synonyms. Capability flags (`native_settings_available`,
-/// `agent_mode_available`, `detach_available`, `broadcast_available`) ensure
-/// hidden or unavailable controls never produce false matches on WASM or
-/// non-`agent-mode` builds.
+/// Returns `true` when the configurable shortcut row `id` is available under
+/// the active capability flags and matches `query` (comparing against its
+/// section keywords, human action label, and active chord string or `"unbound"`).
+#[must_use]
+pub fn shortcut_row_matches_query(
+    id: ShortcutId,
+    keymap: &Keymap,
+    query: &str,
+    detach_available: bool,
+    broadcast_available: bool,
+) -> bool {
+    let available = match id {
+        ShortcutId::DetachPane => detach_available,
+        ShortcutId::BroadcastInput => broadcast_available,
+        _ => true,
+    };
+    if !available {
+        return false;
+    }
+    let tokens: Vec<String> = query
+        .split_ascii_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let scope_words = match id.scope() {
+        ShortcutScope::Global | ShortcutScope::TabNavigation => "global switch tab",
+        _ => "app session",
+    };
+    let binding_str = keymap.get(id).map_or_else(
+        || "unbound".to_owned(),
+        |c| c.to_string().to_ascii_lowercase(),
+    );
+    let haystack = format!(
+        "keyboard shortcuts keymap hotkeys {scope_words} {} {} {}",
+        id.label().to_ascii_lowercase(),
+        id.config_key(),
+        binding_str
+    );
+    matches_tokens(&tokens, &haystack)
+}
+
+/// Compute the per-row and per-section visibility mask for `SettingsPanel`
+/// using the built-in default [`Keymap`].
 #[must_use]
 pub fn compute_settings_filter(
     query: &str,
@@ -43,6 +82,28 @@ pub fn compute_settings_filter(
     agent_mode_available: bool,
     detach_available: bool,
     broadcast_available: bool,
+) -> SettingsFilterMask {
+    compute_settings_filter_with_keymap(
+        query,
+        native_settings_available,
+        agent_mode_available,
+        detach_available,
+        broadcast_available,
+        &Keymap::default(),
+    )
+}
+
+/// Compute the per-row and per-section visibility mask for `SettingsPanel`
+/// using the active runtime [`Keymap`] so searching a newly rebound chord
+/// (e.g. `"f11"`) finds its shortcut row live.
+#[must_use]
+pub fn compute_settings_filter_with_keymap(
+    query: &str,
+    native_settings_available: bool,
+    agent_mode_available: bool,
+    detach_available: bool,
+    broadcast_available: bool,
+    keymap: &Keymap,
 ) -> SettingsFilterMask {
     let tokens: Vec<String> = query
         .split_ascii_whitespace()
@@ -182,22 +243,16 @@ pub fn compute_settings_filter(
         "about connection manager version build details copy build details diagnostics",
     );
 
-    // Keyboard shortcuts
-    let shortcuts_haystack = match (detach_available, broadcast_available) {
-        (true, true) => {
-            "keyboard shortcuts keymap hotkeys ctrl shift global split right down close pane detach broadcast focus new tab side panel open settings command palette switch tab jump home"
-        }
-        (true, false) => {
-            "keyboard shortcuts keymap hotkeys ctrl shift global split right down close pane detach focus new tab side panel open settings command palette switch tab jump home"
-        }
-        (false, true) => {
-            "keyboard shortcuts keymap hotkeys ctrl shift global split right down close pane broadcast focus new tab side panel open settings command palette switch tab jump home"
-        }
-        (false, false) => {
-            "keyboard shortcuts keymap hotkeys ctrl shift global split right down close pane focus new tab side panel open settings command palette switch tab jump home"
-        }
-    };
-    let row_shortcuts = row_match(true, shortcuts_haystack);
+    // Keyboard shortcuts: matches when any capability-available shortcut row
+    // (including its live bound chord) or the fixed Ctrl+1-9 reference row matches.
+    let fixed_tabs_match = row_match(
+        true,
+        "keyboard shortcuts keymap hotkeys global ctrl+1-9 ctrl 1-9 jump to connection n switch tab",
+    );
+    let row_shortcuts = fixed_tabs_match
+        || ShortcutId::ALL.into_iter().any(|id| {
+            shortcut_row_matches_query(id, keymap, query, detach_available, broadcast_available)
+        });
 
     let sec_appearance = row_theme || row_accent || row_density;
     let sec_terminal = row_terminal_theme
