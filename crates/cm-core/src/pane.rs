@@ -476,7 +476,11 @@ impl Node {
                 PaneLayout::VSplit => (cell_h, min_ah, min_bh),
             };
             if parent_px <= 0.0 || !parent_px.is_finite() {
-                return Some((MIN_SPLIT_RATIO, MAX_SPLIT_RATIO));
+                // `limits.has_valid_area()` was already checked by the caller,
+                // so a non-positive cell extent means `0 < area <= gutter`
+                // (over-constrained): lock at the current clamped ratio.
+                let pinned = ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+                return Some((pinned, pinned));
             }
             let min_r = (min_a_px / parent_px).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
             let max_r = (1.0 - min_b_px / parent_px).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
@@ -2781,5 +2785,19 @@ mod tests {
             h.divider_ratio_bounds(0, unknown),
             Some((MIN_SPLIT_RATIO, MAX_SPLIT_RATIO))
         );
+
+        // Positive area at or below gutter (0 < area <= gutter) is over-constrained
+        // and locks at the current clamped ratio rather than opening to [MIN, MAX].
+        assert!(h.resize_split(0, 0.35));
+        for deg_w in [2.0, 4.0] {
+            let deg = PaneExtentLimits::new(deg_w, 400.0, 28.0, 4.0);
+            let (dmin, dmax) = h.divider_ratio_bounds(0, deg).unwrap();
+            assert!(approx(dmin, 0.35) && approx(dmax, 0.35));
+            assert!(approx(h.clamp_divider_ratio(0, 0.8, deg).unwrap(), 0.35));
+        }
+        let deg_h = PaneExtentLimits::new(644.0, 4.0, 28.0, 4.0);
+        assert!(v.resize_split(0, 0.62));
+        let (dvmin, dvmax) = v.divider_ratio_bounds(0, deg_h).unwrap();
+        assert!(approx(dvmin, 0.62) && approx(dvmax, 0.62));
     }
 }

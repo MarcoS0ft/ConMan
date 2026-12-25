@@ -1886,20 +1886,62 @@ fn reserve_split_slot_at(
     layout: PaneLayout,
     side: Side,
 ) -> Option<SplitSlot> {
+    let metrics = split_pane_metrics(ui);
+    // Validate count & extent floor BEFORE restoring zoom so a refused
+    // `TooSmall` or `AtLimit` split leaves `zoomed_pane` untouched.
+    enum Precheck {
+        Proceed(bool /* should_unzoom */),
+        AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        TooSmall(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        Unavailable,
+    }
+    let precheck = {
+        let st = state.borrow();
+        let primary_surface = st.effective_session_area();
+        let limits = extent_limits(primary_surface.0, primary_surface.1, metrics);
+        let toast_model = st.io.toast_model.clone();
+        let toast_next_id = st.io.toast_next_id.clone();
+        match st.tabs.get(st.active) {
+            None => Precheck::Unavailable,
+            Some(tab) if tab.is_empty => Precheck::Unavailable,
+            Some(tab) => {
+                let target = match target_pane {
+                    Some(tp) if tp < tab.pane_group.count() => tp,
+                    Some(_) => return None,
+                    None => tab.pane_group.focused(),
+                };
+                match tab.pane_group.check_split_at(target, layout, side, limits) {
+                    cm_core::pane::SplitCheck::AtLimit => {
+                        Precheck::AtLimit(toast_model, toast_next_id)
+                    }
+                    cm_core::pane::SplitCheck::TooSmall => {
+                        Precheck::TooSmall(toast_model, toast_next_id)
+                    }
+                    cm_core::pane::SplitCheck::InvalidTarget => Precheck::Unavailable,
+                    cm_core::pane::SplitCheck::Allowed => {
+                        Precheck::Proceed(tab.zoomed_pane.is_some())
+                    }
+                }
+            }
+        }
+    };
+    let should_unzoom = match precheck {
+        Precheck::Proceed(unzoom) => unzoom,
+        Precheck::AtLimit(toast_model, toast_next_id) => {
+            push_pane_limit_toast(&toast_model, &toast_next_id);
+            return None;
+        }
+        Precheck::TooSmall(toast_model, toast_next_id) => {
+            push_pane_too_small_toast(&toast_model, &toast_next_id);
+            return None;
+        }
+        Precheck::Unavailable => return None,
+    };
     // Spec P14.7 Item 4: splitting while zoomed restores the layout first so
     // the incumbent pane reports its true split dimensions before halving.
-    let should_unzoom = {
-        let st = state.borrow();
-        st.tabs.get(st.active).is_some_and(|tab| {
-            !tab.is_empty
-                && tab.pane_group.count() < cm_session::MAX_PANES
-                && tab.zoomed_pane.is_some()
-        })
-    };
     if should_unzoom {
         restore_zoom_active_tab(state, ui);
     }
-    let metrics = split_pane_metrics(ui);
     enum ReserveOutcome {
         Reserved(SplitSlot),
         AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
@@ -3658,10 +3700,14 @@ pub(super) fn move_pane_to_tab(
         HomeRefused(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
         SamePaneRefused(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
         AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        TooSmall(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
     }
 
+    let metrics = split_pane_metrics(ui);
     let check = {
         let st = state.borrow();
+        let (area_w, area_h) = st.effective_session_area();
+        let limits = extent_limits(area_w, area_h, metrics);
         let toast_model = st.io.toast_model.clone();
         let toast_next_id = st.io.toast_next_id.clone();
         match (st.tabs.get(src_tab), st.tabs.get(dst_tab)) {
@@ -3683,7 +3729,38 @@ pub(super) fn move_pane_to_tab(
             {
                 MoveCheck::AtLimit(toast_model, toast_next_id)
             }
-            _ => MoveCheck::Proceed,
+            (_, Some(dst)) if src_tab == dst_tab => {
+                match crate::pane_split::check_intra_tab_resplit(
+                    &dst.pane_group,
+                    src_pane,
+                    dst_pane,
+                    layout,
+                    side,
+                    limits,
+                ) {
+                    cm_core::pane::SplitCheck::TooSmall => {
+                        MoveCheck::TooSmall(toast_model, toast_next_id)
+                    }
+                    cm_core::pane::SplitCheck::AtLimit => {
+                        MoveCheck::AtLimit(toast_model, toast_next_id)
+                    }
+                    cm_core::pane::SplitCheck::InvalidTarget => MoveCheck::OutOfRange,
+                    cm_core::pane::SplitCheck::Allowed => MoveCheck::Proceed,
+                }
+            }
+            (_, Some(dst)) => match dst
+                .pane_group
+                .check_split_at(dst_pane, layout, side, limits)
+            {
+                cm_core::pane::SplitCheck::TooSmall => {
+                    MoveCheck::TooSmall(toast_model, toast_next_id)
+                }
+                cm_core::pane::SplitCheck::AtLimit => {
+                    MoveCheck::AtLimit(toast_model, toast_next_id)
+                }
+                cm_core::pane::SplitCheck::InvalidTarget => MoveCheck::OutOfRange,
+                cm_core::pane::SplitCheck::Allowed => MoveCheck::Proceed,
+            },
         }
     };
 
@@ -3712,13 +3789,16 @@ pub(super) fn move_pane_to_tab(
             push_pane_limit_toast(&toast_model, &toast_next_id);
             return false;
         }
+        MoveCheck::TooSmall(toast_model, toast_next_id) => {
+            push_pane_too_small_toast(&toast_model, &toast_next_id);
+            return false;
+        }
     }
 
     let intra_tab = src_tab == dst_tab;
     if !intra_tab {
         disarm_broadcast_for_pane_move(state, ui);
     }
-    let metrics = split_pane_metrics(ui);
 
     let (removed_src_tab, final_dst_tab, search_closed) = {
         let mut st = state.borrow_mut();
@@ -4041,10 +4121,14 @@ pub(super) fn reattach_into_split(
         OutOfRange,
         HomeRefused(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
         AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        TooSmall(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
     }
 
+    let metrics = split_pane_metrics(ui);
     let check = {
         let st = state.borrow();
+        let (area_w, area_h) = st.effective_session_area();
+        let limits = extent_limits(area_w, area_h, metrics);
         let toast_model = st.io.toast_model.clone();
         let toast_next_id = st.io.toast_next_id.clone();
         if detached_idx >= st.detached.len() || layout == PaneLayout::Single {
@@ -4054,10 +4138,19 @@ pub(super) fn reattach_into_split(
                 None => ReattachCheck::OutOfRange,
                 Some(tab) if tab.is_empty => ReattachCheck::HomeRefused(toast_model, toast_next_id),
                 Some(tab) if dst_pane >= tab.pane_group.count() => ReattachCheck::OutOfRange,
-                Some(tab) if tab.pane_group.count() >= cm_session::MAX_PANES => {
-                    ReattachCheck::AtLimit(toast_model, toast_next_id)
-                }
-                Some(_) => ReattachCheck::Proceed,
+                Some(tab) => match tab
+                    .pane_group
+                    .check_split_at(dst_pane, layout, side, limits)
+                {
+                    cm_core::pane::SplitCheck::AtLimit => {
+                        ReattachCheck::AtLimit(toast_model, toast_next_id)
+                    }
+                    cm_core::pane::SplitCheck::TooSmall => {
+                        ReattachCheck::TooSmall(toast_model, toast_next_id)
+                    }
+                    cm_core::pane::SplitCheck::InvalidTarget => ReattachCheck::OutOfRange,
+                    cm_core::pane::SplitCheck::Allowed => ReattachCheck::Proceed,
+                },
             }
         }
     };
@@ -4078,10 +4171,13 @@ pub(super) fn reattach_into_split(
             push_pane_limit_toast(&toast_model, &toast_next_id);
             return false;
         }
+        ReattachCheck::TooSmall(toast_model, toast_next_id) => {
+            push_pane_too_small_toast(&toast_model, &toast_next_id);
+            return false;
+        }
     }
 
     disarm_broadcast_for_pane_move(state, ui);
-    let metrics = split_pane_metrics(ui);
 
     let (scale, fonts, font_family, font_size_px) = {
         let st = state.borrow();
@@ -4265,11 +4361,12 @@ fn evaluate_tab_dock_hit(
     pointer_y: f32,
     area_w: f32,
     area_h: f32,
-    split_gutter: f32,
+    metrics: SplitPaneMetrics,
 ) -> (
     DropOverlayCache,
     Option<(usize, usize, drag_drop::DropZone)>,
 ) {
+    let split_gutter = metrics.gutter;
     let active_tab = st.active;
     let (Some(src), Some(dst)) = (st.tabs.get(src_tab), st.tabs.get(active_tab)) else {
         return (DropOverlayCache::default(), None);
@@ -4312,6 +4409,26 @@ fn evaluate_tab_dock_hit(
             if let Some((target_pane, zone)) = hit
                 && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
             {
+                if let Some((layout, side)) = zone.to_split() {
+                    let limits = extent_limits(w, h, metrics);
+                    if !dst
+                        .pane_group
+                        .can_split_at_within(target_pane, layout, side, limits)
+                    {
+                        return (
+                            DropOverlayCache {
+                                active: true,
+                                visible: false,
+                                x: 0.0,
+                                y: 0.0,
+                                w: 0.0,
+                                h: 0.0,
+                                hint: crate::pane_split::PANE_TOO_SMALL_TOAST.to_owned(),
+                            },
+                            None,
+                        );
+                    }
+                }
                 let (rx, ry, rw, rh) = drag_drop::drop_zone_preview_rect(pane_rect, zone);
                 (
                     DropOverlayCache {
@@ -4350,11 +4467,12 @@ fn evaluate_pane_drag_hit(
     pointer_y: f32,
     area_w: f32,
     area_h: f32,
-    split_gutter: f32,
+    metrics: SplitPaneMetrics,
 ) -> (
     DropOverlayCache,
     Option<(usize, usize, drag_drop::DropZone)>,
 ) {
+    let split_gutter = metrics.gutter;
     let active_tab = st.active;
     let Some(tab) = st.tabs.get(active_tab) else {
         return (DropOverlayCache::default(), None);
@@ -4378,6 +4496,33 @@ fn evaluate_pane_drag_hit(
     if let Some((target_pane, zone)) = hit
         && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
     {
+        if let Some((layout, side)) = zone.to_split() {
+            let limits = extent_limits(w, h, metrics);
+            if !matches!(
+                crate::pane_split::check_intra_tab_resplit(
+                    &tab.pane_group,
+                    source_pane,
+                    target_pane,
+                    layout,
+                    side,
+                    limits,
+                ),
+                cm_core::pane::SplitCheck::Allowed
+            ) {
+                return (
+                    DropOverlayCache {
+                        active: true,
+                        visible: false,
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.0,
+                        h: 0.0,
+                        hint: crate::pane_split::PANE_TOO_SMALL_TOAST.to_owned(),
+                    },
+                    None,
+                );
+            }
+        }
         let (rx, ry, rw, rh) = drag_drop::drop_zone_preview_rect(pane_rect, zone);
         (
             DropOverlayCache {
@@ -4421,17 +4566,11 @@ fn wire_tab_dock_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             };
-            let split_gutter = split_pane_metrics(&ui).gutter;
+            let metrics = split_pane_metrics(&ui);
             let next = {
                 let mut st = state.borrow_mut();
                 let (next, _) = evaluate_tab_dock_hit(
-                    &st,
-                    src_tab,
-                    pointer_x,
-                    pointer_y,
-                    area_w,
-                    area_h,
-                    split_gutter,
+                    &st, src_tab, pointer_x, pointer_y, area_w, area_h, metrics,
                 );
                 if st.drop_overlay == next && drop_overlay_ui_matches(&ui, &next) {
                     None
@@ -4456,19 +4595,13 @@ fn wire_tab_dock_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             }
-            let split_gutter = split_pane_metrics(&ui).gutter;
+            let metrics = split_pane_metrics(&ui);
             let drop_plan = {
                 let mut st = state.borrow_mut();
                 st.drop_overlay = DropOverlayCache::default();
                 usize::try_from(tab_idx).ok().and_then(|src_tab| {
                     let (_, hit) = evaluate_tab_dock_hit(
-                        &st,
-                        src_tab,
-                        pointer_x,
-                        pointer_y,
-                        area_w,
-                        area_h,
-                        split_gutter,
+                        &st, src_tab, pointer_x, pointer_y, area_w, area_h, metrics,
                     );
                     hit.and_then(|(active_tab, target_pane, zone)| {
                         zone.to_split()
@@ -4514,7 +4647,7 @@ fn wire_pane_chrome_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             };
-            let split_gutter = split_pane_metrics(&ui).gutter;
+            let metrics = split_pane_metrics(&ui);
             let next = {
                 let mut st = state.borrow_mut();
                 let (next, _) = evaluate_pane_drag_hit(
@@ -4524,7 +4657,7 @@ fn wire_pane_chrome_drag(ctx: &Ctx) {
                     pointer_y,
                     area_w,
                     area_h,
-                    split_gutter,
+                    metrics,
                 );
                 if st.drop_overlay == next && drop_overlay_ui_matches(&ui, &next) {
                     None
@@ -4545,7 +4678,7 @@ fn wire_pane_chrome_drag(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move |source_pane, pointer_x, pointer_y, area_w, area_h| {
             let Some(ui) = weak.upgrade() else { return };
-            let split_gutter = split_pane_metrics(&ui).gutter;
+            let metrics = split_pane_metrics(&ui);
             let drop_plan = {
                 let mut st = state.borrow_mut();
                 st.drop_overlay = DropOverlayCache::default();
@@ -4557,7 +4690,7 @@ fn wire_pane_chrome_drag(ctx: &Ctx) {
                         pointer_y,
                         area_w,
                         area_h,
-                        split_gutter,
+                        metrics,
                     );
                     hit.map(|(active_tab, target_pane, zone)| {
                         (active_tab, source_pane, target_pane, zone)
@@ -4605,11 +4738,12 @@ fn evaluate_tree_session_hit(
     pointer_y: f32,
     area_w: f32,
     area_h: f32,
-    split_gutter: f32,
+    metrics: SplitPaneMetrics,
 ) -> (
     DropOverlayCache,
     Option<(usize, usize, drag_drop::DropZone)>,
 ) {
+    let split_gutter = metrics.gutter;
     let active_tab = st.active;
     let Some(dst) = st.tabs.get(active_tab) else {
         return (DropOverlayCache::default(), None);
@@ -4650,6 +4784,26 @@ fn evaluate_tree_session_hit(
             if let Some((target_pane, zone)) = hit
                 && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
             {
+                if let Some((layout, side)) = zone.to_split() {
+                    let limits = extent_limits(w, h, metrics);
+                    if !dst
+                        .pane_group
+                        .can_split_at_within(target_pane, layout, side, limits)
+                    {
+                        return (
+                            DropOverlayCache {
+                                active: true,
+                                visible: false,
+                                x: 0.0,
+                                y: 0.0,
+                                w: 0.0,
+                                h: 0.0,
+                                hint: crate::pane_split::PANE_TOO_SMALL_TOAST.to_owned(),
+                            },
+                            None,
+                        );
+                    }
+                }
                 let (rx, ry, rw, rh) = drag_drop::drop_zone_preview_rect(pane_rect, zone);
                 (
                     DropOverlayCache {
@@ -4695,7 +4849,7 @@ fn wire_tree_session_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             };
-            let split_gutter = split_pane_metrics(&ui).gutter;
+            let metrics = split_pane_metrics(&ui);
             let next = {
                 let mut st = state.borrow_mut();
                 if st.conn_tree.conn_by_id(conn_id.get()).is_none() {
@@ -4704,12 +4858,7 @@ fn wire_tree_session_drag(ctx: &Ctx) {
                     Some(cleared)
                 } else {
                     let (next, _) = evaluate_tree_session_hit(
-                        &st,
-                        pointer_x,
-                        pointer_y,
-                        area_w,
-                        area_h,
-                        split_gutter,
+                        &st, pointer_x, pointer_y, area_w, area_h, metrics,
                     );
                     if st.drop_overlay == next && drop_overlay_ui_matches(&ui, &next) {
                         None
@@ -4741,7 +4890,7 @@ fn wire_tree_session_drag(ctx: &Ctx) {
                 clear_drop_overlay(&state, &ui);
                 return;
             }
-            let split_gutter = split_pane_metrics(&ui).gutter;
+            let metrics = split_pane_metrics(&ui);
             enum DropOutcome {
                 None,
                 ExecuteBlocked(String),
@@ -4768,7 +4917,7 @@ fn wire_tree_session_drag(ctx: &Ctx) {
                             pointer_y,
                             area_w,
                             area_h,
-                            split_gutter,
+                            metrics,
                         );
                         match hit.and_then(|(_, target_pane, zone)| {
                             zone.to_split().map(|(layout, side)| DropOutcome::Split {
@@ -6466,6 +6615,190 @@ mod tests {
                 rect_a.y < rect_b.y && (rect_a.x - rect_b.x).abs() < 1e-4,
                 "pane A must be stacked directly above pane B (a={rect_a:?}, b={rect_b:?})"
             );
+        }
+    }
+
+    #[test]
+    fn floor_guard_refuses_move_reattach_zoomed_split_and_drag_preview() {
+        let (ui, ctx, _redraw) = unit_controller_ctx();
+        let metrics = split_pane_metrics(&ui);
+        let toast_count = || ctx.toast_model.row_count();
+        let last_toast = || ctx.toast_model.row_data(toast_count() - 1).unwrap();
+
+        // Build Tab 0 (2 HSplit panes) + Tab 1 (single pane) inside a wide area first.
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.session_area_w = 1200.0;
+            st.session_area_h = 800.0;
+            st.surface_w = 1188.0;
+            st.surface_h = 788.0;
+            st.scale = 1.0;
+        }
+        ui.invoke_split_pane_h();
+        ui.invoke_new_tab();
+        ui.invoke_select_tab(0);
+        assert_eq!(ctx.state.borrow().tabs[0].pane_group.count(), 2);
+        assert_eq!(ctx.state.borrow().tabs[1].pane_group.count(), 1);
+
+        // Shrink container to 400x400: 3 equal HSplit panes need 496px (> 400),
+        // and 2 equal HSplit panes fit (2 * 164 + 4 = 332 <= 400), whereas
+        // 300x400 refuses even a 2-pane HSplit!
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.session_area_w = 400.0;
+            st.session_area_h = 400.0;
+            st.surface_w = 388.0;
+            st.surface_h = 388.0;
+        }
+
+        // 1) Cross-tab move_pane_to_tab (Tab 1 -> Tab 0 HSplit = 3 panes in 400px) refused.
+        let before = toast_count();
+        assert!(!move_pane_to_tab(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            1,
+            0,
+            0,
+            0,
+            PaneLayout::HSplit,
+            Side::After,
+        ));
+        assert_eq!(toast_count(), before + 1);
+        assert_eq!(last_toast().kind, 2);
+        assert_eq!(
+            last_toast().message.as_str(),
+            crate::pane_split::PANE_TOO_SMALL_TOAST
+        );
+        assert_eq!(ctx.state.borrow().tabs.len(), 2);
+        assert_eq!(ctx.state.borrow().tabs[0].pane_group.count(), 2);
+        assert_eq!(ctx.state.borrow().tabs[1].pane_group.count(), 1);
+
+        // 2) reattach_into_split into Tab 0 (HSplit = 3 panes in 400px) refused without consuming detached.
+        {
+            let mut st = ctx.state.borrow_mut();
+            let ep = st.allocate_endpoint_id().unwrap();
+            st.detached.push(DetachedEntry {
+                endpoint_id: ep,
+                session: Box::new(RecordingSession::new().0),
+                label: "detached-1".to_owned(),
+                is_remote: false,
+                insecure_transport: false,
+                kind: String::new(),
+                origin_connection_id: None,
+            });
+        }
+        let before = toast_count();
+        assert!(!reattach_into_split(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            0,
+            0,
+            0,
+            PaneLayout::HSplit,
+            Side::After,
+        ));
+        assert_eq!(toast_count(), before + 1);
+        assert_eq!(last_toast().kind, 2);
+        assert_eq!(
+            last_toast().message.as_str(),
+            crate::pane_split::PANE_TOO_SMALL_TOAST
+        );
+        assert_eq!(ctx.state.borrow().detached.len(), 1);
+        assert_eq!(ctx.state.borrow().tabs[0].pane_group.count(), 2);
+
+        // 3) Zoomed tab refuses sub-floor split in BOTH reserve_split_slot_at and open_split_picker
+        //    without clearing zoomed_pane.
+        ctx.state.borrow_mut().tabs[0].zoomed_pane = Some(0);
+        let before = toast_count();
+        assert!(
+            reserve_split_slot_at(&ctx.state, &ui, None, PaneLayout::HSplit, Side::After).is_none()
+        );
+        assert_eq!(toast_count(), before + 1);
+        assert_eq!(last_toast().kind, 2);
+        assert_eq!(
+            last_toast().message.as_str(),
+            crate::pane_split::PANE_TOO_SMALL_TOAST
+        );
+        assert_eq!(
+            ctx.state.borrow().tabs[0].zoomed_pane,
+            Some(0),
+            "refused split must leave zoomed_pane intact"
+        );
+
+        let before = toast_count();
+        palette::open_split_picker(
+            &ctx.state,
+            &ui,
+            PaneLayout::HSplit,
+            SplitPickerReason::Explicit,
+        );
+        assert!(!ui.get_palette_open());
+        assert_eq!(toast_count(), before + 1);
+        assert_eq!(
+            last_toast().message.as_str(),
+            crate::pane_split::PANE_TOO_SMALL_TOAST
+        );
+        assert_eq!(ctx.state.borrow().tabs[0].zoomed_pane, Some(0));
+        ctx.state.borrow_mut().tabs[0].zoomed_pane = None;
+
+        // 4) Drag hover previews reject sub-floor edge zones (tab dock & tree-to-session)
+        //    with PANE_TOO_SMALL_TOAST hint.
+        {
+            let st = ctx.state.borrow();
+            let (dock_ov, dock_hit) =
+                evaluate_tab_dock_hit(&st, 1, 10.0, 200.0, 400.0, 400.0, metrics);
+            assert!(dock_hit.is_none());
+            assert!(!dock_ov.visible);
+            assert_eq!(dock_ov.hint, crate::pane_split::PANE_TOO_SMALL_TOAST);
+
+            let (tree_ov, tree_hit) =
+                evaluate_tree_session_hit(&st, 10.0, 200.0, 400.0, 400.0, metrics);
+            assert!(tree_hit.is_none());
+            assert!(!tree_ov.visible);
+            assert_eq!(tree_ov.hint, crate::pane_split::PANE_TOO_SMALL_TOAST);
+        }
+
+        // 5) Intra-tab move_pane_to_tab & evaluate_pane_drag_hit refuse sub-floor edge re-split
+        //    while keeping Center swap allowed.
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.session_area_w = 300.0;
+            st.session_area_h = 400.0;
+            st.surface_w = 288.0;
+            st.surface_h = 388.0;
+        }
+        let before = toast_count();
+        assert!(!move_pane_to_tab(
+            &ctx.state,
+            &ctx.tab_model,
+            &ui,
+            0,
+            1,
+            0,
+            0,
+            PaneLayout::HSplit,
+            Side::Before,
+        ));
+        assert_eq!(toast_count(), before + 1);
+        assert_eq!(last_toast().kind, 2);
+        assert_eq!(
+            last_toast().message.as_str(),
+            crate::pane_split::PANE_TOO_SMALL_TOAST
+        );
+        {
+            let st = ctx.state.borrow();
+            let (edge_ov, edge_hit) =
+                evaluate_pane_drag_hit(&st, 1, 6.0, 200.0, 300.0, 400.0, metrics);
+            assert!(edge_hit.is_none());
+            assert!(!edge_ov.visible);
+            assert_eq!(edge_ov.hint, crate::pane_split::PANE_TOO_SMALL_TOAST);
+
+            let (center_ov, center_hit) =
+                evaluate_pane_drag_hit(&st, 1, 75.0, 200.0, 300.0, 400.0, metrics);
+            assert!(center_ov.visible, "Center swap must remain allowed");
+            assert_eq!(center_hit, Some((0, 0, drag_drop::DropZone::Center)));
         }
     }
 }

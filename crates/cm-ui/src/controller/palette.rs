@@ -225,16 +225,15 @@ pub(super) fn open_split_picker(
                 PickerGuard::AtLimit(st.io.toast_model.clone(), st.io.toast_next_id.clone())
             }
             Some(tab)
-                if tab.zoomed_pane.is_none()
-                    && matches!(
-                        tab.pane_group.check_split_at(
-                            tab.pane_group.focused(),
-                            layout,
-                            Side::After,
-                            limits,
-                        ),
-                        cm_core::pane::SplitCheck::TooSmall
-                    ) =>
+                if matches!(
+                    tab.pane_group.check_split_at(
+                        tab.pane_group.focused(),
+                        layout,
+                        Side::After,
+                        limits,
+                    ),
+                    cm_core::pane::SplitCheck::TooSmall
+                ) =>
             {
                 PickerGuard::TooSmall(st.io.toast_model.clone(), st.io.toast_next_id.clone())
             }
