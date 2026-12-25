@@ -1633,84 +1633,222 @@ fn palette_over_settings_hides_occluded_session_and_pane_actions() {
 
 fn shortcut_pills_fit_four_modifier_chords_without_truncation() {
     let target_chords = [
-        "Shortcut for Resize pane down: Ctrl+Shift+Alt+Down",
-        "Shortcut for Resize pane right: Ctrl+Shift+Alt+Right",
-        "Shortcut for Resize pane left: Ctrl+Shift+Alt+Left",
-        "Shortcut for Resize pane up: Ctrl+Shift+Alt+Up",
-        "Shortcut for Zoom focused pane: Ctrl+Shift+Enter",
+        "Ctrl+Shift+Alt+Down",
+        "Ctrl+Shift+Alt+Right",
+        "Ctrl+Shift+Alt+Left",
+        "Ctrl+Shift+Alt+Up",
+        "Ctrl+Shift+Enter",
     ];
     let cases = [
         (1280.0_f32, 760.0_f32, 252, false, "wide"),
         (520.0_f32, 400.0_f32, 252, false, "narrow"),
         (520.0_f32, 400.0_f32, 252, true, "wide"),
     ];
-    for (win_w, win_h, sidebar_width, sidebar_collapsed, control_suffix) in cases {
+
+    // (a) Verify both editable native mode and read-only browser mode across all 5 chords.
+    for shortcuts_editable in [true, false] {
+        for (win_w, win_h, sidebar_width, sidebar_collapsed, control_suffix) in cases {
+            let (h, _repo, _provider) = harness();
+            h.ui.window()
+                .set_size(slint::LogicalSize::new(win_w, win_h));
+            h.ui.set_sidebar_width(sidebar_width);
+            h.ui.set_sidebar_collapsed(sidebar_collapsed);
+            h.ui.set_shortcuts_editable(shortcuts_editable);
+            open_settings(&h);
+            pump_ticks(1);
+
+            let scroll = find_by_id(&h.ui, "SettingsPanel::settings-scroll");
+            let controls = find_by_id(&h.ui, "SettingsPanel::controls-col");
+            let scroll_left = scroll.absolute_position().x;
+            let scroll_right = scroll_left + scroll.size().width;
+            let controls_left = controls.absolute_position().x;
+            let controls_right = controls_left + controls.size().width;
+
+            let search = find_by_id(&h.ui, "SettingsPanel::settings-search-input");
+            let badge_id = format!("ShortcutRow::shortcut-key-badge-{control_suffix}");
+            let text_id = format!("ShortcutRow::pill-text-{control_suffix}");
+
+            let mut seen = Vec::new();
+            for query in ["resize pane", "zoom focused pane"] {
+                search.set_accessible_value(query);
+                pump_ticks(1);
+                let badges: Vec<_> = ElementHandle::find_by_element_id(&h.ui, &badge_id).collect();
+                let texts: Vec<_> = ElementHandle::find_by_element_id(&h.ui, &text_id).collect();
+                assert_eq!(
+                    badges.len(),
+                    texts.len(),
+                    "badge/text count mismatch for {query:?} (editable={shortcuts_editable}) at {win_w}x{win_h}"
+                );
+                assert!(
+                    !badges.is_empty(),
+                    "expected shortcut badges for {query:?} (editable={shortcuts_editable}) at {win_w}x{win_h} (collapsed={sidebar_collapsed})"
+                );
+                for (badge, text_elem) in badges.iter().zip(texts.iter()) {
+                    let chord = text_elem
+                        .accessible_label()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    let pos = badge.absolute_position();
+                    let w = badge.size().width;
+                    let text_w = text_elem.size().width;
+                    assert!(
+                        pos.x >= scroll_left - 0.5 && pos.x + w <= scroll_right + 0.5,
+                        "shortcut badge {chord:?} ({:.2}..{:.2}) overflows Settings viewport ({scroll_left:.2}..{scroll_right:.2}) (editable={shortcuts_editable}) at {win_w}x{win_h} (collapsed={sidebar_collapsed})",
+                        pos.x,
+                        pos.x + w
+                    );
+                    assert!(
+                        pos.x >= controls_left - 0.5 && pos.x + w <= controls_right + 0.5,
+                        "shortcut badge {chord:?} ({:.2}..{:.2}) overflows controls-col ({controls_left:.2}..{controls_right:.2}) (editable={shortcuts_editable}) at {win_w}x{win_h} (collapsed={sidebar_collapsed})",
+                        pos.x,
+                        pos.x + w
+                    );
+                    if target_chords.contains(&chord.as_str()) {
+                        seen.push((chord, w, text_w));
+                    }
+                }
+            }
+            assert!(
+                seen.len() >= 5,
+                "expected all 5 target chords (editable={shortcuts_editable}) at {win_w}x{win_h} (collapsed={sidebar_collapsed}), got {seen:?}"
+            );
+            for (chord, badge_w, text_w) in &seen {
+                let (min_badge, min_text) = if chord == "Ctrl+Shift+Alt+Right"
+                    || chord == "Ctrl+Shift+Alt+Down"
+                    || chord == "Ctrl+Shift+Alt+Left"
+                {
+                    (148.0, 132.0)
+                } else {
+                    (132.0, 120.0)
+                };
+                assert!(
+                    *badge_w >= min_badge,
+                    "shortcut badge {chord:?} width {badge_w:.2}px too narrow (need >= {min_badge:.1}px, editable={shortcuts_editable}) at {win_w}x{win_h} (collapsed={sidebar_collapsed})"
+                );
+                assert!(
+                    *text_w >= min_text,
+                    "shortcut text {chord:?} inner width {text_w:.2}px too narrow (need >= {min_text:.1}px, editable={shortcuts_editable}) at {win_w}x{win_h} (collapsed={sidebar_collapsed})"
+                );
+            }
+        }
+    }
+
+    // (b) Modified 20-char 4-modifier chord (Reset + Reset all visible) and
+    // (c) recording states ("Press shortcut…" and "Ctrl+Shift+Alt+…") at 520x400
+    // with sidebar both open (narrow) and collapsed (wide).
+    let resize_right_id = cm_core::ShortcutId::ResizePaneRight.index();
+    for (sidebar_collapsed, control_suffix) in [(false, "narrow"), (true, "wide")] {
         let (h, _repo, _provider) = harness();
         h.ui.window()
-            .set_size(slint::LogicalSize::new(win_w, win_h));
-        h.ui.set_sidebar_width(sidebar_width);
+            .set_size(slint::LogicalSize::new(520.0, 400.0));
+        h.ui.set_sidebar_width(252);
         h.ui.set_sidebar_collapsed(sidebar_collapsed);
+        h.ui.set_shortcuts_editable(true);
+
         open_settings(&h);
         pump_ticks(1);
 
-        // Filter to "resize" or jump to Keyboard shortcuts (section 10) so rows are live.
-        let scroll = find_by_id(&h.ui, "SettingsPanel::settings-scroll");
-        let scroll_left = scroll.absolute_position().x;
-        let scroll_right = scroll_left + scroll.size().width;
-
         let search = find_by_id(&h.ui, "SettingsPanel::settings-search-input");
-        let pill_id = format!("ShortcutRow::pill-{control_suffix}-ta");
-        let badge_id = format!("ShortcutRow::shortcut-key-badge-{control_suffix}");
+        search.set_accessible_value("resize pane right");
+        pump_ticks(1);
 
-        // Check resize chords (4-modifier) and zoom chord (Ctrl+Shift+Enter).
-        let mut seen = Vec::new();
-        for query in ["resize pane", "zoom focused pane"] {
-            search.set_accessible_value(query);
-            pump_ticks(1);
-            let badges: Vec<_> = ElementHandle::find_by_element_id(&h.ui, &badge_id).collect();
-            let pills: Vec<_> = ElementHandle::find_by_element_id(&h.ui, &pill_id).collect();
-            assert!(
-                !pills.is_empty(),
-                "expected shortcut pills for {query:?} at {win_w}x{win_h} (collapsed={sidebar_collapsed})"
-            );
-            for (pill, badge) in pills.iter().zip(badges.iter()) {
-                let label = pill
-                    .accessible_label()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                let pos = badge.absolute_position();
-                let w = badge.size().width;
-                let pill_w = pill.size().width;
-                assert!(
-                    pos.x >= scroll_left - 0.5 && pos.x + w <= scroll_right + 0.5,
-                    "shortcut badge {label:?} ({:.2}..{:.2}) overflows Settings viewport ({scroll_left:.2}..{scroll_right:.2}) at {win_w}x{win_h} (collapsed={sidebar_collapsed})",
-                    pos.x,
-                    pos.x + w
-                );
-                if target_chords.contains(&label.as_str()) {
-                    seen.push((label, pill_w));
-                }
-            }
-        }
+        // Clone filtered shortcut_items after search runs and mark ResizePaneRight
+        // (20-char chord) as modified so Reset + Reset all remain mounted.
+        let model = h.ui.get_shortcut_items();
+        let mut items: Vec<_> = (0..model.row_count())
+            .filter_map(|i| model.row_data(i))
+            .collect();
+        items[resize_right_id].keys = "Ctrl+Shift+Alt+Right".into();
+        items[resize_right_id].is_modified = true;
+        items[resize_right_id].visible = true;
+        h.ui.set_shortcut_items(std::rc::Rc::new(slint::VecModel::from(items)).into());
+        h.ui.set_any_shortcut_modified(true);
+        pump_ticks(1);
+
+        let controls = find_by_id(&h.ui, "SettingsPanel::controls-col");
+        let controls_left = controls.absolute_position().x;
+        let controls_right = controls_left + controls.size().width;
+
+        let badge_id = format!("ShortcutRow::shortcut-key-badge-{control_suffix}");
+        let text_id = format!("ShortcutRow::pill-text-{control_suffix}");
+        let reset_id = format!("ShortcutRow::shortcut-reset-{control_suffix}");
+        let reset_all_id = if control_suffix == "narrow" {
+            "SettingsPanel::reset-all-shortcuts-btn-narrow"
+        } else {
+            "SettingsPanel::reset-all-shortcuts-btn"
+        };
+
+        let reset_all = find_by_id(&h.ui, reset_all_id);
+        let ra_pos = reset_all.absolute_position();
         assert!(
-            seen.len() >= 5,
-            "expected all 5 target chords at {win_w}x{win_h} (collapsed={sidebar_collapsed}), got {seen:?}"
+            ra_pos.x >= controls_left - 0.5
+                && ra_pos.x + reset_all.size().width <= controls_right + 0.5,
+            "reset-all button ({:.2}..{:.2}) overflows controls-col ({controls_left:.2}..{controls_right:.2}) at 520x400 (collapsed={sidebar_collapsed})",
+            ra_pos.x,
+            ra_pos.x + reset_all.size().width
         );
-        for (label, pill_w) in &seen {
-            // Longest chord is "Ctrl+Shift+Alt+Right" (20 chars).
-            // At 10px monospace (~6.0-6.2px/char) + 16px horizontal padding + 2px border >= 142px.
-            let min_expected = if label.contains("Ctrl+Shift+Alt+Right")
-                || label.contains("Ctrl+Shift+Alt+Down")
-                || label.contains("Ctrl+Shift+Alt+Left")
-            {
-                148.0
+
+        let states: [(i32, &str, &str); 3] = [
+            (-1, "", "Ctrl+Shift+Alt+Right"),
+            (resize_right_id as i32, "", "Press shortcut\u{2026}"),
+            (
+                resize_right_id as i32,
+                "Ctrl+Shift+Alt+\u{2026}",
+                "Ctrl+Shift+Alt+\u{2026}",
+            ),
+        ];
+
+        for (rec_id, preview, expected_text) in states {
+            h.ui.set_recording_shortcut_id(rec_id);
+            h.ui.set_shortcut_recording_preview(preview.into());
+            pump_ticks(1);
+
+            let badge = find_by_id(&h.ui, &badge_id);
+            let text_elem = find_by_id(&h.ui, &text_id);
+            let reset_btn = find_by_id(&h.ui, &reset_id);
+            let row = find_by_id(&h.ui, "SettingsPanel::settings-resize-pane-right-shortcut");
+
+            let row_left = row.absolute_position().x;
+            let row_right = row_left + row.size().width;
+            let badge_left = badge.absolute_position().x;
+            let badge_right = badge_left + badge.size().width;
+            let reset_left = reset_btn.absolute_position().x;
+            let reset_right = reset_left + reset_btn.size().width;
+            let text_w = text_elem.size().width;
+
+            assert_eq!(
+                text_elem.accessible_label().as_deref(),
+                Some(expected_text),
+                "unexpected pill text for rec_id={rec_id} preview={preview:?} at 520x400 (collapsed={sidebar_collapsed})"
+            );
+            assert!(
+                badge_left >= controls_left - 0.5 && badge_right <= controls_right + 0.5,
+                "modified badge ({badge_left:.2}..{badge_right:.2}) overflows controls-col ({controls_left:.2}..{controls_right:.2}) for {expected_text:?} at 520x400 (collapsed={sidebar_collapsed})"
+            );
+            assert!(
+                reset_left >= row_left - 0.5 && reset_right <= row_right + 0.5,
+                "reset button ({reset_left:.2}..{reset_right:.2}) overflows ShortcutRow ({row_left:.2}..{row_right:.2}) for {expected_text:?} at 520x400 (collapsed={sidebar_collapsed})"
+            );
+            assert!(
+                reset_left >= controls_left - 0.5 && reset_right <= controls_right + 0.5,
+                "reset button ({reset_left:.2}..{reset_right:.2}) overflows controls-col ({controls_left:.2}..{controls_right:.2}) for {expected_text:?} at 520x400 (collapsed={sidebar_collapsed})"
+            );
+            assert!(
+                reset_left >= badge_right - 0.5,
+                "reset button left {reset_left:.2} overlaps badge right {badge_right:.2} for {expected_text:?} at 520x400 (collapsed={sidebar_collapsed})"
+            );
+            let min_inner = if control_suffix == "narrow" {
+                133.0
             } else {
-                132.0
+                144.0
             };
             assert!(
-                *pill_w >= min_expected,
-                "shortcut pill {label:?} width {pill_w:.2}px is too narrow to avoid truncation (need >= {min_expected:.1}px) at {win_w}x{win_h} (collapsed={sidebar_collapsed})"
+                text_w >= min_inner,
+                "inner text width {text_w:.2}px too narrow (need >= {min_inner:.1}px) for {expected_text:?} at 520x400 (collapsed={sidebar_collapsed})"
             );
         }
+
+        h.ui.set_recording_shortcut_id(-1);
+        h.ui.set_shortcut_recording_preview("".into());
     }
 }

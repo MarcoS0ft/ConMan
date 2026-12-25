@@ -1300,79 +1300,101 @@ fn palette_toggle_pills_are_uniform_compact_and_aligned() {
         let inc = find_by_id(&h.ui, "CommandPalette::palette-step-inc");
         let stepper_right = inc.absolute_position().x + inc.size().width;
 
-        // Clear query and navigate down to bring multiple QUICK SETTINGS toggle rows into view.
-        input.set_accessible_value("confirm");
-        pump_ticks(1);
-        let pills: Vec<_> =
-            ElementHandle::find_by_element_id(&h.ui, "CommandPalette::palette-toggle-pill")
-                .collect();
-        assert!(
-            pills.len() >= 2,
-            "expected at least 2 toggle pills for 'confirm' at {win_w}x{win_h}, got {}",
-            pills.len()
-        );
+        let check_samples = |ui: &cm_ui::AppWindow, state_label: &str, stepper_right: f32| {
+            let input = find_by_id(ui, "CommandPalette::input");
+            let card = find_by_id(ui, "AppWindow::command-palette-dialog");
+            let card_left = card.absolute_position().x;
+            let card_right = card_left + card.size().width;
 
-        let card = find_by_id(&h.ui, "AppWindow::command-palette-dialog");
-        let card_left = card.absolute_position().x;
-        let card_right = card_left + card.size().width;
+            let mut samples: Vec<(String, f32, f32, f32)> = Vec::new();
+            for query in ["confirm", "copy"] {
+                input.set_accessible_value(query);
+                pump_ticks(1);
+                let pills: Vec<_> =
+                    ElementHandle::find_by_element_id(ui, "CommandPalette::palette-toggle-pill")
+                        .collect();
+                assert!(
+                    pills.len() >= 2,
+                    "expected at least 2 toggle pills for {query:?} ({state_label}) at {win_w}x{win_h}, got {}",
+                    pills.len()
+                );
+                for pill in &pills {
+                    let label = pill
+                        .accessible_label()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    let pos = pill.absolute_position();
+                    let w = pill.size().width;
+                    samples.push((label, pos.x, w, pos.x + w));
+                }
+            }
 
-        // Also collect copy toggles (short vs long labels) in the same viewport.
-        let mut samples: Vec<(String, f32, f32, f32)> = Vec::new();
-        for pill in &pills {
-            let label = pill
-                .accessible_label()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let pos = pill.absolute_position();
-            let w = pill.size().width;
-            samples.push((label, pos.x, w, pos.x + w));
+            assert!(
+                samples.len() >= 4,
+                "expected >= 4 toggle pill samples ({state_label}) at {win_w}x{win_h}, got {}",
+                samples.len()
+            );
+
+            let (ref_label, ref_left, ref_w, ref_right) = samples[0].clone();
+            for (label, left, w, right) in &samples {
+                assert!(
+                    (*w - 54.0).abs() <= 0.5,
+                    "toggle pill {label:?} ({state_label}) at {win_w}x{win_h} must be exactly 54px wide, got {w:.2}px"
+                );
+                assert!(
+                    (*w - ref_w).abs() <= 0.5,
+                    "toggle pill {label:?} ({state_label}) width {w:.2}px differs from {ref_label:?} width {ref_w:.2}px at {win_w}x{win_h}"
+                );
+                assert!(
+                    (*left - ref_left).abs() <= 0.5,
+                    "toggle pill {label:?} ({state_label}) left edge {left:.2} differs from {ref_label:?} left edge {ref_left:.2} at {win_w}x{win_h}"
+                );
+                assert!(
+                    (*right - ref_right).abs() <= 0.5,
+                    "toggle pill {label:?} ({state_label}) right edge {right:.2} differs from {ref_label:?} right edge {ref_right:.2} at {win_w}x{win_h}"
+                );
+                assert!(
+                    (*right - stepper_right).abs() <= 0.5,
+                    "toggle pill {label:?} ({state_label}) right edge {right:.2} must align flush with stepper right edge {stepper_right:.2} at {win_w}x{win_h}"
+                );
+                assert!(
+                    *left >= card_left - 0.5 && *right <= card_right + 0.5,
+                    "toggle pill {label:?} ({state_label}) ({left:.2}..{right:.2}) overflows card ({card_left:.2}..{card_right:.2}) at {win_w}x{win_h}"
+                );
+            }
+        };
+
+        // Initial On/Off mix.
+        check_samples(&h.ui, "initial", stepper_right);
+
+        // Toggle every sampled pill so each switches On <-> Off, then re-verify exact 54px width.
+        for query in ["confirm", "copy"] {
+            input.set_accessible_value(query);
+            pump_ticks(1);
+            let before_checked: Vec<Option<bool>> =
+                ElementHandle::find_by_element_id(&h.ui, "CommandPalette::palette-toggle-pill")
+                    .map(|p| p.accessible_checked())
+                    .collect();
+            let count = before_checked.len();
+            assert!(count >= 2);
+            for i in 0..count {
+                ElementHandle::find_by_element_id(&h.ui, "CommandPalette::palette-toggle-pill")
+                    .nth(i)
+                    .expect("toggle pill must exist")
+                    .invoke_accessible_default_action();
+                pump_ticks(1);
+            }
+            let after_checked: Vec<Option<bool>> =
+                ElementHandle::find_by_element_id(&h.ui, "CommandPalette::palette-toggle-pill")
+                    .map(|p| p.accessible_checked())
+                    .collect();
+            for (i, (b, a)) in before_checked.iter().zip(after_checked.iter()).enumerate() {
+                assert_ne!(
+                    b, a,
+                    "toggle pill {i} for {query:?} must flip checked state at {win_w}x{win_h}"
+                );
+            }
         }
-
-        input.set_accessible_value("copy");
-        pump_ticks(1);
-        for pill in ElementHandle::find_by_element_id(&h.ui, "CommandPalette::palette-toggle-pill")
-        {
-            let label = pill
-                .accessible_label()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let pos = pill.absolute_position();
-            let w = pill.size().width;
-            samples.push((label, pos.x, w, pos.x + w));
-        }
-
-        assert!(
-            samples.len() >= 4,
-            "expected >= 4 toggle pill samples at {win_w}x{win_h}, got {}",
-            samples.len()
-        );
-
-        let (ref_label, ref_left, ref_w, ref_right) = samples[0].clone();
-        for (label, left, w, right) in &samples {
-            assert!(
-                *w <= 60.0 && *w >= 40.0,
-                "toggle pill {label:?} at {win_w}x{win_h} must be compact (40..=60px), got {w:.2}px"
-            );
-            assert!(
-                (*w - ref_w).abs() <= 0.5,
-                "toggle pill {label:?} width {w:.2}px differs from {ref_label:?} width {ref_w:.2}px at {win_w}x{win_h}"
-            );
-            assert!(
-                (*left - ref_left).abs() <= 0.5,
-                "toggle pill {label:?} left edge {left:.2} differs from {ref_label:?} left edge {ref_left:.2} at {win_w}x{win_h}"
-            );
-            assert!(
-                (*right - ref_right).abs() <= 0.5,
-                "toggle pill {label:?} right edge {right:.2} differs from {ref_label:?} right edge {ref_right:.2} at {win_w}x{win_h}"
-            );
-            assert!(
-                (*right - stepper_right).abs() <= 0.5,
-                "toggle pill {label:?} right edge {right:.2} must align flush with stepper right edge {stepper_right:.2} at {win_w}x{win_h}"
-            );
-            assert!(
-                *left >= card_left - 0.5 && *right <= card_right + 0.5,
-                "toggle pill {label:?} ({left:.2}..{right:.2}) overflows card ({card_left:.2}..{card_right:.2}) at {win_w}x{win_h}"
-            );
-        }
+        check_samples(&h.ui, "toggled", stepper_right);
     }
 }

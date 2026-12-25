@@ -163,6 +163,8 @@ component ShortcutRow {
     callback start-recording(int);
     callback reset-clicked(int);
 
+    property <bool> show-reset: root.editable && root.is-modified && root.shortcut-id >= 0;
+
     property <string> display-keys:
         root.is-recording
             ? (root.recording-preview != "" ? root.recording-preview : "Press shortcut\u{2026}")
@@ -179,7 +181,7 @@ component ShortcutRow {
             shortcut-key-badge-wide := Rectangle {
                 width: min(
                     Theme.settings-shortcut-label-width,
-                    max(0px, root.width - Theme.space-2 * 2 - Theme.space-3 - (root.editable && root.is-modified ? 20px + Theme.space-3 : 0px))
+                    max(0px, root.width - Theme.space-2 * 2 - Theme.space-3 - (root.show-reset ? 20px + Theme.space-3 : 0px))
                 );
                 horizontal-stretch: 0;
                 VerticalLayout {
@@ -194,7 +196,7 @@ component ShortcutRow {
                         border-color: root.is-recording ? Theme.color-accent : Theme.color-stroke;
                         HorizontalLayout {
                             padding-left: Theme.space-2; padding-right: Theme.space-2;
-                            Text {
+                            pill-text-wide := Text {
                                 text: root.display-keys;
                                 color: root.is-recording ? Theme.color-accent
                                     : root.is-unbound ? Theme.color-text-disabled
@@ -238,7 +240,7 @@ component ShortcutRow {
                 min-width: 0px;
                 overflow: elide;
             }
-            if root.editable && root.is-modified && root.shortcut-id >= 0 : VerticalLayout {
+            if root.show-reset : VerticalLayout {
                 alignment: center;
                 shortcut-reset-wide := IconButton {
                     size: 20px;
@@ -258,11 +260,13 @@ component ShortcutRow {
             spacing: Theme.space-1;
             HorizontalLayout {
                 spacing: Theme.space-1;
+                alignment: space-between;
                 shortcut-key-badge-narrow := Rectangle {
                     width: min(
                         Theme.settings-shortcut-label-width,
-                        max(0px, root.width - Theme.space-2 - (root.editable && root.is-modified ? 24px : 0px))
+                        max(0px, root.width - Theme.space-2 - (root.show-reset ? 20px + Theme.space-1 : 0px))
                     );
+                    horizontal-stretch: 0;
                     height: 20px;
                     border-radius: Theme.radius-xs;
                     background: root.is-recording ? Theme.color-accent-subtle
@@ -271,8 +275,8 @@ component ShortcutRow {
                     border-width: root.is-recording ? 2px : 1px;
                     border-color: root.is-recording ? Theme.color-accent : Theme.color-stroke;
                     HorizontalLayout {
-                        padding-left: Theme.space-2; padding-right: Theme.space-2;
-                        Text {
+                        padding-left: Theme.space-1; padding-right: Theme.space-1;
+                        pill-text-narrow := Text {
                             text: root.display-keys;
                             color: root.is-recording ? Theme.color-accent
                                 : root.is-unbound ? Theme.color-text-disabled
@@ -306,9 +310,9 @@ component ShortcutRow {
                         }
                     }
                 }
-                Rectangle { horizontal-stretch: 1; min-width: 0px; }
-                if root.editable && root.is-modified && root.shortcut-id >= 0 : shortcut-reset-narrow := IconButton {
+                if root.show-reset : shortcut-reset-narrow := IconButton {
                     size: 20px;
+                    horizontal-stretch: 0;
                     glyph-size: 12px;
                     glyph: "\u{EA82}";
                     tooltip: "Reset " + root.action + " shortcut";
@@ -1747,7 +1751,7 @@ export component SettingsPanel inherits Rectangle {
                                         start-recording(id) => { root.start-shortcut-recording(id); }
                                         reset-clicked(id) => { root.reset-shortcut(id); }
                                     }
-                                    if !root.filtering || root.shortcut-visible(18) : ShortcutRow {
+                                    if !root.filtering || root.shortcut-visible(18) : settings-resize-pane-right-shortcut := ShortcutRow {
                                         shortcut-id: 18; keys: root.shortcut-keys-for(18, "Ctrl+Shift+Alt+Right"); action: "Resize pane right"; narrow: root.narrow-layout;
                                         editable: root.shortcuts-editable; is-unbound: root.shortcut-unbound(18); is-modified: root.shortcut-modified(18);
                                         is-recording: root.recording-shortcut-id == 18; recording-preview: root.recording-preview; error-text: root.shortcut-error(18);
