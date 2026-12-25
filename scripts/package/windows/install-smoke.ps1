@@ -89,7 +89,7 @@ try {
     if ($installProcess.ExitCode -ne 0) { throw "Velopack installer exited with status $($installProcess.ExitCode)" }
     $installed = $true
 
-    foreach ($name in @("conman.exe", "ghostty-vt.dll", "bin\conmanctl.exe", "licenses\LICENSE-MIT", "licenses\LICENSE-APACHE", "licenses\NOTICE.md", "licenses\JetBrainsMono-OFL.txt", "licenses\SymbolsNerdFont-LICENSE-MIT.txt")) {
+    foreach ($name in @("conman.exe", "ghostty-vt.dll", "conpty.dll", "OpenConsole.exe", "bin\conmanctl.exe", "licenses\LICENSE-MIT", "licenses\LICENSE-APACHE", "licenses\NOTICE.md", "licenses\JetBrainsMono-OFL.txt", "licenses\SymbolsNerdFont-LICENSE-MIT.txt", "licenses\WindowsConPTY-LICENSE-MIT.txt")) {
         $path = Join-Path $payloadRoot $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Installed payload missing: $path" }
     }

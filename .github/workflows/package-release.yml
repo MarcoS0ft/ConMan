@@ -286,6 +286,11 @@ jobs:
         shell: pwsh
         run: ./scripts/package/windows/bootstrap-velopack.ps1
 
+      - name: Fetch pinned Microsoft.Windows.Console.ConPTY runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/package/windows/fetch-conpty.ps1 -Arch '${{ matrix.platform }}'
+
       - name: Test Windows packaging contracts
         if: runner.os == 'Windows' && matrix.cross != true
         shell: pwsh

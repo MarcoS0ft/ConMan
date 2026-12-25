@@ -44,10 +44,58 @@ function Get-PeMachine([string] $Path) {
 }
 
 $expectedMachine = if ($runtime -eq "win-x64") { 0x8664 } elseif ($runtime -eq "win-arm64") { 0xAA64 } else { throw "Unsupported runtime: $runtime" }
+$conptyArch = if ($runtime -eq "win-x64") { "x64" } else { "arm64" }
+$conptyToolchain = Get-Content -LiteralPath (Join-Path $repo "packaging/windows/conpty-toolchain.json") -Raw | ConvertFrom-Json
+$conptySpec = $conptyToolchain.architectures.PSObject.Properties[$conptyArch].Value
+$conptyPublisher = [string]$conptyToolchain.publisher_subject
+$isWindowsHost = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+    [System.Runtime.InteropServices.OSPlatform]::Windows
+)
 foreach ($name in @("conman.exe", "conmanctl.exe", "ghostty-vt.dll")) {
     $path = Join-Path $stage $name
     if ((Get-PeMachine $path) -ne $expectedMachine) {
         throw "Staged $name PE machine does not match $runtime"
+    }
+}
+
+function Assert-PackagedConPtyEntry {
+    param(
+        [Parameter(Mandatory)] $ZipArchive,
+        [Parameter(Mandatory)] [string] $EntryName,
+        [Parameter(Mandatory)] [string] $ExpectedSha256,
+        [Parameter(Mandatory)] [long] $ExpectedSize,
+        [Parameter(Mandatory)] [uint16] $ExpectedPeMachine,
+        [Parameter(Mandatory)] [string] $ExpectedPublisher,
+        [Parameter(Mandatory)] [string] $Context
+    )
+    $entry = $ZipArchive.GetEntry($EntryName)
+    if ($null -eq $entry) { throw "$Context missing $EntryName" }
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("conman-verify-" + [guid]::NewGuid().ToString("N") + "-" + [IO.Path]::GetFileName($EntryName))
+    try {
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmp, $true)
+        $item = Get-Item -LiteralPath $tmp
+        if ($item.Length -ne $ExpectedSize) {
+            throw "$Context $EntryName size mismatch: expected $ExpectedSize, got $($item.Length)"
+        }
+        $actualHash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $ExpectedSha256.ToLowerInvariant()) {
+            throw "$Context $EntryName SHA-256 mismatch: expected $ExpectedSha256, got $actualHash"
+        }
+        if ((Get-PeMachine $tmp) -ne $ExpectedPeMachine) {
+            throw "$Context $EntryName PE machine does not match $runtime"
+        }
+        if ($isWindowsHost) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $tmp
+            if ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+                throw "$Context $EntryName Authenticode signature invalid: $($sig.Status)"
+            }
+            $subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { "" }
+            if ($subject -notlike "*$ExpectedPublisher*") {
+                throw "$Context $EntryName Authenticode signer mismatch: $subject"
+            }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
     }
 }
 
@@ -109,12 +157,16 @@ try {
     $members = @($archive.Entries | ForEach-Object { $_.FullName })
     $zipExpected = @(
         "$base/conman.exe", "$base/conmanctl.exe", "$base/ghostty-vt.dll",
+        "$base/conpty.dll", "$base/OpenConsole.exe",
         "$base/licenses/LICENSE-MIT", "$base/licenses/LICENSE-APACHE",
         "$base/licenses/NOTICE.md", "$base/licenses/JetBrainsMono-OFL.txt",
-        "$base/licenses/SymbolsNerdFont-LICENSE-MIT.txt"
+        "$base/licenses/SymbolsNerdFont-LICENSE-MIT.txt",
+        "$base/licenses/WindowsConPTY-LICENSE-MIT.txt"
     )
     $difference = Compare-Object -ReferenceObject $zipExpected -DifferenceObject $members
     if ($difference) { throw "Portable ZIP contents differ from the required runtime set: $($difference | Out-String)" }
+    Assert-PackagedConPtyEntry -ZipArchive $archive -EntryName "$base/conpty.dll" -ExpectedSha256 ([string]$conptySpec.conpty_dll.sha256) -ExpectedSize ([long]$conptySpec.conpty_dll.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $conptyPublisher -Context "Portable ZIP"
+    Assert-PackagedConPtyEntry -ZipArchive $archive -EntryName "$base/OpenConsole.exe" -ExpectedSha256 ([string]$conptySpec.open_console_exe.sha256) -ExpectedSize ([long]$conptySpec.open_console_exe.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $conptyPublisher -Context "Portable ZIP"
 } finally { $archive.Dispose() }
 
 # Inspect the nupkg payload itself. This protects the package lineage from an
@@ -124,24 +176,31 @@ $nupkg = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $output "$base-$ch
 try {
     $payload = @($nupkg.Entries | Where-Object { -not $_.FullName.EndsWith('/') } | ForEach-Object { $_.FullName })
     $requiredPayload = @(
-        "lib/app/conman.exe", "lib/app/ghostty-vt.dll", "lib/app/bin/conmanctl.exe",
+        "lib/app/conman.exe", "lib/app/ghostty-vt.dll",
+        "lib/app/conpty.dll", "lib/app/OpenConsole.exe",
+        "lib/app/bin/conmanctl.exe",
         "lib/app/licenses/LICENSE-MIT", "lib/app/licenses/LICENSE-APACHE",
         "lib/app/licenses/NOTICE.md", "lib/app/licenses/JetBrainsMono-OFL.txt",
-        "lib/app/licenses/SymbolsNerdFont-LICENSE-MIT.txt"
+        "lib/app/licenses/SymbolsNerdFont-LICENSE-MIT.txt",
+        "lib/app/licenses/WindowsConPTY-LICENSE-MIT.txt"
     )
     foreach ($required in $requiredPayload) {
         if ($required -notin $payload) { throw "Velopack package payload missing $required" }
     }
+    Assert-PackagedConPtyEntry -ZipArchive $nupkg -EntryName "lib/app/conpty.dll" -ExpectedSha256 ([string]$conptySpec.conpty_dll.sha256) -ExpectedSize ([long]$conptySpec.conpty_dll.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $conptyPublisher -Context "Velopack package"
+    Assert-PackagedConPtyEntry -ZipArchive $nupkg -EntryName "lib/app/OpenConsole.exe" -ExpectedSha256 ([string]$conptySpec.open_console_exe.sha256) -ExpectedSize ([long]$conptySpec.open_console_exe.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $conptyPublisher -Context "Velopack package"
     # These are the only files vpk 1.2.0 is allowed to add around the exact
     # application payload. In particular, config/database/credential/cache
     # files must never become versioned package content by accident.
     $allowedPayload = @(
         "[Content_Types].xml", "com.marcos0ft.conman.nuspec", "setup.ico", "_rels/.rels",
         "lib/app/conman_ExecutionStub.exe", "lib/app/conman.exe", "lib/app/ghostty-vt.dll",
+        "lib/app/conpty.dll", "lib/app/OpenConsole.exe",
         "lib/app/sq.version", "lib/app/Squirrel.exe", "lib/app/bin/conmanctl.exe",
         "lib/app/licenses/LICENSE-MIT", "lib/app/licenses/LICENSE-APACHE",
         "lib/app/licenses/NOTICE.md", "lib/app/licenses/JetBrainsMono-OFL.txt",
-        "lib/app/licenses/SymbolsNerdFont-LICENSE-MIT.txt"
+        "lib/app/licenses/SymbolsNerdFont-LICENSE-MIT.txt",
+        "lib/app/licenses/WindowsConPTY-LICENSE-MIT.txt"
     )
     $unexpected = @($payload | Where-Object { $_ -notin $allowedPayload })
     if ($unexpected.Count -ne 0) {

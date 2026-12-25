@@ -27,11 +27,26 @@ executables/DLL, the MSI ProductVersion, and the Velopack nuspec
 `machineArchitecture`/`rid` for the selected architecture.
 
 The full package contains only `conman.exe`, `bin/conmanctl.exe`,
-`ghostty-vt.dll`, and the five distribution notices/licenses. Velopack owns its
+`ghostty-vt.dll`, sideloaded `conpty.dll` + `OpenConsole.exe`, and the six
+distribution notices/licenses. Velopack owns its
 versioned layout, updater, shortcut, and uninstall registration. ConMan's
 Windows hooks own only the exact install-scope PATH fragment and the visible
 64-bit MSI ARP version entry. Configuration, SQLite state, credentials, logs,
 and update staging remain outside versioned package content.
+
+`conpty.dll` and `OpenConsole.exe` come from Microsoft's official
+`Microsoft.Windows.Console.ConPTY` NuGet package pinned in
+[conpty-toolchain.json](conpty-toolchain.json) (MIT license in
+[WindowsConPTY-LICENSE-MIT.txt](WindowsConPTY-LICENSE-MIT.txt)).
+`scripts/package/windows/fetch-conpty.ps1` downloads the pinned `.nupkg` into a
+user cache outside the repository (`%LOCALAPPDATA%\ConMan\conpty-cache` by
+default), verifies the package SHA-256, extracts only the target
+architecture's `conpty.dll` and `OpenConsole.exe`, checks both files' SHA-256
+and PE machine header, and verifies their `Microsoft Corporation` Authenticode
+signatures on Windows before `build.ps1` stages them right beside `conman.exe`
+(so `portable-pty` prefers the bundled ConPTY over inbox `kernel32.dll`).
+`validate.ps1` re-verifies the packaged copies inside both the portable `.zip`
+and the Velopack `.nupkg`.
 
 Velopack is pinned by [velopack-toolchain.json](velopack-toolchain.json),
 including the SHA-256 of the `vpk.1.2.0.nupkg` tool. Provision a runner or

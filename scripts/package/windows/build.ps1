@@ -10,7 +10,13 @@ param(
     [string] $VpkPath,
 
     [Parameter()]
-    [string] $DotNetPath
+    [string] $DotNetPath,
+
+    [Parameter()]
+    [string] $ConPtyCacheDir,
+
+    [Parameter()]
+    [string] $ConPtyPackagePath
 )
 
 $ErrorActionPreference = "Stop"
@@ -115,6 +121,23 @@ function Invoke-Vpk {
 
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 $vpk = Resolve-Vpk -RequestedPath $VpkPath
+$conptyArch = if ($runtime -eq "win-x64") { "x64" } else { "arm64" }
+$conptyArgs = @{ Arch = $conptyArch }
+if ($ConPtyCacheDir) { $conptyArgs["CacheDir"] = $ConPtyCacheDir }
+if ($ConPtyPackagePath) { $conptyArgs["PackagePath"] = $ConPtyPackagePath }
+$conptyOutput = @(& (Join-Path $PSScriptRoot "fetch-conpty.ps1") @conptyArgs)
+$conptyDll = ($conptyOutput | Where-Object { $_ -like "CONPTY_DLL=*" } | Select-Object -First 1) -replace '^CONPTY_DLL=', ''
+$openConsoleExe = ($conptyOutput | Where-Object { $_ -like "OPENCONSOLE_EXE=*" } | Select-Object -First 1) -replace '^OPENCONSOLE_EXE=', ''
+if (-not $conptyDll -or -not (Test-Path -LiteralPath $conptyDll -PathType Leaf)) {
+    throw "fetch-conpty.ps1 did not produce a verified conpty.dll"
+}
+if (-not $openConsoleExe -or -not (Test-Path -LiteralPath $openConsoleExe -PathType Leaf)) {
+    throw "fetch-conpty.ps1 did not produce a verified OpenConsole.exe"
+}
+$conptyLicense = Join-Path $repo "packaging/windows/WindowsConPTY-LICENSE-MIT.txt"
+if (-not (Test-Path -LiteralPath $conptyLicense -PathType Leaf)) {
+    throw "Windows ConPTY MIT license file not found: $conptyLicense"
+}
 $metadataChannel = Optional-Property -Object $metadata -Name "channel"
 $channel = if ($metadataChannel) { [string]$metadataChannel } elseif ($metadata.version -match "-dev(?:[.+-]|$)") { "dev" } else { "stable" }
 if ($channel -notin @("stable", "dev")) { throw "Expected release channel stable or dev, got '$channel'" }
@@ -128,12 +151,15 @@ New-Item -ItemType Directory -Path (Join-Path $velopackStage "bin"), (Join-Path 
 try {
     Copy-Item -LiteralPath (Join-Path $stage "conman.exe") -Destination $velopackStage
     Copy-Item -LiteralPath (Join-Path $stage "ghostty-vt.dll") -Destination $velopackStage
+    Copy-Item -LiteralPath $conptyDll -Destination (Join-Path $velopackStage "conpty.dll")
+    Copy-Item -LiteralPath $openConsoleExe -Destination (Join-Path $velopackStage "OpenConsole.exe")
     Copy-Item -LiteralPath (Join-Path $stage "conmanctl.exe") -Destination (Join-Path $velopackStage "bin/conmanctl.exe")
     Copy-Item -LiteralPath (Join-Path $repo "LICENSE-MIT") -Destination (Join-Path $velopackStage "licenses/LICENSE-MIT")
     Copy-Item -LiteralPath (Join-Path $repo "LICENSE-APACHE") -Destination (Join-Path $velopackStage "licenses/LICENSE-APACHE")
     Copy-Item -LiteralPath (Join-Path $repo "crates/cm-ui/assets/fonts/NOTICE.md") -Destination (Join-Path $velopackStage "licenses/NOTICE.md")
     Copy-Item -LiteralPath (Join-Path $repo "crates/cm-ui/assets/fonts/JetBrainsMono-OFL.txt") -Destination (Join-Path $velopackStage "licenses/JetBrainsMono-OFL.txt")
     Copy-Item -LiteralPath (Join-Path $repo "crates/cm-ui/assets/fonts/SymbolsNerdFont-LICENSE-MIT.txt") -Destination (Join-Path $velopackStage "licenses/SymbolsNerdFont-LICENSE-MIT.txt")
+    Copy-Item -LiteralPath $conptyLicense -Destination (Join-Path $velopackStage "licenses/WindowsConPTY-LICENSE-MIT.txt")
     Invoke-Vpk -Command $vpk -Arguments @(
         "pack", "--packId", "com.marcos0ft.conman", "--packVersion", [string]$metadata.version,
         "--packDir", $velopackStage, "--mainExe", "conman.exe", "--packAuthors", "MarcoS0ft",
@@ -170,11 +196,14 @@ $portableFiles = [ordered]@{
     "conman.exe" = Join-Path $stage "conman.exe"
     "conmanctl.exe" = Join-Path $stage "conmanctl.exe"
     "ghostty-vt.dll" = Join-Path $stage "ghostty-vt.dll"
+    "conpty.dll" = $conptyDll
+    "OpenConsole.exe" = $openConsoleExe
     "licenses/LICENSE-MIT" = Join-Path $repo "LICENSE-MIT"
     "licenses/LICENSE-APACHE" = Join-Path $repo "LICENSE-APACHE"
     "licenses/NOTICE.md" = Join-Path $repo "crates/cm-ui/assets/fonts/NOTICE.md"
     "licenses/JetBrainsMono-OFL.txt" = Join-Path $repo "crates/cm-ui/assets/fonts/JetBrainsMono-OFL.txt"
     "licenses/SymbolsNerdFont-LICENSE-MIT.txt" = Join-Path $repo "crates/cm-ui/assets/fonts/SymbolsNerdFont-LICENSE-MIT.txt"
+    "licenses/WindowsConPTY-LICENSE-MIT.txt" = $conptyLicense
 }
 foreach ($source in $portableFiles.Values) { if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Required portable file not found: $source" } }
 $archive = Join-Path $output "$base.zip"

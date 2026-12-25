@@ -12,9 +12,12 @@ import unittest
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 TOOLCHAIN = REPOSITORY / "packaging/windows/velopack-toolchain.json"
+CONPTY_TOOLCHAIN = REPOSITORY / "packaging/windows/conpty-toolchain.json"
+CONPTY_LICENSE = REPOSITORY / "packaging/windows/WindowsConPTY-LICENSE-MIT.txt"
 BUILD_SCRIPT = REPOSITORY / "scripts/package/windows/build.ps1"
 VALIDATE_SCRIPT = REPOSITORY / "scripts/package/windows/validate.ps1"
 BOOTSTRAP_SCRIPT = REPOSITORY / "scripts/package/windows/bootstrap-velopack.ps1"
+FETCH_CONPTY_SCRIPT = REPOSITORY / "scripts/package/windows/fetch-conpty.ps1"
 ADAPTER = REPOSITORY / "crates/conman/src/windows_velopack.rs"
 VERSION_SCRIPT = REPOSITORY / "scripts/package/windows/version.ps1"
 
@@ -102,7 +105,13 @@ class WindowsPackagingContracts(unittest.TestCase):
     def test_packaging_sources_contain_no_machine_specific_network_details(self) -> None:
         combined = "\n".join(
             path.read_text(encoding="utf-8")
-            for path in (BUILD_SCRIPT, VALIDATE_SCRIPT, BOOTSTRAP_SCRIPT, ADAPTER)
+            for path in (
+                BUILD_SCRIPT,
+                VALIDATE_SCRIPT,
+                BOOTSTRAP_SCRIPT,
+                FETCH_CONPTY_SCRIPT,
+                ADAPTER,
+            )
         )
         self.assertNotIn("10.200.", combined)
         self.assertNotIn("devlocal", combined.lower())
@@ -165,8 +174,68 @@ class WindowsPackagingContracts(unittest.TestCase):
             "PATH text, registry type",
             "msiexec.exe",
             "conmanctl.exe",
+            "conpty.dll",
+            "OpenConsole.exe",
+            "WindowsConPTY-LICENSE-MIT.txt",
         ):
             self.assertIn(required, smoke)
+
+    def test_conpty_is_pinned_with_per_arch_hashes_and_mit_license(self) -> None:
+        toolchain = json.loads(CONPTY_TOOLCHAIN.read_text(encoding="utf-8"))
+        self.assertEqual(toolchain["package_id"], "Microsoft.Windows.Console.ConPTY")
+        self.assertRegex(toolchain["version"], r"^[0-9]+\.[0-9]+\.[0-9]+$")
+        self.assertIn(
+            "api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/",
+            toolchain["url"],
+        )
+        self.assertNotIn("latest", toolchain["url"].lower())
+        self.assertNotIn("preview", toolchain["version"].lower())
+        self.assertRegex(toolchain["sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(toolchain["license"], "MIT")
+        self.assertEqual(toolchain["publisher_subject"], "Microsoft Corporation")
+        for arch, machine, runtime in (
+            ("x64", "0x8664", "win-x64"),
+            ("arm64", "0xAA64", "win-arm64"),
+        ):
+            spec = toolchain["architectures"][arch]
+            self.assertEqual(spec["runtime"], runtime)
+            self.assertEqual(spec["pe_machine"], machine)
+            for key in ("conpty_dll", "open_console_exe"):
+                entry = spec[key]
+                self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
+                self.assertGreater(entry["size_bytes"], 0)
+        license_text = CONPTY_LICENSE.read_text(encoding="utf-8")
+        self.assertIn("MIT License", license_text)
+        self.assertIn("Copyright (c) Microsoft Corporation", license_text)
+
+    def test_conpty_sideload_wired_across_fetch_build_and_validate(self) -> None:
+        fetch = FETCH_CONPTY_SCRIPT.read_text(encoding="utf-8")
+        build = BUILD_SCRIPT.read_text(encoding="utf-8")
+        validate = VALIDATE_SCRIPT.read_text(encoding="utf-8")
+        for required in (
+            "conpty-toolchain.json",
+            "Get-AuthenticodeSignature",
+            "SignatureStatus]::Valid",
+            "Get-PeMachine",
+            "ConMan\\conpty-cache",
+            "CONPTY_DLL=",
+            "OPENCONSOLE_EXE=",
+        ):
+            self.assertIn(required, fetch)
+        self.assertIn("fetch-conpty.ps1", build)
+        self.assertIn("conpty-toolchain.json", validate)
+        for required in (
+            "conpty.dll",
+            "OpenConsole.exe",
+            "WindowsConPTY-LICENSE-MIT.txt",
+        ):
+            self.assertIn(required, build)
+            self.assertIn(required, validate)
+        self.assertIn("Assert-PackagedConPtyEntry", validate)
+        self.assertIn("lib/app/conpty.dll", validate)
+        self.assertIn("lib/app/OpenConsole.exe", validate)
+        self.assertIn("lib/app/licenses/WindowsConPTY-LICENSE-MIT.txt", validate)
+        self.assertIn("Get-AuthenticodeSignature", validate)
 
 
 if __name__ == "__main__":
