@@ -138,6 +138,14 @@ $conptyLicense = Join-Path $repo "packaging/windows/WindowsConPTY-LICENSE-MIT.tx
 if (-not (Test-Path -LiteralPath $conptyLicense -PathType Leaf)) {
     throw "Windows ConPTY MIT license file not found: $conptyLicense"
 }
+$conptyNotice = Join-Path $repo "packaging/windows/CONPTY-NOTICE.md"
+if (-not (Test-Path -LiteralPath $conptyNotice -PathType Leaf)) {
+    throw "Windows ConPTY notice file not found: $conptyNotice"
+}
+$fontsNotice = Join-Path $repo "crates/cm-ui/assets/fonts/NOTICE.md"
+if (-not (Test-Path -LiteralPath $fontsNotice -PathType Leaf)) {
+    throw "Bundled font notice file not found: $fontsNotice"
+}
 $metadataChannel = Optional-Property -Object $metadata -Name "channel"
 $channel = if ($metadataChannel) { [string]$metadataChannel } elseif ($metadata.version -match "-dev(?:[.+-]|$)") { "dev" } else { "stable" }
 if ($channel -notin @("stable", "dev")) { throw "Expected release channel stable or dev, got '$channel'" }
@@ -145,84 +153,92 @@ $revision = & git -C $repo rev-list --count HEAD
 if ($LASTEXITCODE -ne 0) { throw "Could not determine the MSI build's Git revision" }
 $msiVersion = Get-ConManMsiVersion -Version ([string]$metadata.version) -Revision $revision
 
-$velopackStage = Join-Path ([IO.Path]::GetTempPath()) ("conman-velopack-stage-" + [guid]::NewGuid().ToString("N"))
-$velopackOutput = Join-Path ([IO.Path]::GetTempPath()) ("conman-velopack-output-" + [guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path (Join-Path $velopackStage "bin"), (Join-Path $velopackStage "licenses"), $velopackOutput | Out-Null
+$composedNotice = Join-Path ([IO.Path]::GetTempPath()) ("conman-windows-notice-" + [guid]::NewGuid().ToString("N") + ".md")
 try {
-    Copy-Item -LiteralPath (Join-Path $stage "conman.exe") -Destination $velopackStage
-    Copy-Item -LiteralPath (Join-Path $stage "ghostty-vt.dll") -Destination $velopackStage
-    Copy-Item -LiteralPath $conptyDll -Destination (Join-Path $velopackStage "conpty.dll")
-    Copy-Item -LiteralPath $openConsoleExe -Destination (Join-Path $velopackStage "OpenConsole.exe")
-    Copy-Item -LiteralPath (Join-Path $stage "conmanctl.exe") -Destination (Join-Path $velopackStage "bin/conmanctl.exe")
-    Copy-Item -LiteralPath (Join-Path $repo "LICENSE-MIT") -Destination (Join-Path $velopackStage "licenses/LICENSE-MIT")
-    Copy-Item -LiteralPath (Join-Path $repo "LICENSE-APACHE") -Destination (Join-Path $velopackStage "licenses/LICENSE-APACHE")
-    Copy-Item -LiteralPath (Join-Path $repo "crates/cm-ui/assets/fonts/NOTICE.md") -Destination (Join-Path $velopackStage "licenses/NOTICE.md")
-    Copy-Item -LiteralPath (Join-Path $repo "crates/cm-ui/assets/fonts/JetBrainsMono-OFL.txt") -Destination (Join-Path $velopackStage "licenses/JetBrainsMono-OFL.txt")
-    Copy-Item -LiteralPath (Join-Path $repo "crates/cm-ui/assets/fonts/SymbolsNerdFont-LICENSE-MIT.txt") -Destination (Join-Path $velopackStage "licenses/SymbolsNerdFont-LICENSE-MIT.txt")
-    Copy-Item -LiteralPath $conptyLicense -Destination (Join-Path $velopackStage "licenses/WindowsConPTY-LICENSE-MIT.txt")
-    Invoke-Vpk -Command $vpk -Arguments @(
-        "pack", "--packId", "com.marcos0ft.conman", "--packVersion", [string]$metadata.version,
-        "--packDir", $velopackStage, "--mainExe", "conman.exe", "--packAuthors", "MarcoS0ft",
-        "--packTitle", "Connection Manager", "--icon", (Join-Path $repo "resources/ConMan.ico"),
-        "--shortcuts", "StartMenuRoot", "--channel", $channel, "--runtime", $runtime,
-        "--delta", "None", "--msi", "true", "--msiVersion", $msiVersion, "--instLocation", "Either",
-        "--outputDir", $velopackOutput, "--yes", "true", "--skip-updates", "true"
-    )
-    $fullPackages = @(Get-ChildItem -LiteralPath $velopackOutput -Filter "*.nupkg" -File | Where-Object { $_.Name -match "-full\.nupkg$" })
-    $setups = @(Get-ChildItem -LiteralPath $velopackOutput -Filter "*.exe" -File | Where-Object { $_.Name -match "(?i)setup" })
-    $msis = @(Get-ChildItem -LiteralPath $velopackOutput -Filter "*.msi" -File)
-    if ($fullPackages.Count -ne 1 -or $setups.Count -ne 1 -or $msis.Count -ne 1) {
-        throw "Velopack produced unexpected artifacts (full=$($fullPackages.Count), setup=$($setups.Count), msi=$($msis.Count))"
-    }
-    $velopackBase = "conman-$($metadata.sanitized_version)-$platform"
-    $full = Join-Path $output "$velopackBase-$channel-full.nupkg"
-    $setup = Join-Path $output "$velopackBase-$channel-setup.exe"
-    $msi = Join-Path $output "$velopackBase-$channel.msi"
-    foreach ($destination in @($full, $setup, $msi)) { if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Force } }
-    Move-Item -LiteralPath $fullPackages[0].FullName -Destination $full
-    Move-Item -LiteralPath $setups[0].FullName -Destination $setup
-    Move-Item -LiteralPath $msis[0].FullName -Destination $msi
-    foreach ($artifact in @($full, $setup, $msi)) {
-        $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
-        Set-Content -LiteralPath "$artifact.sha256" -Encoding utf8 -NoNewline -Value "$hash  $(Split-Path $artifact -Leaf)`n"
-    }
-} finally {
-    if (Test-Path -LiteralPath $velopackStage) { Remove-Item -LiteralPath $velopackStage -Recurse -Force }
-    if (Test-Path -LiteralPath $velopackOutput) { Remove-Item -LiteralPath $velopackOutput -Recurse -Force }
-}
+    $noticeContent = (Get-Content -LiteralPath $fontsNotice -Raw).TrimEnd() + "`n`n" + (Get-Content -LiteralPath $conptyNotice -Raw).TrimStart()
+    [IO.File]::WriteAllText($composedNotice, $noticeContent, [System.Text.UTF8Encoding]::new($false))
 
-$base = "conman-$($metadata.sanitized_version)-$platform"
-$portableFiles = [ordered]@{
-    "conman.exe" = Join-Path $stage "conman.exe"
-    "conmanctl.exe" = Join-Path $stage "conmanctl.exe"
-    "ghostty-vt.dll" = Join-Path $stage "ghostty-vt.dll"
-    "conpty.dll" = $conptyDll
-    "OpenConsole.exe" = $openConsoleExe
-    "licenses/LICENSE-MIT" = Join-Path $repo "LICENSE-MIT"
-    "licenses/LICENSE-APACHE" = Join-Path $repo "LICENSE-APACHE"
-    "licenses/NOTICE.md" = Join-Path $repo "crates/cm-ui/assets/fonts/NOTICE.md"
-    "licenses/JetBrainsMono-OFL.txt" = Join-Path $repo "crates/cm-ui/assets/fonts/JetBrainsMono-OFL.txt"
-    "licenses/SymbolsNerdFont-LICENSE-MIT.txt" = Join-Path $repo "crates/cm-ui/assets/fonts/SymbolsNerdFont-LICENSE-MIT.txt"
-    "licenses/WindowsConPTY-LICENSE-MIT.txt" = $conptyLicense
-}
-foreach ($source in $portableFiles.Values) { if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Required portable file not found: $source" } }
-$archive = Join-Path $output "$base.zip"
-if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$stream = [System.IO.File]::Open($archive, [System.IO.FileMode]::CreateNew)
-$zip = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create)
-try {
-    foreach ($relative in @($portableFiles.Keys | Sort-Object)) {
-        $source = $portableFiles[$relative]
-        $entry = $zip.CreateEntry("$base/$relative", [System.IO.Compression.CompressionLevel]::Optimal)
-        $entry.LastWriteTime = (Get-Item -LiteralPath $source).LastWriteTime
-        $sourceStream = [System.IO.File]::OpenRead($source)
-        $entryStream = $entry.Open()
-        try { $sourceStream.CopyTo($entryStream) } finally { $entryStream.Dispose(); $sourceStream.Dispose() }
+    $velopackStage = Join-Path ([IO.Path]::GetTempPath()) ("conman-velopack-stage-" + [guid]::NewGuid().ToString("N"))
+    $velopackOutput = Join-Path ([IO.Path]::GetTempPath()) ("conman-velopack-output-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path (Join-Path $velopackStage "bin"), (Join-Path $velopackStage "licenses"), $velopackOutput | Out-Null
+    try {
+        Copy-Item -LiteralPath (Join-Path $stage "conman.exe") -Destination $velopackStage
+        Copy-Item -LiteralPath (Join-Path $stage "ghostty-vt.dll") -Destination $velopackStage
+        Copy-Item -LiteralPath $conptyDll -Destination (Join-Path $velopackStage "conpty.dll")
+        Copy-Item -LiteralPath $openConsoleExe -Destination (Join-Path $velopackStage "OpenConsole.exe")
+        Copy-Item -LiteralPath (Join-Path $stage "conmanctl.exe") -Destination (Join-Path $velopackStage "bin/conmanctl.exe")
+        Copy-Item -LiteralPath (Join-Path $repo "LICENSE-MIT") -Destination (Join-Path $velopackStage "licenses/LICENSE-MIT")
+        Copy-Item -LiteralPath (Join-Path $repo "LICENSE-APACHE") -Destination (Join-Path $velopackStage "licenses/LICENSE-APACHE")
+        Copy-Item -LiteralPath $composedNotice -Destination (Join-Path $velopackStage "licenses/NOTICE.md")
+        Copy-Item -LiteralPath (Join-Path $repo "crates/cm-ui/assets/fonts/JetBrainsMono-OFL.txt") -Destination (Join-Path $velopackStage "licenses/JetBrainsMono-OFL.txt")
+        Copy-Item -LiteralPath (Join-Path $repo "crates/cm-ui/assets/fonts/SymbolsNerdFont-LICENSE-MIT.txt") -Destination (Join-Path $velopackStage "licenses/SymbolsNerdFont-LICENSE-MIT.txt")
+        Copy-Item -LiteralPath $conptyLicense -Destination (Join-Path $velopackStage "licenses/WindowsConPTY-LICENSE-MIT.txt")
+        Invoke-Vpk -Command $vpk -Arguments @(
+            "pack", "--packId", "com.marcos0ft.conman", "--packVersion", [string]$metadata.version,
+            "--packDir", $velopackStage, "--mainExe", "conman.exe", "--packAuthors", "MarcoS0ft",
+            "--packTitle", "Connection Manager", "--icon", (Join-Path $repo "resources/ConMan.ico"),
+            "--shortcuts", "StartMenuRoot", "--channel", $channel, "--runtime", $runtime,
+            "--delta", "None", "--msi", "true", "--msiVersion", $msiVersion, "--instLocation", "Either",
+            "--outputDir", $velopackOutput, "--yes", "true", "--skip-updates", "true"
+        )
+        $fullPackages = @(Get-ChildItem -LiteralPath $velopackOutput -Filter "*.nupkg" -File | Where-Object { $_.Name -match "-full\.nupkg$" })
+        $setups = @(Get-ChildItem -LiteralPath $velopackOutput -Filter "*.exe" -File | Where-Object { $_.Name -match "(?i)setup" })
+        $msis = @(Get-ChildItem -LiteralPath $velopackOutput -Filter "*.msi" -File)
+        if ($fullPackages.Count -ne 1 -or $setups.Count -ne 1 -or $msis.Count -ne 1) {
+            throw "Velopack produced unexpected artifacts (full=$($fullPackages.Count), setup=$($setups.Count), msi=$($msis.Count))"
+        }
+        $velopackBase = "conman-$($metadata.sanitized_version)-$platform"
+        $full = Join-Path $output "$velopackBase-$channel-full.nupkg"
+        $setup = Join-Path $output "$velopackBase-$channel-setup.exe"
+        $msi = Join-Path $output "$velopackBase-$channel.msi"
+        foreach ($destination in @($full, $setup, $msi)) { if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Force } }
+        Move-Item -LiteralPath $fullPackages[0].FullName -Destination $full
+        Move-Item -LiteralPath $setups[0].FullName -Destination $setup
+        Move-Item -LiteralPath $msis[0].FullName -Destination $msi
+        foreach ($artifact in @($full, $setup, $msi)) {
+            $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+            Set-Content -LiteralPath "$artifact.sha256" -Encoding utf8 -NoNewline -Value "$hash  $(Split-Path $artifact -Leaf)`n"
+        }
+    } finally {
+        if (Test-Path -LiteralPath $velopackStage) { Remove-Item -LiteralPath $velopackStage -Recurse -Force }
+        if (Test-Path -LiteralPath $velopackOutput) { Remove-Item -LiteralPath $velopackOutput -Recurse -Force }
     }
-} finally { $zip.Dispose(); $stream.Dispose() }
-$archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-Set-Content -LiteralPath "$archive.sha256" -Encoding utf8 -NoNewline -Value "$archiveHash  $(Split-Path $archive -Leaf)`n"
+
+    $base = "conman-$($metadata.sanitized_version)-$platform"
+    $portableFiles = [ordered]@{
+        "conman.exe" = Join-Path $stage "conman.exe"
+        "conmanctl.exe" = Join-Path $stage "conmanctl.exe"
+        "ghostty-vt.dll" = Join-Path $stage "ghostty-vt.dll"
+        "conpty.dll" = $conptyDll
+        "OpenConsole.exe" = $openConsoleExe
+        "licenses/LICENSE-MIT" = Join-Path $repo "LICENSE-MIT"
+        "licenses/LICENSE-APACHE" = Join-Path $repo "LICENSE-APACHE"
+        "licenses/NOTICE.md" = $composedNotice
+        "licenses/JetBrainsMono-OFL.txt" = Join-Path $repo "crates/cm-ui/assets/fonts/JetBrainsMono-OFL.txt"
+        "licenses/SymbolsNerdFont-LICENSE-MIT.txt" = Join-Path $repo "crates/cm-ui/assets/fonts/SymbolsNerdFont-LICENSE-MIT.txt"
+        "licenses/WindowsConPTY-LICENSE-MIT.txt" = $conptyLicense
+    }
+    foreach ($source in $portableFiles.Values) { if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Required portable file not found: $source" } }
+    $archive = Join-Path $output "$base.zip"
+    if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $stream = [System.IO.File]::Open($archive, [System.IO.FileMode]::CreateNew)
+    $zip = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($relative in @($portableFiles.Keys | Sort-Object)) {
+            $source = $portableFiles[$relative]
+            $entry = $zip.CreateEntry("$base/$relative", [System.IO.Compression.CompressionLevel]::Optimal)
+            $entry.LastWriteTime = (Get-Item -LiteralPath $source).LastWriteTime
+            $sourceStream = [System.IO.File]::OpenRead($source)
+            $entryStream = $entry.Open()
+            try { $sourceStream.CopyTo($entryStream) } finally { $entryStream.Dispose(); $sourceStream.Dispose() }
+        }
+    } finally { $zip.Dispose(); $stream.Dispose() }
+    $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath "$archive.sha256" -Encoding utf8 -NoNewline -Value "$archiveHash  $(Split-Path $archive -Leaf)`n"
+} finally {
+    if (Test-Path -LiteralPath $composedNotice) { Remove-Item -LiteralPath $composedNotice -Force }
+}
 
 & (Join-Path $PSScriptRoot "validate.ps1") -StageDir $stage -OutputDir $output
 if ($LASTEXITCODE -ne 0) { throw "Windows package validation failed with exit code $LASTEXITCODE" }

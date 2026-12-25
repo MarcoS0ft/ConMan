@@ -7,8 +7,9 @@
     Downloads the exact pinned Microsoft.Windows.Console.ConPTY .nupkg into a
     user cache directory outside the repository, verifies its SHA-256 checksum,
     extracts only conpty.dll and OpenConsole.exe for the requested architecture,
-    verifies both files' SHA-256 checksums and PE machine headers, and verifies
-    their Microsoft Corporation Authenticode signatures on Windows.
+    verifies both files' SHA-256 checksums, PE machine headers, and (on Windows)
+    exact Authenticode leaf DN, SimpleName, and pinned X509Chain root CA
+    thumbprint before atomically moving them into place.
 
 .EXAMPLE
     ./scripts/package/windows/fetch-conpty.ps1 -Arch x64
@@ -39,14 +40,33 @@ $toolchain = Get-Content -LiteralPath $toolchainPath -Raw | ConvertFrom-Json
 
 $ConPtyVersion = [string]$toolchain.version
 $ConPtyUrl = [string]$toolchain.url
+$ConPtyPackage = [string]$toolchain.package
 $ConPtySha256 = ([string]$toolchain.sha256).ToLowerInvariant()
-$ConPtyPublisher = [string]$toolchain.publisher_subject
+$ConPtyPublisherSubject = [string]$toolchain.publisher_subject
+$ConPtyPublisherSimpleName = [string]$toolchain.publisher_simple_name
+$ConPtyRootThumbprint = ([string]$toolchain.publisher_root_thumbprint).ToUpperInvariant()
 
 if ($ConPtyVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or $ConPtyUrl -match '(?i)latest') {
     throw "ConPTY toolchain must pin a stable version and immutable URL"
 }
+$conPtyUri = [uri]$ConPtyUrl
+$expectedPathPrefix = "/v3-flatcontainer/microsoft.windows.console.conpty/$ConPtyVersion/"
+if ($conPtyUri.Scheme -cne "https" -or $conPtyUri.Host -cne "api.nuget.org" -or
+    -not $conPtyUri.AbsolutePath.StartsWith($expectedPathPrefix, [StringComparison]::Ordinal)) {
+    throw "ConPTY toolchain URL must use https://api.nuget.org$expectedPathPrefix, got '$ConPtyUrl'"
+}
+if ([IO.Path]::GetFileName($ConPtyPackage) -cne $ConPtyPackage -or
+    $ConPtyPackage -match '[\\/]' -or $ConPtyPackage -in @(".", "..")) {
+    throw "ConPTY toolchain package must be a basename only, got '$ConPtyPackage'"
+}
 if ($ConPtySha256 -notmatch '^[0-9a-f]{64}$') {
     throw "ConPTY toolchain has an invalid SHA-256 pin: $ConPtySha256"
+}
+if ($ConPtyRootThumbprint -notmatch '^[0-9A-F]{40}$') {
+    throw "ConPTY toolchain has an invalid root CA SHA-1 thumbprint: $ConPtyRootThumbprint"
+}
+if (-not $ConPtyPublisherSubject -or -not $ConPtyPublisherSimpleName) {
+    throw "ConPTY toolchain must pin publisher_subject and publisher_simple_name"
 }
 
 $archKey = switch ($Arch) {
@@ -91,13 +111,56 @@ function Get-PeMachine([string] $Path) {
     }
 }
 
+function Assert-AuthenticodeMicrosoft {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $Label,
+        [Parameter(Mandatory)] [string] $ExpectedSubject,
+        [Parameter(Mandatory)] [string] $ExpectedSimpleName,
+        [Parameter(Mandatory)] [string] $ExpectedRootThumbprint
+    )
+
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+        throw "ConPTY Authenticode signature invalid for ${Label}: status=$($sig.Status) ($($sig.StatusMessage))"
+    }
+    $leaf = $sig.SignerCertificate
+    if ($null -eq $leaf) {
+        throw "ConPTY Authenticode signature missing leaf certificate for $Label"
+    }
+    $actualSimpleName = $leaf.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    if ($actualSimpleName -cne $ExpectedSimpleName) {
+        throw "ConPTY Authenticode SimpleName mismatch for ${Label}: expected '$ExpectedSimpleName', got '$actualSimpleName'"
+    }
+    $actualSubject = [string]$leaf.Subject
+    if ($actualSubject -cne $ExpectedSubject) {
+        throw "ConPTY Authenticode leaf Subject mismatch for ${Label}: expected '$ExpectedSubject', got '$actualSubject'"
+    }
+    $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+    try {
+        if (-not $chain.Build($leaf) -or $chain.ChainElements.Count -lt 1) {
+            throw "ConPTY Authenticode X509Chain build failed for $Label"
+        }
+        $rootCert = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
+        $actualRootThumbprint = ([string]$rootCert.Thumbprint).ToUpperInvariant()
+        if ($actualRootThumbprint -cne $ExpectedRootThumbprint.ToUpperInvariant()) {
+            throw "ConPTY Authenticode root CA thumbprint mismatch for ${Label}: expected '$ExpectedRootThumbprint', got '$actualRootThumbprint'"
+        }
+    } finally {
+        $chain.Dispose()
+    }
+}
+
 function Assert-ConPtyBinary {
     param(
         [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $ExpectedName,
         [Parameter(Mandatory)] [string] $ExpectedSha256,
         [Parameter(Mandatory)] [long] $ExpectedSize,
         [Parameter(Mandatory)] [uint16] $ExpectedPeMachine,
-        [Parameter(Mandatory)] [string] $ExpectedPublisher,
+        [Parameter(Mandatory)] [string] $ExpectedSubject,
+        [Parameter(Mandatory)] [string] $ExpectedSimpleName,
+        [Parameter(Mandatory)] [string] $ExpectedRootThumbprint,
         [Parameter(Mandatory)] [bool] $VerifyAuthenticode
     )
 
@@ -106,42 +169,47 @@ function Assert-ConPtyBinary {
     }
     $item = Get-Item -LiteralPath $Path
     if ($item.Length -ne $ExpectedSize) {
-        throw "ConPTY binary size mismatch for $($item.Name): expected $ExpectedSize bytes, got $($item.Length)"
+        throw "ConPTY binary size mismatch for ${ExpectedName}: expected $ExpectedSize bytes, got $($item.Length)"
     }
     $actualSha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualSha256 -ne $ExpectedSha256.ToLowerInvariant()) {
-        throw "ConPTY binary SHA-256 mismatch for $($item.Name): expected $ExpectedSha256, got $actualSha256"
+        throw "ConPTY binary SHA-256 mismatch for ${ExpectedName}: expected $ExpectedSha256, got $actualSha256"
     }
     $actualMachine = Get-PeMachine -Path $Path
     if ($actualMachine -ne $ExpectedPeMachine) {
-        throw ("ConPTY binary PE machine mismatch for $($item.Name): expected 0x{0:X4}, got 0x{1:X4}" -f $ExpectedPeMachine, $actualMachine)
+        throw ("ConPTY binary PE machine mismatch for ${ExpectedName}: expected 0x{0:X4}, got 0x{1:X4}" -f $ExpectedPeMachine, $actualMachine)
     }
     if ($VerifyAuthenticode) {
-        $sig = Get-AuthenticodeSignature -LiteralPath $Path
-        if ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
-            throw "ConPTY Authenticode signature invalid for $($item.Name): status=$($sig.Status) ($($sig.StatusMessage))"
-        }
-        $subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { "" }
-        if ($subject -notlike "*$ExpectedPublisher*") {
-            throw "ConPTY Authenticode signer mismatch for $($item.Name): expected subject containing '$ExpectedPublisher', got '$subject'"
-        }
+        Assert-AuthenticodeMicrosoft -Path $Path -Label $ExpectedName -ExpectedSubject $ExpectedSubject -ExpectedSimpleName $ExpectedSimpleName -ExpectedRootThumbprint $ExpectedRootThumbprint
     }
 }
 
-$package = if ($PackagePath) { [IO.Path]::GetFullPath($PackagePath) } else { Join-Path $cache ([string]$toolchain.package) }
+$package = if ($PackagePath) { [IO.Path]::GetFullPath($PackagePath) } else { Join-Path $cache $ConPtyPackage }
 if (-not (Test-Path -LiteralPath $package -PathType Leaf)) {
     if ($PackagePath) {
         throw "Specified ConPTY package not found: $package"
     }
-    $partial = "$package.partial"
-    if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
-    Invoke-WebRequest -UseBasicParsing -Uri $ConPtyUrl -OutFile $partial
-    $partialHash = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($partialHash -ne $ConPtySha256) {
-        Remove-Item -LiteralPath $partial -Force
-        throw "Microsoft.Windows.Console.ConPTY $ConPtyVersion SHA-256 mismatch: expected $ConPtySha256, got $partialHash"
+    [System.Net.ServicePointManager]::SecurityProtocol =
+        [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+    $partial = "$package.$PID.$([guid]::NewGuid().ToString('N')).partial"
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $ConPtyUrl -OutFile $partial
+        $partialHash = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($partialHash -ne $ConPtySha256) {
+            throw "Microsoft.Windows.Console.ConPTY $ConPtyVersion SHA-256 mismatch: expected $ConPtySha256, got $partialHash"
+        }
+        try {
+            Move-Item -LiteralPath $partial -Destination $package -Force
+        } catch {
+            if (-not (Test-Path -LiteralPath $package -PathType Leaf)) { throw }
+            $racedHash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($racedHash -ne $ConPtySha256) { throw }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $partial) {
+            Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+        }
     }
-    Move-Item -LiteralPath $partial -Destination $package
 }
 $packageHash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($packageHash -ne $ConPtySha256) {
@@ -155,14 +223,22 @@ $openConsolePath = Join-Path $extractDir "OpenConsole.exe"
 $dllSpec = $archSpec.conpty_dll
 $exeSpec = $archSpec.open_console_exe
 
-$needsExtract = $true
-if ((Test-Path -LiteralPath $dllPath -PathType Leaf) -and (Test-Path -LiteralPath $openConsolePath -PathType Leaf)) {
+$pairs = @(
+    @{ Name = "conpty.dll"; Entry = [string]$dllSpec.entry; Dest = $dllPath; Spec = $dllSpec },
+    @{ Name = "OpenConsole.exe"; Entry = [string]$exeSpec.entry; Dest = $openConsolePath; Spec = $exeSpec }
+)
+
+$needsExtract = $false
+foreach ($pair in $pairs) {
+    if (-not (Test-Path -LiteralPath $pair.Dest -PathType Leaf)) {
+        $needsExtract = $true
+        break
+    }
     try {
-        Assert-ConPtyBinary -Path $dllPath -ExpectedSha256 ([string]$dllSpec.sha256) -ExpectedSize ([long]$dllSpec.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $ConPtyPublisher -VerifyAuthenticode $isWindowsHost
-        Assert-ConPtyBinary -Path $openConsolePath -ExpectedSha256 ([string]$exeSpec.sha256) -ExpectedSize ([long]$exeSpec.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $ConPtyPublisher -VerifyAuthenticode $isWindowsHost
-        $needsExtract = $false
+        Assert-ConPtyBinary -Path $pair.Dest -ExpectedName $pair.Name -ExpectedSha256 ([string]$pair.Spec.sha256) -ExpectedSize ([long]$pair.Spec.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedSubject $ConPtyPublisherSubject -ExpectedSimpleName $ConPtyPublisherSimpleName -ExpectedRootThumbprint $ConPtyRootThumbprint -VerifyAuthenticode $isWindowsHost
     } catch {
         $needsExtract = $true
+        break
     }
 }
 
@@ -171,24 +247,30 @@ if ($needsExtract) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::OpenRead($package)
     try {
-        foreach ($pair in @(
-            @{ Entry = [string]$dllSpec.entry; Dest = $dllPath },
-            @{ Entry = [string]$exeSpec.entry; Dest = $openConsolePath }
-        )) {
+        foreach ($pair in $pairs) {
             $entry = $zip.GetEntry($pair.Entry)
             if ($null -eq $entry) {
                 throw "ConPTY package is missing expected entry: $($pair.Entry)"
             }
-            $tmp = "$($pair.Dest).partial"
-            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmp, $true)
-            Move-Item -LiteralPath $tmp -Destination $pair.Dest -Force
+            $tmp = "$($pair.Dest).$PID.$([guid]::NewGuid().ToString('N')).partial"
+            try {
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmp, $true)
+                Assert-ConPtyBinary -Path $tmp -ExpectedName $pair.Name -ExpectedSha256 ([string]$pair.Spec.sha256) -ExpectedSize ([long]$pair.Spec.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedSubject $ConPtyPublisherSubject -ExpectedSimpleName $ConPtyPublisherSimpleName -ExpectedRootThumbprint $ConPtyRootThumbprint -VerifyAuthenticode $isWindowsHost
+                try {
+                    Move-Item -LiteralPath $tmp -Destination $pair.Dest -Force
+                } catch {
+                    if (-not (Test-Path -LiteralPath $pair.Dest -PathType Leaf)) { throw }
+                    Assert-ConPtyBinary -Path $pair.Dest -ExpectedName $pair.Name -ExpectedSha256 ([string]$pair.Spec.sha256) -ExpectedSize ([long]$pair.Spec.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedSubject $ConPtyPublisherSubject -ExpectedSimpleName $ConPtyPublisherSimpleName -ExpectedRootThumbprint $ConPtyRootThumbprint -VerifyAuthenticode $isWindowsHost
+                }
+            } finally {
+                if (Test-Path -LiteralPath $tmp) {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
     } finally {
         $zip.Dispose()
     }
-    Assert-ConPtyBinary -Path $dllPath -ExpectedSha256 ([string]$dllSpec.sha256) -ExpectedSize ([long]$dllSpec.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $ConPtyPublisher -VerifyAuthenticode $isWindowsHost
-    Assert-ConPtyBinary -Path $openConsolePath -ExpectedSha256 ([string]$exeSpec.sha256) -ExpectedSize ([long]$exeSpec.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $ConPtyPublisher -VerifyAuthenticode $isWindowsHost
 }
 
 if ($OutputDir) {

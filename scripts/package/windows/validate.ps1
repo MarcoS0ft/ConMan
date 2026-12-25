@@ -47,7 +47,9 @@ $expectedMachine = if ($runtime -eq "win-x64") { 0x8664 } elseif ($runtime -eq "
 $conptyArch = if ($runtime -eq "win-x64") { "x64" } else { "arm64" }
 $conptyToolchain = Get-Content -LiteralPath (Join-Path $repo "packaging/windows/conpty-toolchain.json") -Raw | ConvertFrom-Json
 $conptySpec = $conptyToolchain.architectures.PSObject.Properties[$conptyArch].Value
-$conptyPublisher = [string]$conptyToolchain.publisher_subject
+$conptyPublisherSubject = [string]$conptyToolchain.publisher_subject
+$conptyPublisherSimpleName = [string]$conptyToolchain.publisher_simple_name
+$conptyRootThumbprint = ([string]$conptyToolchain.publisher_root_thumbprint).ToUpperInvariant()
 $isWindowsHost = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
     [System.Runtime.InteropServices.OSPlatform]::Windows
 )
@@ -65,7 +67,9 @@ function Assert-PackagedConPtyEntry {
         [Parameter(Mandatory)] [string] $ExpectedSha256,
         [Parameter(Mandatory)] [long] $ExpectedSize,
         [Parameter(Mandatory)] [uint16] $ExpectedPeMachine,
-        [Parameter(Mandatory)] [string] $ExpectedPublisher,
+        [Parameter(Mandatory)] [string] $ExpectedSubject,
+        [Parameter(Mandatory)] [string] $ExpectedSimpleName,
+        [Parameter(Mandatory)] [string] $ExpectedRootThumbprint,
         [Parameter(Mandatory)] [string] $Context
     )
     $entry = $ZipArchive.GetEntry($EntryName)
@@ -89,13 +93,51 @@ function Assert-PackagedConPtyEntry {
             if ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
                 throw "$Context $EntryName Authenticode signature invalid: $($sig.Status)"
             }
-            $subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { "" }
-            if ($subject -notlike "*$ExpectedPublisher*") {
-                throw "$Context $EntryName Authenticode signer mismatch: $subject"
+            $leaf = $sig.SignerCertificate
+            if ($null -eq $leaf) {
+                throw "$Context $EntryName Authenticode signature missing leaf certificate"
+            }
+            $actualSimpleName = $leaf.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+            if ($actualSimpleName -cne $ExpectedSimpleName) {
+                throw "$Context $EntryName Authenticode SimpleName mismatch: expected '$ExpectedSimpleName', got '$actualSimpleName'"
+            }
+            $actualSubject = [string]$leaf.Subject
+            if ($actualSubject -cne $ExpectedSubject) {
+                throw "$Context $EntryName Authenticode leaf Subject mismatch: expected '$ExpectedSubject', got '$actualSubject'"
+            }
+            $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+            try {
+                if (-not $chain.Build($leaf) -or $chain.ChainElements.Count -lt 1) {
+                    throw "$Context $EntryName Authenticode X509Chain build failed"
+                }
+                $rootCert = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
+                $actualRootThumbprint = ([string]$rootCert.Thumbprint).ToUpperInvariant()
+                if ($actualRootThumbprint -cne $ExpectedRootThumbprint.ToUpperInvariant()) {
+                    throw "$Context $EntryName Authenticode root CA thumbprint mismatch: expected '$ExpectedRootThumbprint', got '$actualRootThumbprint'"
+                }
+            } finally {
+                $chain.Dispose()
             }
         }
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    }
+}
+
+function Assert-PackagedNoticeContainsConPty {
+    param(
+        [Parameter(Mandatory)] $ZipArchive,
+        [Parameter(Mandatory)] [string] $EntryName,
+        [Parameter(Mandatory)] [string] $Context
+    )
+    $entry = $ZipArchive.GetEntry($EntryName)
+    if ($null -eq $entry) { throw "$Context missing $EntryName" }
+    $reader = New-Object IO.StreamReader($entry.Open())
+    try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    foreach ($marker in @("Microsoft.Windows.Console.ConPTY", "WindowsConPTY-LICENSE-MIT.txt")) {
+        if ($text -notlike "*$marker*") {
+            throw "$Context $EntryName is missing ConPTY attribution marker '$marker'"
+        }
     }
 }
 
@@ -165,8 +207,9 @@ try {
     )
     $difference = Compare-Object -ReferenceObject $zipExpected -DifferenceObject $members
     if ($difference) { throw "Portable ZIP contents differ from the required runtime set: $($difference | Out-String)" }
-    Assert-PackagedConPtyEntry -ZipArchive $archive -EntryName "$base/conpty.dll" -ExpectedSha256 ([string]$conptySpec.conpty_dll.sha256) -ExpectedSize ([long]$conptySpec.conpty_dll.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $conptyPublisher -Context "Portable ZIP"
-    Assert-PackagedConPtyEntry -ZipArchive $archive -EntryName "$base/OpenConsole.exe" -ExpectedSha256 ([string]$conptySpec.open_console_exe.sha256) -ExpectedSize ([long]$conptySpec.open_console_exe.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $conptyPublisher -Context "Portable ZIP"
+    Assert-PackagedConPtyEntry -ZipArchive $archive -EntryName "$base/conpty.dll" -ExpectedSha256 ([string]$conptySpec.conpty_dll.sha256) -ExpectedSize ([long]$conptySpec.conpty_dll.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedSubject $conptyPublisherSubject -ExpectedSimpleName $conptyPublisherSimpleName -ExpectedRootThumbprint $conptyRootThumbprint -Context "Portable ZIP"
+    Assert-PackagedConPtyEntry -ZipArchive $archive -EntryName "$base/OpenConsole.exe" -ExpectedSha256 ([string]$conptySpec.open_console_exe.sha256) -ExpectedSize ([long]$conptySpec.open_console_exe.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedSubject $conptyPublisherSubject -ExpectedSimpleName $conptyPublisherSimpleName -ExpectedRootThumbprint $conptyRootThumbprint -Context "Portable ZIP"
+    Assert-PackagedNoticeContainsConPty -ZipArchive $archive -EntryName "$base/licenses/NOTICE.md" -Context "Portable ZIP"
 } finally { $archive.Dispose() }
 
 # Inspect the nupkg payload itself. This protects the package lineage from an
@@ -187,8 +230,9 @@ try {
     foreach ($required in $requiredPayload) {
         if ($required -notin $payload) { throw "Velopack package payload missing $required" }
     }
-    Assert-PackagedConPtyEntry -ZipArchive $nupkg -EntryName "lib/app/conpty.dll" -ExpectedSha256 ([string]$conptySpec.conpty_dll.sha256) -ExpectedSize ([long]$conptySpec.conpty_dll.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $conptyPublisher -Context "Velopack package"
-    Assert-PackagedConPtyEntry -ZipArchive $nupkg -EntryName "lib/app/OpenConsole.exe" -ExpectedSha256 ([string]$conptySpec.open_console_exe.sha256) -ExpectedSize ([long]$conptySpec.open_console_exe.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedPublisher $conptyPublisher -Context "Velopack package"
+    Assert-PackagedConPtyEntry -ZipArchive $nupkg -EntryName "lib/app/conpty.dll" -ExpectedSha256 ([string]$conptySpec.conpty_dll.sha256) -ExpectedSize ([long]$conptySpec.conpty_dll.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedSubject $conptyPublisherSubject -ExpectedSimpleName $conptyPublisherSimpleName -ExpectedRootThumbprint $conptyRootThumbprint -Context "Velopack package"
+    Assert-PackagedConPtyEntry -ZipArchive $nupkg -EntryName "lib/app/OpenConsole.exe" -ExpectedSha256 ([string]$conptySpec.open_console_exe.sha256) -ExpectedSize ([long]$conptySpec.open_console_exe.size_bytes) -ExpectedPeMachine $expectedMachine -ExpectedSubject $conptyPublisherSubject -ExpectedSimpleName $conptyPublisherSimpleName -ExpectedRootThumbprint $conptyRootThumbprint -Context "Velopack package"
+    Assert-PackagedNoticeContainsConPty -ZipArchive $nupkg -EntryName "lib/app/licenses/NOTICE.md" -Context "Velopack package"
     # These are the only files vpk 1.2.0 is allowed to add around the exact
     # application payload. In particular, config/database/credential/cache
     # files must never become versioned package content by accident.

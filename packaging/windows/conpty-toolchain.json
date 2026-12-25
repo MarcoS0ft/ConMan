@@ -9,7 +9,9 @@
   "license_file": "packaging/windows/WindowsConPTY-LICENSE-MIT.txt",
   "license_url": "https://licenses.nuget.org/MIT",
   "project_url": "https://github.com/microsoft/terminal",
-  "publisher_subject": "Microsoft Corporation",
+  "publisher_subject": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+  "publisher_simple_name": "Microsoft Corporation",
+  "publisher_root_thumbprint": "8F43288AD272F3103B6FB1428485EA3014C0BCFE",
   "architectures": {
     "x64": {
       "runtime": "win-x64",

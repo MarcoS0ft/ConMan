@@ -184,15 +184,24 @@ class WindowsPackagingContracts(unittest.TestCase):
         toolchain = json.loads(CONPTY_TOOLCHAIN.read_text(encoding="utf-8"))
         self.assertEqual(toolchain["package_id"], "Microsoft.Windows.Console.ConPTY")
         self.assertRegex(toolchain["version"], r"^[0-9]+\.[0-9]+\.[0-9]+$")
-        self.assertIn(
-            "api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/",
-            toolchain["url"],
+        self.assertTrue(
+            toolchain["url"].startswith(
+                "https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/"
+            )
         )
         self.assertNotIn("latest", toolchain["url"].lower())
         self.assertNotIn("preview", toolchain["version"].lower())
         self.assertRegex(toolchain["sha256"], r"^[0-9a-f]{64}$")
         self.assertEqual(toolchain["license"], "MIT")
-        self.assertEqual(toolchain["publisher_subject"], "Microsoft Corporation")
+        self.assertEqual(toolchain["publisher_simple_name"], "Microsoft Corporation")
+        self.assertEqual(
+            toolchain["publisher_subject"],
+            "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+        )
+        self.assertEqual(
+            toolchain["publisher_root_thumbprint"],
+            "8F43288AD272F3103B6FB1428485EA3014C0BCFE",
+        )
         for arch, machine, runtime in (
             ("x64", "0x8664", "win-x64"),
             ("arm64", "0xAA64", "win-arm64"),
@@ -207,6 +216,13 @@ class WindowsPackagingContracts(unittest.TestCase):
         license_text = CONPTY_LICENSE.read_text(encoding="utf-8")
         self.assertIn("MIT License", license_text)
         self.assertIn("Copyright (c) Microsoft Corporation", license_text)
+        notice_text = (REPOSITORY / "packaging/windows/CONPTY-NOTICE.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Microsoft.Windows.Console.ConPTY", notice_text)
+        self.assertIn("1.25.261218001", notice_text)
+        self.assertIn("WindowsConPTY-LICENSE-MIT.txt", notice_text)
+        self.assertIn("8F43288AD272F3103B6FB1428485EA3014C0BCFE", notice_text)
 
     def test_conpty_sideload_wired_across_fetch_build_and_validate(self) -> None:
         fetch = FETCH_CONPTY_SCRIPT.read_text(encoding="utf-8")
@@ -216,13 +232,24 @@ class WindowsPackagingContracts(unittest.TestCase):
             "conpty-toolchain.json",
             "Get-AuthenticodeSignature",
             "SignatureStatus]::Valid",
+            "X509Chain",
+            "SimpleName",
+            "-cne $ExpectedSubject",
+            "-cne $ExpectedSimpleName",
+            "-cne $ExpectedRootThumbprint",
+            "api.nuget.org",
+            "SecurityProtocolType]::Tls12",
+            "GetFileName($ConPtyPackage)",
             "Get-PeMachine",
             "ConMan\\conpty-cache",
             "CONPTY_DLL=",
             "OPENCONSOLE_EXE=",
         ):
             self.assertIn(required, fetch)
+        self.assertNotIn("-notlike \"*$ExpectedPublisher*\"", fetch)
+        self.assertNotIn("-notlike \"*$ExpectedPublisher*\"", validate)
         self.assertIn("fetch-conpty.ps1", build)
+        self.assertIn("CONPTY-NOTICE.md", build)
         self.assertIn("conpty-toolchain.json", validate)
         for required in (
             "conpty.dll",
@@ -232,6 +259,8 @@ class WindowsPackagingContracts(unittest.TestCase):
             self.assertIn(required, build)
             self.assertIn(required, validate)
         self.assertIn("Assert-PackagedConPtyEntry", validate)
+        self.assertIn("Assert-PackagedNoticeContainsConPty", validate)
+        self.assertIn("X509Chain", validate)
         self.assertIn("lib/app/conpty.dll", validate)
         self.assertIn("lib/app/OpenConsole.exe", validate)
         self.assertIn("lib/app/licenses/WindowsConPTY-LICENSE-MIT.txt", validate)
