@@ -27,9 +27,9 @@
 //! release, so the console layer is debug-only).
 //!
 //! Before logging or any Slint initialization, decides the renderer
-//! (`render_backend::resolve`) — honors `SLINT_BACKEND`, then the editable
-//! renderer preference, then machine-local probe state; automatic mode probes
-//! the accelerated (winit+femtovg) renderer in a disposable
+//! (`render_backend::resolve_with_preflight`) — honors `SLINT_BACKEND`, then
+//! the editable renderer preference, then machine-local probe state; automatic
+//! mode probes the accelerated (winit+femtovg) renderer in a disposable
 //! child process and forces the software renderer if it doesn't come up
 //! (e.g. no usable hardware OpenGL), so the app renders instead of crashing.
 //! This must run **before** `logging::init` (see `render_backend`'s module
@@ -216,9 +216,11 @@ fn main() -> ExitCode {
         }
     };
 
-    // Open storage *before* the renderer probe so the machine-local
-    // renderer-backend cache can be consulted. Path preparation and
-    // `SqliteRepository::open` do not add any further background work. The
+    // Open storage *before* the renderer probe so the legacy SQLite
+    // renderer-probe cache can be consulted (read-only fallback for prior
+    // installs; new probed verdicts write only to the machine-local cache
+    // file). Path preparation and `SqliteRepository::open` do not add any
+    // further background work. The
     // only live worker is the deliberately environment-blind single-instance
     // responder; see `render_backend::force_software_backend`'s invariant.
     let db_path = match prepare_app_db_path(startup_paths.database_path.clone()) {
@@ -247,15 +249,30 @@ fn main() -> ExitCode {
     // single-instance responder is audited never to inspect or mutate the
     // environment. See `render_backend::force_software_backend`'s full
     // invariant. Precedence: explicit `SLINT_BACKEND` env > explicit
-    // text-config preference > machine-local probe cache (falling back to
-    // legacy SQLite software-only cache) > fresh 20ms probe.
-    let probe_fingerprint = render_backend::ProbeFingerprint::current();
+    // text-config preference > machine-local probe cache (keyed by build +
+    // primary DXGI adapter ID, falling back to legacy SQLite software-only
+    // cache) > fresh probe (reusing the single DXGI preflight snapshot).
     let renderer_resolve_started = std::time::Instant::now();
-    let local_cached_renderer = render_backend::load_local_cache(&probe_fingerprint);
+    let needs_auto_probe = std::env::var_os("SLINT_BACKEND").is_none()
+        && loaded_settings.settings.renderer_backend == cm_core::RendererBackend::Auto;
+    let preflight = if needs_auto_probe {
+        render_backend::HardwareGpuPreflight::probe()
+    } else {
+        render_backend::HardwareGpuPreflight::Unavailable
+    };
+    let probe_fingerprint = render_backend::ProbeFingerprint::current(preflight.adapter_id());
+    let local_cached_renderer = if needs_auto_probe {
+        render_backend::load_local_cache(&probe_fingerprint)
+    } else {
+        None
+    };
     let cached_renderer =
         render_backend::effective_cached_renderer(local_cached_renderer, db_cached_renderer);
-    let renderer_decision =
-        render_backend::resolve(loaded_settings.settings.renderer_backend, cached_renderer);
+    let renderer_decision = render_backend::resolve_with_preflight(
+        loaded_settings.settings.renderer_backend,
+        cached_renderer,
+        &preflight,
+    );
     let renderer_resolve_elapsed = renderer_resolve_started.elapsed();
 
     // This is the same environment-safe window as the renderer decision above —
@@ -346,6 +363,12 @@ fn main() -> ExitCode {
     let import_repo: Arc<dyn cm_storage::AtomicImportRepository> = repo.clone();
     let app_state: Arc<dyn AppStateRepository> = repo;
 
+    // Persist fresh auto-probe verdicts only in the machine-local cache file
+    // (`renderer-probe-v1.txt`, schema v3 with build + DXGI adapter ID).
+    // `persist_decision` never writes newly probed `Software` verdicts into
+    // portable SQLite `app_state`; it only clears a stale legacy pin after a
+    // successful `CONMAN_RENDER_REPROBE`. Explicit user `Software` preferences
+    // live in `conman.ini` and are unaffected.
     if let Some(new_local) =
         render_backend::persist_local_cache_decision(&renderer_decision, local_cached_renderer)
         && let Err(error) = render_backend::save_local_cache(&probe_fingerprint, new_local)

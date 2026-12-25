@@ -32,7 +32,7 @@
 //! `conman.ini` preference. Either skips the probe entirely, so xvfb/QA
 //! gates (which set `winit-femtovg` / `software`) are unaffected.
 //!
-//! [`resolve`] (which may call `force_software_backend`'s `unsafe
+//! [`resolve_with_preflight`] (which may call `force_software_backend`'s `unsafe
 //! std::env::set_var`) must run **before** `logging::init` - see
 //! `force_software_backend`'s doc comment for why - so the decision is
 //! carried across that call as a [`RendererDecision`] and only logged
@@ -83,12 +83,32 @@ const PROBE_CACHE_FILE_NAME: &str = "renderer-probe-v1.txt";
 
 /// Schema version required in the machine-local renderer probe cache file.
 ///
-/// Bumped from `"1"` to `"2"` when `RendererBackend::Auto` began requiring a
-/// genuine hardware GPU (DXGI hardware-adapter preflight on Windows +
-/// `GL_RENDERER` software-rasterizer rejection in the probe child), so prior
-/// `v1` files that cached `accelerated` under `llvmpipe` automatically
-/// re-evaluate once.
-const PROBE_CACHE_SCHEMA: &str = "2";
+/// - Bumped from `"1"` to `"2"` when `RendererBackend::Auto` began requiring a
+///   genuine hardware GPU (DXGI hardware-adapter preflight on Windows +
+///   `GL_RENDERER` software-rasterizer rejection in the probe child), so prior
+///   `v1` files that cached `accelerated` under `llvmpipe` automatically
+///   re-evaluate once.
+/// - Bumped from `"2"` to `"3"` to include the primary DXGI adapter
+///   `vendor_id:device_id` in [`ProbeFingerprint`], so a host that temporarily
+///   ran under `Microsoft Basic Render Driver` (`0x1414`) or RDP automatically
+///   invalidates its cached `software` verdict once a real GPU appears.
+const PROBE_CACHE_SCHEMA: &str = "3";
+
+/// Deterministic `dxgi_adapter` fingerprint value on non-Windows targets and
+/// when DXGI cannot be loaded or queried on Windows.
+const UNAVAILABLE_DXGI_ADAPTER: &str = "n/a";
+
+/// Deterministic `dxgi_adapter` fingerprint value on Windows when DXGI
+/// enumerates cleanly and reports zero adapters.
+#[cfg(target_os = "windows")]
+const NO_DXGI_ADAPTER: &str = "none";
+
+/// Formats a DXGI adapter identity as `0x<vendor_id>:0x<device_id>` using
+/// lowercase 4-hex-digit PCI IDs (for example `"0x1414:0x008c"`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn format_dxgi_adapter_id(vendor_id: u32, device_id: u32) -> String {
+    format!("0x{vendor_id:04x}:0x{device_id:04x}")
+}
 
 /// PCI vendor ID assigned to Microsoft's software render adapters (for
 /// example, `Microsoft Basic Render Driver` / WARP: `0x1414:0x008c`).
@@ -165,19 +185,52 @@ fn query_gl_renderer(get_proc_address: &dyn Fn(&CStr) -> *const c_void) -> Optio
     }
 }
 
-/// Outcome of the Windows in-process DXGI hardware-adapter preflight.
-#[cfg(target_os = "windows")]
-enum HardwareGpuPreflight {
+/// Outcome of the optional in-process hardware-GPU preflight.
+///
+/// On Windows this enumerates DXGI adapters once via `dxgi.dll` so both the
+/// machine-local cache fingerprint (`dxgi_adapter`) and the `SoftwareOnly`
+/// fast-path share a single `CreateDXGIFactory1` call. On non-Windows targets
+/// it is a zero-cost [`Self::Unavailable`] placeholder (`"n/a"`).
+pub(crate) enum HardwareGpuPreflight {
     /// At least one non-software hardware DXGI adapter is present; proceed to
-    /// the OpenGL subprocess probe.
-    HardwarePresent,
+    /// the OpenGL subprocess probe when the cache misses.
+    #[cfg(target_os = "windows")]
+    HardwarePresent { adapter_id: String },
     /// DXGI enumerated adapters cleanly and found zero hardware GPUs; skip the
     /// probe subprocess and force the software backend immediately.
-    SoftwareOnly(String),
-    /// DXGI could not be loaded or returned an unexpected error (e.g. Wine or
-    /// a stripped OS); fail open to the subprocess probe rather than falsely
-    /// downgrading.
+    #[cfg(target_os = "windows")]
+    SoftwareOnly { reason: String, adapter_id: String },
+    /// No DXGI preflight ran (non-Windows target) or DXGI could not be loaded
+    /// or returned an unexpected error (e.g. Wine or a stripped OS); fail open
+    /// to the subprocess probe rather than falsely downgrading.
     Unavailable,
+}
+
+impl HardwareGpuPreflight {
+    /// Runs the platform hardware-GPU preflight once.
+    pub(crate) fn probe() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            windows_dxgi::preflight_hardware_gpu()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self::Unavailable
+        }
+    }
+
+    /// Returns the primary adapter fingerprint value (`"0xVVVV:0xDDDD"` on
+    /// Windows when enumerated, `"none"` when DXGI returned zero adapters, or
+    /// `"n/a"` on non-Windows / when DXGI is unavailable).
+    pub(crate) fn adapter_id(&self) -> &str {
+        match self {
+            #[cfg(target_os = "windows")]
+            Self::HardwarePresent { adapter_id } | Self::SoftwareOnly { adapter_id, .. } => {
+                adapter_id.as_str()
+            }
+            Self::Unavailable => UNAVAILABLE_DXGI_ADAPTER,
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -190,7 +243,9 @@ mod windows_dxgi {
     };
     use windows_sys::core::{BOOL, GUID, HRESULT, IUnknown_Vtbl};
 
-    use super::{HardwareGpuPreflight, is_hardware_dxgi_adapter};
+    use super::{
+        HardwareGpuPreflight, NO_DXGI_ADAPTER, format_dxgi_adapter_id, is_hardware_dxgi_adapter,
+    };
 
     /// Upper bound on DXGI adapter enumeration so a misbehaving driver cannot
     /// spin forever during startup.
@@ -381,6 +436,7 @@ mod windows_dxgi {
         }
         let factory = ComPtr(factory_ptr);
 
+        let mut first_adapter_id: Option<String> = None;
         let mut software_adapters: Vec<String> = Vec::new();
         for index in 0..MAX_DXGI_ADAPTERS {
             let mut adapter_ptr: *mut c_void = std::ptr::null_mut();
@@ -420,26 +476,36 @@ mod windows_dxgi {
                 return HardwareGpuPreflight::Unavailable;
             }
 
+            let adapter_id = format_dxgi_adapter_id(desc.vendor_id, desc.device_id);
             if is_hardware_dxgi_adapter(desc.vendor_id, desc.flags) {
-                return HardwareGpuPreflight::HardwarePresent;
+                return HardwareGpuPreflight::HardwarePresent { adapter_id };
+            }
+            if first_adapter_id.is_none() {
+                first_adapter_id = Some(adapter_id);
             }
 
             let name = decode_utf16_nul(&desc.description);
             software_adapters.push(format!(
-                "{name} (vendor=0x{:04x}, flags=0x{:x})",
-                desc.vendor_id, desc.flags
+                "{name} (vendor=0x{:04x}, device=0x{:04x}, flags=0x{:x})",
+                desc.vendor_id, desc.device_id, desc.flags
             ));
         }
 
-        let detail = if software_adapters.is_empty() {
-            "DXGI preflight found no graphics adapters".to_owned()
+        let (reason, adapter_id) = if software_adapters.is_empty() {
+            (
+                "DXGI preflight found no graphics adapters".to_owned(),
+                NO_DXGI_ADAPTER.to_owned(),
+            )
         } else {
-            format!(
-                "DXGI preflight found only software adapters: {}",
-                software_adapters.join(", ")
+            (
+                format!(
+                    "DXGI preflight found only software adapters: {}",
+                    software_adapters.join(", ")
+                ),
+                first_adapter_id.unwrap_or_else(|| NO_DXGI_ADAPTER.to_owned()),
             )
         };
-        HardwareGpuPreflight::SoftwareOnly(detail)
+        HardwareGpuPreflight::SoftwareOnly { reason, adapter_id }
     }
 }
 
@@ -447,23 +513,26 @@ mod windows_dxgi {
 /// hostile file from triggering unbounded allocation on startup.
 const MAX_PROBE_CACHE_BYTES: u64 = 4096;
 
-/// Process-local build fingerprint used to invalidate the machine-local
-/// renderer probe cache whenever the application version, git revision, or
-/// target changes.
+/// Process-local build + adapter fingerprint used to invalidate the
+/// machine-local renderer probe cache whenever the application version, git
+/// revision, target, or primary DXGI adapter (`vendor_id:device_id`, or
+/// `"n/a"` on non-Windows / unavailable DXGI) changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProbeFingerprint<'a> {
     pub(crate) version: &'a str,
     pub(crate) git_sha: &'a str,
     pub(crate) target: &'a str,
+    pub(crate) dxgi_adapter: &'a str,
 }
 
-impl ProbeFingerprint<'static> {
-    pub(crate) fn current() -> Self {
+impl<'a> ProbeFingerprint<'a> {
+    pub(crate) fn current(dxgi_adapter: &'a str) -> Self {
         let build = cm_build_info::BuildInfo::current();
         Self {
             version: build.version,
             git_sha: build.git_sha.unwrap_or("unknown"),
             target: build.target,
+            dxgi_adapter,
         }
     }
 }
@@ -508,6 +577,7 @@ fn parse_local_cache(content: &str, expected: &ProbeFingerprint<'_>) -> Option<R
     let mut version: Option<&str> = None;
     let mut git_sha: Option<&str> = None;
     let mut target: Option<&str> = None;
+    let mut dxgi_adapter: Option<&str> = None;
     let mut backend: Option<RendererBackend> = None;
 
     for raw_line in content.lines() {
@@ -523,6 +593,7 @@ fn parse_local_cache(content: &str, expected: &ProbeFingerprint<'_>) -> Option<R
             "version" if version.is_none() => version = Some(value),
             "git_sha" if git_sha.is_none() => git_sha = Some(value),
             "target" if target.is_none() => target = Some(value),
+            "dxgi_adapter" if dxgi_adapter.is_none() => dxgi_adapter = Some(value),
             "backend" if backend.is_none() => {
                 backend = match value {
                     "accelerated" => Some(RendererBackend::Accelerated),
@@ -538,6 +609,7 @@ fn parse_local_cache(content: &str, expected: &ProbeFingerprint<'_>) -> Option<R
         || version != Some(expected.version)
         || git_sha != Some(expected.git_sha)
         || target != Some(expected.target)
+        || dxgi_adapter != Some(expected.dxgi_adapter)
     {
         return None;
     }
@@ -593,8 +665,8 @@ fn save_local_cache_at(
     ));
 
     let payload = format!(
-        "schema = {PROBE_CACHE_SCHEMA}\nversion = {}\ngit_sha = {}\ntarget = {}\nbackend = {backend_str}\n",
-        fingerprint.version, fingerprint.git_sha, fingerprint.target
+        "schema = {PROBE_CACHE_SCHEMA}\nversion = {}\ngit_sha = {}\ntarget = {}\ndxgi_adapter = {}\nbackend = {backend_str}\n",
+        fingerprint.version, fingerprint.git_sha, fingerprint.target, fingerprint.dxgi_adapter
     );
 
     let write_result = (|| -> std::io::Result<()> {
@@ -640,7 +712,7 @@ pub(crate) fn effective_cached_renderer(
 }
 
 /// Decides whether the machine-local probe cache file should be updated after
-/// [`resolve`].
+/// [`resolve_with_preflight`].
 ///
 /// - Fresh probe successes (`Accelerated`) and failures (`FallbackForced`)
 ///   persist to the OS-local cache file (unless the file already holds that
@@ -808,7 +880,7 @@ fn probe() -> ProbeOutcome {
 /// # Safety
 /// `std::env::set_var` is `unsafe` because mutating the environment races
 /// with any other thread reading it. This is only ever called from
-/// [`resolve`], which `main` calls **before** `logging::init` (which, in
+/// [`resolve_with_preflight`], which `main` calls **before** `logging::init` (which, in
 /// release builds, spawns a background log-appender thread) and before any
 /// unrestricted worker exists. The sole concurrent worker is the
 /// single-instance responder started by the composition root; its audited
@@ -823,7 +895,7 @@ fn force_software_backend() {
     }
 }
 
-/// The renderer decision made by [`resolve`], carried across `logging::init`
+/// The renderer decision made by [`resolve_with_preflight`], carried across `logging::init`
 /// so [`log_decision`] can report it once a subscriber exists.
 pub(crate) enum RendererDecision {
     /// The user set `SLINT_BACKEND` themselves; honored verbatim.
@@ -833,7 +905,7 @@ pub(crate) enum RendererDecision {
     /// A previously-persisted backend was honored from machine-local state, so
     /// the probe was skipped this launch. Carries the backend
     /// string ("software" | "accelerated"). For "software" the fallback has
-    /// already been forced inside [`resolve`]; "accelerated" needs nothing set
+    /// already been forced inside [`resolve_with_preflight`]; "accelerated" needs nothing set
     /// (it is Slint's default).
     Cached(RendererBackend),
     /// No override; the probe confirmed the accelerated renderer comes up.
@@ -842,7 +914,7 @@ pub(crate) enum RendererDecision {
     /// probe). Proceeds with the accelerated default.
     Inconclusive(String),
     /// No override; the probe failed, so the software renderer has already
-    /// been forced (`force_software_backend` ran inside [`resolve`]).
+    /// been forced (`force_software_backend` ran inside [`resolve_with_preflight`]).
     FallbackForced(String),
 }
 
@@ -858,16 +930,18 @@ pub(crate) enum RendererDecision {
 ///
 /// Precedence: an explicit `SLINT_BACKEND` environment value wins, followed
 /// by an explicit `renderer-backend` preference in `conman.ini`, the
-/// machine-local probe cache, and finally a fresh probe. Setting
+/// machine-local probe cache, and finally a fresh probe (reusing `preflight`
+/// so Windows enumerates DXGI adapters at most once per startup). Setting
 /// `CONMAN_RENDER_REPROBE` ignores only the automatic cache; it never
 /// overrides an explicit user preference.
 ///
 /// `cached` is the machine-local backend learned during an earlier probe (see
 /// [`crate::render_backend::RendererDecision::Cached`]); `None` means there is
 /// no learned fallback and the automatic path must probe.
-pub(crate) fn resolve(
+pub(crate) fn resolve_with_preflight(
     configured: RendererBackend,
     cached: Option<RendererBackend>,
+    preflight: &HardwareGpuPreflight,
 ) -> RendererDecision {
     if let Ok(explicit) = std::env::var("SLINT_BACKEND") {
         return RendererDecision::ExplicitEnv(explicit);
@@ -903,12 +977,15 @@ pub(crate) fn resolve(
         }
     }
 
-    #[cfg(target_os = "windows")]
-    match windows_dxgi::preflight_hardware_gpu() {
-        HardwareGpuPreflight::HardwarePresent | HardwareGpuPreflight::Unavailable => {}
-        HardwareGpuPreflight::SoftwareOnly(reason) => {
+    match preflight {
+        #[cfg(target_os = "windows")]
+        HardwareGpuPreflight::HardwarePresent { .. } | HardwareGpuPreflight::Unavailable => {}
+        #[cfg(not(target_os = "windows"))]
+        HardwareGpuPreflight::Unavailable => {}
+        #[cfg(target_os = "windows")]
+        HardwareGpuPreflight::SoftwareOnly { reason, .. } => {
             force_software_backend();
-            return RendererDecision::FallbackForced(reason);
+            return RendererDecision::FallbackForced(reason.clone());
         }
     }
 
@@ -922,39 +999,32 @@ pub(crate) fn resolve(
     }
 }
 
-/// Decides whether the machine-local renderer probe cache should be updated
-/// after [`resolve`] has made its decision. The composition root applies the
-/// result through `AppStateService`; the editable renderer preference never
-/// enters this cache. Returns `None` when nothing should be written.
+/// Decides whether the portable SQLite `app_state` renderer probe cache
+/// should be updated after [`resolve_with_preflight`]. Returns `None` when
+/// nothing should be written.
 ///
-/// This is the single source of truth for the two safety invariants `main`
-/// must uphold (pulled out of `main` so they are unit-testable):
+/// This is the single source of truth for the SQLite `app_state` safety
+/// invariants `main` must uphold:
 ///
-/// - A probe that comes up [`RendererDecision::Accelerated`] is **never**
-///   auto-persisted as "accelerated" — carrying that to a GPU-less machine
-///   would crash it, which is the exact failure the probe exists to prevent.
-///   The one exception is clearing a *stale* "software" cache back to "auto"
-///   (`cached == Some("software")`): this only occurs via the
-///   `CONMAN_RENDER_REPROBE` escape hatch (see [`resolve`]'s cache-precedence
-///   logic — with a "software" cache and no reprobe, `resolve` always returns
-///   `Cached("software")` without ever reaching the probe), so a later launch
-///   probes fresh instead of staying stuck on software.
-/// - Only a freshly-forced "software" fallback
-///   ([`RendererDecision::FallbackForced`]) is auto-persisted, and only once
-///   (skipped when the cache already says "software").
-/// - [`RendererDecision::ExplicitEnv`], [`RendererDecision::Cached`], and
-///   [`RendererDecision::Inconclusive`] never write anything: an explicit env
-///   var is the user's own choice (not ours to persist), a cache hit is
-///   already exactly what's persisted, and an inconclusive probe deliberately
-///   proceeds with today's default without changing what's on disk.
+/// - Newly probed verdicts — both [`RendererDecision::Accelerated`] and
+///   [`RendererDecision::FallbackForced`] — are **never** written into the
+///   portable SQLite DB. Auto-detected `Software` verdicts persist strictly
+///   in the machine-local `renderer-probe-v1.txt` cache (keyed by build and
+///   primary DXGI adapter ID), so syncing/copying the SQLite DB from a VM or
+///   RDP session to a real GPU laptop never pins that laptop to software.
+/// - Explicit user-selected `Software` / `Accelerated` preferences live in
+///   `conman.ini` (Settings) and never flow through this cache.
+/// - The one write permitted is clearing a *stale* legacy `"software"` pin
+///   back to `"auto"` when a `CONMAN_RENDER_REPROBE` run comes up
+///   [`RendererDecision::Accelerated`].
+/// - [`RendererDecision::ExplicitEnv`], [`RendererDecision::Configured`],
+///   [`RendererDecision::Cached`], and [`RendererDecision::Inconclusive`]
+///   never write anything.
 pub(crate) fn persist_decision(
     decision: &RendererDecision,
     cached: Option<RendererBackend>,
 ) -> Option<RendererBackend> {
     match decision {
-        RendererDecision::FallbackForced(_) if cached != Some(RendererBackend::Software) => {
-            Some(RendererBackend::Software)
-        }
         RendererDecision::Accelerated if cached == Some(RendererBackend::Software) => {
             Some(RendererBackend::Auto)
         }
@@ -962,7 +1032,7 @@ pub(crate) fn persist_decision(
     }
 }
 
-/// Logs the decision [`resolve`] already made and applied, via `tracing`
+/// Logs the decision [`resolve_with_preflight`] already made and applied, via `tracing`
 /// Call immediately after `logging::init`.
 pub(crate) fn log_decision(decision: &RendererDecision, elapsed: Duration) {
     let elapsed_ms = elapsed.as_millis();
@@ -1088,13 +1158,13 @@ mod tests {
         assert!(!status.success());
     }
 
-    // These exercise `resolve`, which mutates *process-global* env vars
+    // These exercise `resolve_with_preflight`, which mutates *process-global* env vars
     // (`SLINT_BACKEND`, via `force_software_backend`). To avoid cross-test env
     // races they live in a SINGLE `#[test]` fn (so their steps run
     // sequentially, never in parallel with each other) that saves and restores
     // the two env vars it touches.
     //
-    // The reprobe step drives `resolve` down the real `probe` path, which
+    // The reprobe step drives `resolve_with_preflight` down the real `probe` path, which
     // spawns `current_exe` (this test binary) with `PROBE_ENV_VAR` set. The
     // guard at the top mirrors what the real `main` does with that var
     // (dispatch away before doing real work): when this fn is re-entered inside
@@ -1132,9 +1202,14 @@ mod tests {
         set_env("CONMAN_RENDER_REPROBE", None);
 
         // Cached "software" is honored (no probe) and forces the fallback env.
+        let preflight = HardwareGpuPreflight::probe();
         assert!(
             matches!(
-                resolve(RendererBackend::Auto, Some(RendererBackend::Software)),
+                resolve_with_preflight(
+                    RendererBackend::Auto,
+                    Some(RendererBackend::Software),
+                    &preflight
+                ),
                 RendererDecision::Cached(RendererBackend::Software)
             ),
             "cached software must be honored without probing"
@@ -1146,28 +1221,45 @@ mod tests {
         // Cached "accelerated" is honored (no probe, no env needed).
         assert!(
             matches!(
-                resolve(RendererBackend::Auto, Some(RendererBackend::Accelerated)),
+                resolve_with_preflight(
+                    RendererBackend::Auto,
+                    Some(RendererBackend::Accelerated),
+                    &preflight
+                ),
                 RendererDecision::Cached(RendererBackend::Accelerated)
             ),
             "cached accelerated must be honored without probing"
         );
 
-        // An explicit text-config preference beats machine-local state.
+        // An explicit text-config preference beats machine-local state (both
+        // Accelerated and Software remain honored).
         assert!(matches!(
-            resolve(
+            resolve_with_preflight(
                 RendererBackend::Accelerated,
-                Some(RendererBackend::Software)
+                Some(RendererBackend::Software),
+                &preflight
             ),
             RendererDecision::Configured(RendererBackend::Accelerated)
         ));
+        assert!(matches!(
+            resolve_with_preflight(
+                RendererBackend::Software,
+                Some(RendererBackend::Accelerated),
+                &preflight
+            ),
+            RendererDecision::Configured(RendererBackend::Software)
+        ));
+        assert_eq!(std::env::var("SLINT_BACKEND").as_deref(), Ok("software"));
+        set_env("SLINT_BACKEND", None);
 
         // An explicit SLINT_BACKEND beats any cached value.
         set_env("SLINT_BACKEND", Some("software"));
         assert!(
             matches!(
-                resolve(
+                resolve_with_preflight(
                     RendererBackend::Accelerated,
-                    Some(RendererBackend::Accelerated)
+                    Some(RendererBackend::Accelerated),
+                    &preflight
                 ),
                 RendererDecision::ExplicitEnv(ref v) if v == "software"
             ),
@@ -1175,8 +1267,9 @@ mod tests {
         );
         set_env("SLINT_BACKEND", None);
 
-        // Machine-local cache file round-trip into `resolve` (both backends) +
-        // `CONMAN_RENDER_REPROBE` bypass of the machine-local cache.
+        // Machine-local cache file round-trip into `resolve_with_preflight`
+        // (both backends) + `CONMAN_RENDER_REPROBE` bypass of the machine-local
+        // cache.
         let temp_cache = tempfile::tempdir().expect("tempdir");
         let cache_file = temp_cache.path().join(PROBE_CACHE_FILE_NAME);
         let fp = test_fingerprint();
@@ -1185,9 +1278,10 @@ mod tests {
         let loaded_accelerated = load_local_cache_at(&cache_file, &fp);
         assert!(
             matches!(
-                resolve(
+                resolve_with_preflight(
                     RendererBackend::Auto,
-                    effective_cached_renderer(loaded_accelerated, None)
+                    effective_cached_renderer(loaded_accelerated, None),
+                    &preflight
                 ),
                 RendererDecision::Cached(RendererBackend::Accelerated)
             ),
@@ -1199,9 +1293,10 @@ mod tests {
         let loaded_software = load_local_cache_at(&cache_file, &fp);
         assert!(
             matches!(
-                resolve(
+                resolve_with_preflight(
                     RendererBackend::Auto,
-                    effective_cached_renderer(loaded_software, None)
+                    effective_cached_renderer(loaded_software, None),
+                    &preflight
                 ),
                 RendererDecision::Cached(RendererBackend::Software)
             ),
@@ -1210,12 +1305,14 @@ mod tests {
         set_env("SLINT_BACKEND", None);
 
         // With CONMAN_RENDER_REPROBE set the machine-local cache is ignored:
-        // `resolve` falls through to the probe, so the outcome is never `Cached`.
-        // (The probe itself is neutralized by the guard at the top of this fn.)
+        // `resolve_with_preflight` falls through to the probe, so the outcome
+        // is never `Cached`. (The probe itself is neutralized by the guard at
+        // the top of this fn.)
         set_env("CONMAN_RENDER_REPROBE", Some("1"));
-        let reprobed = resolve(
+        let reprobed = resolve_with_preflight(
             RendererBackend::Auto,
             effective_cached_renderer(loaded_accelerated, None),
+            &preflight,
         );
         assert!(
             !matches!(reprobed, RendererDecision::Cached(_)),
@@ -1224,7 +1321,11 @@ mod tests {
         // Clear SLINT_BACKEND in case the first reprobe forced software (e.g.
         // on a GPU-less Windows host where DXGI preflight forces software).
         set_env("SLINT_BACKEND", None);
-        let reprobed_sw = resolve(RendererBackend::Auto, Some(RendererBackend::Software));
+        let reprobed_sw = resolve_with_preflight(
+            RendererBackend::Auto,
+            Some(RendererBackend::Software),
+            &preflight,
+        );
         assert!(
             !matches!(reprobed_sw, RendererDecision::Cached(_)),
             "reprobe must ignore the software cache and take the probe path"
@@ -1258,25 +1359,17 @@ mod tests {
     }
 
     #[test]
-    fn persist_decision_persists_software_fallback_when_not_already_cached() {
+    fn persist_decision_does_not_write_auto_detected_software_to_portable_db() {
         let decision = RendererDecision::FallbackForced("boom".to_owned());
-        assert_eq!(
-            persist_decision(&decision, None),
-            Some(RendererBackend::Software)
-        );
+        assert_eq!(persist_decision(&decision, None), None);
         assert_eq!(
             persist_decision(&decision, Some(RendererBackend::Auto)),
-            Some(RendererBackend::Software)
+            None
         );
         assert_eq!(
             persist_decision(&decision, Some(RendererBackend::Accelerated)),
-            Some(RendererBackend::Software)
+            None
         );
-    }
-
-    #[test]
-    fn persist_decision_skips_rewriting_an_already_cached_software_fallback() {
-        let decision = RendererDecision::FallbackForced("boom".to_owned());
         assert_eq!(
             persist_decision(&decision, Some(RendererBackend::Software)),
             None
@@ -1346,6 +1439,7 @@ mod tests {
             version: "0.3.0-dev",
             git_sha: "abc1234",
             target: "x86_64-unknown-linux-gnu",
+            dxgi_adapter: UNAVAILABLE_DXGI_ADAPTER,
         }
     }
 
@@ -1401,10 +1495,55 @@ mod tests {
             target: "aarch64-apple-darwin",
             ..fp
         };
+        let wrong_adapter = ProbeFingerprint {
+            dxgi_adapter: "0x10de:0x2484",
+            ..fp
+        };
 
         assert_eq!(load_local_cache_at(&path, &wrong_version), None);
         assert_eq!(load_local_cache_at(&path, &wrong_sha), None);
         assert_eq!(load_local_cache_at(&path, &wrong_target), None);
+        assert_eq!(load_local_cache_at(&path, &wrong_adapter), None);
+    }
+
+    #[test]
+    fn local_cache_adapter_change_invalidates_software_verdict_and_same_adapter_hits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(PROBE_CACHE_FILE_NAME);
+        let warp_id = format_dxgi_adapter_id(0x1414, 0x008c);
+        let gpu_id = format_dxgi_adapter_id(0x10de, 0x2484);
+        assert_eq!(warp_id, "0x1414:0x008c");
+        assert_eq!(gpu_id, "0x10de:0x2484");
+
+        let warp_fp = ProbeFingerprint {
+            version: "0.3.0-dev",
+            git_sha: "abc1234",
+            target: "x86_64-pc-windows-msvc",
+            dxgi_adapter: &warp_id,
+        };
+        let gpu_fp = ProbeFingerprint {
+            dxgi_adapter: &gpu_id,
+            ..warp_fp
+        };
+
+        save_local_cache_at(&path, &warp_fp, RendererBackend::Software)
+            .expect("save WARP software verdict");
+        // Same adapter hits cache.
+        assert_eq!(
+            load_local_cache_at(&path, &warp_fp),
+            Some(RendererBackend::Software)
+        );
+        // Switching from Microsoft Basic Render Driver to a real GPU invalidates.
+        assert_eq!(load_local_cache_at(&path, &gpu_fp), None);
+
+        // Saving the re-probed GPU verdict hits for the real GPU and misses for WARP.
+        save_local_cache_at(&path, &gpu_fp, RendererBackend::Accelerated)
+            .expect("save GPU accelerated verdict");
+        assert_eq!(
+            load_local_cache_at(&path, &gpu_fp),
+            Some(RendererBackend::Accelerated)
+        );
+        assert_eq!(load_local_cache_at(&path, &warp_fp), None);
     }
 
     #[test]
@@ -1417,12 +1556,15 @@ mod tests {
             "",
             "not key value",
             "schema = 1\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\n",
+            "schema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\n",
+            "schema = 4\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\ndxgi_adapter = n/a\nbackend = accelerated\n",
+            "schema = 3\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\ndxgi_adapter = n/a\nbackend = auto\n",
+            "schema = 3\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\ndxgi_adapter = n/a\nbackend = vulkan\n",
+            "schema = 3\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\ndxgi_adapter = n/a\n",
             "schema = 3\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\n",
-            "schema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = auto\n",
-            "schema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = vulkan\n",
-            "schema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\n",
-            "schema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\nextra = nope\n",
-            "schema = 2\nschema = 2\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\nbackend = accelerated\n",
+            "schema = 3\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\ndxgi_adapter = n/a\nbackend = accelerated\nextra = nope\n",
+            "schema = 3\nschema = 3\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\ndxgi_adapter = n/a\nbackend = accelerated\n",
+            "schema = 3\nversion = 0.3.0-dev\ngit_sha = abc1234\ntarget = x86_64-unknown-linux-gnu\ndxgi_adapter = n/a\ndxgi_adapter = n/a\nbackend = accelerated\n",
         ];
 
         for payload in bad_payloads {
@@ -1443,8 +1585,8 @@ mod tests {
 
         // Exact max-size valid payload succeeds, while max + 1 bytes fails soft.
         let mut exact_max = format!(
-            "schema = {PROBE_CACHE_SCHEMA}\nversion = {}\ngit_sha = {}\ntarget = {}\nbackend = accelerated\n",
-            fp.version, fp.git_sha, fp.target,
+            "schema = {PROBE_CACHE_SCHEMA}\nversion = {}\ngit_sha = {}\ntarget = {}\ndxgi_adapter = {}\nbackend = accelerated\n",
+            fp.version, fp.git_sha, fp.target, fp.dxgi_adapter,
         );
         exact_max.extend(std::iter::repeat_n(
             '\n',
@@ -1566,7 +1708,46 @@ mod tests {
         assert_eq!(
             load_local_cache_at(&path, &fp),
             None,
-            "schema v1 cache entries must miss after bumping to schema v2"
+            "schema v1 cache entries must miss after bumping to schema v3"
+        );
+    }
+
+    #[test]
+    fn local_cache_rejects_v2_schema_file_and_rewrites_as_v3() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(PROBE_CACHE_FILE_NAME);
+        let fp = ProbeFingerprint {
+            version: "0.3.0-dev",
+            git_sha: "abc1234",
+            target: "x86_64-pc-windows-msvc",
+            dxgi_adapter: "0x1414:0x008c",
+        };
+        let v2_payload = format!(
+            "schema = 2\nversion = {}\ngit_sha = {}\ntarget = {}\nbackend = software\n",
+            fp.version, fp.git_sha, fp.target
+        );
+        fs::write(&path, v2_payload).expect("write v2 payload");
+        assert_eq!(
+            load_local_cache_at(&path, &fp),
+            None,
+            "schema v2 cache entries must miss cleanly after bumping to schema v3"
+        );
+
+        save_local_cache_at(&path, &fp, RendererBackend::Software)
+            .expect("rewrite cache as schema v3");
+        let rewritten = fs::read_to_string(&path).expect("read rewritten cache");
+        assert!(rewritten.contains("schema = 3\n"), "got:\n{rewritten}");
+        assert!(
+            rewritten.contains("dxgi_adapter = 0x1414:0x008c\n"),
+            "got:\n{rewritten}"
+        );
+        assert!(
+            rewritten.contains("backend = software\n"),
+            "got:\n{rewritten}"
+        );
+        assert_eq!(
+            load_local_cache_at(&path, &fp),
+            Some(RendererBackend::Software)
         );
     }
 
