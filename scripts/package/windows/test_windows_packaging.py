@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
+import tempfile
 import unittest
+import zipfile
 
 
 REPOSITORY = Path(__file__).resolve().parents[3]
@@ -66,6 +71,142 @@ class MsiVersionTests(unittest.TestCase):
         ]:
             with self.subTest(version=version, revision=revision):
                 self.assertNotEqual(self.version(version, revision).returncode, 0)
+
+
+@unittest.skipUnless(shutil.which("pwsh") or shutil.which("powershell"), "PowerShell required")
+class ResolveVpkDotNetTests(unittest.TestCase):
+    def _create_mock_dotnet(
+        self, directory: Path, sdk_version: str | None, runtimes: list[str]
+    ) -> Path:
+        if os.name == "nt":
+            script = directory / "dotnet.cmd"
+            lines = ["@echo off"]
+            lines.append('if "%~1"=="--version" (')
+            if sdk_version is None:
+                lines.append("  exit /b 145")
+            else:
+                lines.append(f"  echo {sdk_version}")
+                lines.append("  exit /b 0")
+            lines.append(")")
+            lines.append('if "%~1"=="--list-runtimes" (')
+            for runtime in runtimes:
+                lines.append(f"  echo {runtime}")
+            lines.append("  exit /b 0")
+            lines.append(")")
+            lines.append("exit /b 1")
+            script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+            return script
+
+        script = directory / "dotnet"
+        lines = ["#!/bin/sh", 'case "$1" in', "  --version)"]
+        if sdk_version is None:
+            lines.append("    exit 145 ;;")
+        else:
+            lines.append(f"    printf '%s\\n' {json.dumps(sdk_version)} ;;")
+        lines.append("  --list-runtimes)")
+        for runtime in runtimes:
+            lines.append(f"    printf '%s\\n' {json.dumps(runtime)}")
+        lines.append("    ;;")
+        lines.append("  *) exit 1 ;;")
+        lines.append("esac")
+        script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        return script
+
+    def _run_resolve_vpk(
+        self, sdk_version: str | None, runtimes: list[str]
+    ) -> tuple[subprocess.CompletedProcess[str], Path]:
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        assert shell is not None
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        tmp = Path(tmpdir.name)
+        nupkg = tmp / "vpk.1.2.0.nupkg"
+        with zipfile.ZipFile(nupkg, "w") as archive:
+            archive.writestr("tools/net8.0/any/vpk.dll", b"stub")
+        digest = hashlib.sha256(nupkg.read_bytes()).hexdigest()
+        mock_dotnet = self._create_mock_dotnet(tmp, sdk_version, runtimes)
+
+        def ps_quote(value: str) -> str:
+            return "'" + value.replace("'", "''") + "'"
+
+        pwsh_cmd = (
+            "$ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile({ps_quote(str(BUILD_SCRIPT))}, [ref]$null, [ref]$null); "
+            "foreach ($name in @('Optional-Property', 'Resolve-Vpk')) { "
+            "  $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true); "
+            "  if (-not $fn) { throw \"Missing function $name\" }; "
+            "  Invoke-Expression $fn.Extent.Text "
+            "}; "
+            f"$repo = {ps_quote(str(tmp))}; "
+            f"$toolchain = [pscustomobject]@{{ version = '1.2.0'; sha256 = {ps_quote(digest)} }}; "
+            f"$DotNetPath = {ps_quote(str(mock_dotnet))}; "
+            f"$res = Resolve-Vpk -RequestedPath {ps_quote(str(nupkg))}; "
+            "$res | ConvertTo-Json -Compress"
+        )
+        proc = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", pwsh_cmd],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode == 0:
+            payload = json.loads(proc.stdout.strip())
+            extract_root = Path(payload["File"]).parents[3]
+            if extract_root.name.startswith("conman-vpk-1.2.0-"):
+                self.addCleanup(shutil.rmtree, extract_root, True)
+        return proc, mock_dotnet
+
+    def test_selects_highest_net8_runtime_when_newer_sdk_installed(self) -> None:
+        proc, mock_dotnet = self._run_resolve_vpk(
+            "10.0.303",
+            [
+                "Microsoft.AspNetCore.App 8.0.99 [/dotnet/shared/Microsoft.AspNetCore.App]",
+                "Microsoft.NETCore.App 8.0.2 [/dotnet/shared/Microsoft.NETCore.App]",
+                "Microsoft.NETCore.App 8.0.14 [/dotnet/shared/Microsoft.NETCore.App]",
+                "Microsoft.NETCore.App 8.0.9 [/dotnet/shared/Microsoft.NETCore.App]",
+                "Microsoft.NETCore.App 8.0.99-preview.1 [/dotnet/shared/Microsoft.NETCore.App]",
+                "Microsoft.NETCore.App 10.0.3 [/dotnet/shared/Microsoft.NETCore.App]",
+            ],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout.strip())
+        self.assertEqual(
+            payload["Prefix"],
+            [str(mock_dotnet), "exec", "--fx-version", "8.0.14"],
+        )
+        self.assertTrue(payload["File"].replace("\\", "/").endswith("tools/net8.0/any/vpk.dll"))
+
+    def test_fails_loudly_when_no_net8_runtime_installed(self) -> None:
+        proc, _ = self._run_resolve_vpk(
+            "10.0.303",
+            [
+                "Microsoft.AspNetCore.App 8.0.14 [/dotnet/shared/Microsoft.AspNetCore.App]",
+                "Microsoft.NETCore.App 9.0.18 [/dotnet/shared/Microsoft.NETCore.App]",
+                "Microsoft.NETCore.App 10.0.3 [/dotnet/shared/Microsoft.NETCore.App]",
+            ],
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("10.0.303", proc.stderr)
+        self.assertIn("9.0.18", proc.stderr)
+        self.assertIn("10.0.3", proc.stderr)
+        self.assertIn("Microsoft.NETCore.App 8.x", proc.stderr)
+
+    def test_fails_loudly_when_no_netcore_runtimes_installed(self) -> None:
+        proc, _ = self._run_resolve_vpk("10.0.303", [])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("10.0.303", proc.stderr)
+        self.assertIn("none", proc.stderr)
+
+    def test_runtime_only_install_without_sdk_selects_net8(self) -> None:
+        proc, mock_dotnet = self._run_resolve_vpk(
+            None,
+            ["Microsoft.NETCore.App 8.0.14 [/dotnet/shared/Microsoft.NETCore.App]"],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout.strip())
+        self.assertEqual(
+            payload["Prefix"],
+            [str(mock_dotnet), "exec", "--fx-version", "8.0.14"],
+        )
 
 
 class WindowsPackagingContracts(unittest.TestCase):

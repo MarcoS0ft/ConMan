@@ -107,9 +107,30 @@ function Resolve-Vpk {
     if (-not $dotnet -or -not (Test-Path -LiteralPath $dotnet -PathType Leaf)) {
         throw "dotnet 8 is required to run pinned Velopack vpk.dll"
     }
-    $version = (& $dotnet --version).Trim()
-    if ($version -notmatch '^8\.') { throw "Pinned vpk.dll requires dotnet 8; found '$version'" }
-    return [pscustomobject]@{ File = $dll.FullName; Prefix = @($dotnet) }
+    $sdkVersion = ((& $dotnet --version 2>$null) -join " ").Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $sdkVersion) { $sdkVersion = "unknown" }
+    $runtimeLines = @(& $dotnet --list-runtimes)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to list dotnet runtimes using '$dotnet' (exit code $LASTEXITCODE)"
+    }
+    $netCoreRuntimes = @()
+    $net8Versions = @()
+    foreach ($line in $runtimeLines) {
+        $trimmed = ([string]$line).Trim()
+        if ($trimmed -match '^Microsoft\.NETCore\.App\s+(\S+)\s+\[') {
+            $ver = $Matches[1]
+            $netCoreRuntimes += $ver
+            if ($ver -match '^(8\.\d+\.\d+)$') {
+                $net8Versions += [version]$Matches[1]
+            }
+        }
+    }
+    $bestNet8 = $net8Versions | Sort-Object -Descending | Select-Object -First 1
+    if (-not $bestNet8) {
+        $foundRuntimes = if ($netCoreRuntimes.Count -gt 0) { $netCoreRuntimes -join ", " } else { "none" }
+        throw "Pinned vpk.dll requires Microsoft.NETCore.App 8.x runtime; dotnet --version='$sdkVersion'; Microsoft.NETCore.App runtimes=[$foundRuntimes]"
+    }
+    return [pscustomobject]@{ File = $dll.FullName; Prefix = @($dotnet, "exec", "--fx-version", $bestNet8.ToString()) }
 }
 
 function Invoke-Vpk {
