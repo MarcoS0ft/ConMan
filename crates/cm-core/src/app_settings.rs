@@ -1673,6 +1673,52 @@ mod tests {
             loaded.settings.keymap.get(ShortcutId::Paste),
             Some(ShortcutId::Paste.default_chord())
         );
+
+        // Lower-index A claiming B's default while B explicitly repeats its own
+        // default keeps B bound and warns on A (both non-essential and essential).
+        let own_store = MemoryConfig::default();
+        own_store
+            .set_value("shortcut-split-right", "Ctrl+Shift+-")
+            .unwrap();
+        own_store
+            .set_value("shortcut-split-down", "Ctrl+Shift+-")
+            .unwrap();
+        own_store
+            .set_value("shortcut-command-palette", "Ctrl+,")
+            .unwrap();
+        own_store
+            .set_value("shortcut-open-settings", "Ctrl+,")
+            .unwrap();
+        let own_loaded = SettingsService::new(&own_store)
+            .load_with_warnings()
+            .unwrap();
+        assert_eq!(own_loaded.warnings.len(), 2);
+        assert!(
+            own_loaded
+                .warnings
+                .iter()
+                .any(|w| w.key == SettingKey::Shortcut(ShortcutId::SplitRight)
+                    && w.message.contains("shortcut-split-down"))
+        );
+        assert!(own_loaded.warnings.iter().any(|w| w.key
+            == SettingKey::Shortcut(ShortcutId::CommandPalette)
+            && w.message.contains("shortcut-open-settings")));
+        assert_eq!(
+            own_loaded.settings.keymap.get(ShortcutId::SplitDown),
+            Some("Ctrl+Shift+-".parse().unwrap())
+        );
+        assert_eq!(
+            own_loaded.settings.keymap.get(ShortcutId::SplitRight),
+            Some(ShortcutId::SplitRight.default_chord())
+        );
+        assert_eq!(
+            own_loaded.settings.keymap.get(ShortcutId::OpenSettings),
+            Some("Ctrl+,".parse().unwrap())
+        );
+        assert_eq!(
+            own_loaded.settings.keymap.get(ShortcutId::CommandPalette),
+            Some(ShortcutId::CommandPalette.default_chord())
+        );
     }
 
     #[test]

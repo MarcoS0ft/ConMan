@@ -624,13 +624,53 @@ mod tests {
         fs::write(path, "shortcut-command-palette = none\n").unwrap();
         let essential_err = dispatch(
             Invocation {
-                global,
+                global: global.clone(),
                 command: Command::Config(ConfigCommand::Validate { source: None }),
             },
             &mut NoPassword,
         )
         .unwrap_err();
         assert!(essential_err.to_string().contains("essential"));
+
+        // Explicit own-default reservation blames line 1 (thief A), not line 2 (owner B).
+        fs::write(
+            path,
+            "shortcut-split-right = Ctrl+Shift+-\nshortcut-split-down = Ctrl+Shift+-\n",
+        )
+        .unwrap();
+        let own_non_essential_err = dispatch(
+            Invocation {
+                global: global.clone(),
+                command: Command::Config(ConfigCommand::Validate { source: None }),
+            },
+            &mut NoPassword,
+        )
+        .unwrap_err();
+        let own_msg = own_non_essential_err.to_string();
+        assert!(own_msg.contains("line 1"), "got: {own_msg}");
+        assert!(own_msg.contains("shortcut-split-right"), "got: {own_msg}");
+        assert!(own_msg.contains("shortcut-split-down"), "got: {own_msg}");
+
+        fs::write(
+            path,
+            "shortcut-command-palette = Ctrl+,\nshortcut-open-settings = Ctrl+,\n",
+        )
+        .unwrap();
+        let own_essential_err = dispatch(
+            Invocation {
+                global,
+                command: Command::Config(ConfigCommand::Validate { source: None }),
+            },
+            &mut NoPassword,
+        )
+        .unwrap_err();
+        let ess_msg = own_essential_err.to_string();
+        assert!(ess_msg.contains("line 1"), "got: {ess_msg}");
+        assert!(
+            ess_msg.contains("shortcut-command-palette"),
+            "got: {ess_msg}"
+        );
+        assert!(ess_msg.contains("shortcut-open-settings"), "got: {ess_msg}");
     }
 
     #[test]

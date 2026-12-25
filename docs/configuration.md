@@ -98,6 +98,14 @@ Boolean values are exactly `true` or `false`; values are case-sensitive.
 | `automation-enabled` | `false` (default) | Enables the MCP automation endpoint when the build includes agent mode. |
 | `automation-scopes` | Comma-separated subset of `read`, `write`, `execute`; empty by default | Grants MCP automation capabilities when automation is enabled. |
 
+Update preferences are stored now, but automatic updates remain unavailable
+until the platform backends and signed release manifests are connected. The
+manual check button is disabled when no update worker is present.
+
+Most visual and interaction settings apply immediately when changed through
+the UI. Settings explicitly described as affecting new sessions or the next
+launch do not retroactively rebuild existing sessions.
+
 ## Keyboard shortcuts
 
 Shortcuts use flat `shortcut-<action>` keys directly in `conman.ini` (no
@@ -141,14 +149,6 @@ Unsafe or reserved chords (bare non-function keys, `Shift+<non-F>`, `Escape`,
 `Ctrl+K`) are rejected by `conmanctl config validate` and fall back with a
 warning on startup. Swapping two shortcuts in `conman.ini` is supported without
 warnings.
-
-Update preferences are stored now, but automatic updates remain unavailable
-until the platform backends and signed release manifests are connected. The
-manual check button is disabled when no update worker is present.
-
-Most visual and interaction settings apply immediately when changed through
-the UI. Settings explicitly described as affecting new sessions or the next
-launch do not retroactively rebuild existing sessions.
 
 ## Session restore and saved layouts
 

@@ -1234,15 +1234,15 @@ impl Keymap {
         let mut resolved = [None; ShortcutId::COUNT];
 
         // Step 2a: Reserve defaults for untouched entries, Pass 1 fallbacks,
-        // and essentials explicitly assigned to their own built-in default so
-        // another entry can never steal an essential's own default and leave
-        // it unbound.
+        // and any entry explicitly assigned to its own built-in default so
+        // another entry with a lower index can never steal its default and
+        // evict it.
         for id in ShortcutId::ALL {
             match candidates[id.index()] {
                 Candidate::Default => {
                     resolved[id.index()] = Some(id.default_chord());
                 }
-                Candidate::Explicit(chord) if id.is_essential() && chord == id.default_chord() => {
+                Candidate::Explicit(chord) if chord == id.default_chord() => {
                     resolved[id.index()] = Some(chord);
                 }
                 Candidate::Explicit(_) | Candidate::ExplicitUnbound => {}
@@ -1259,12 +1259,7 @@ impl Keymap {
             }
             if let Some(owner) = owner_of(&resolved, chord) {
                 let raw = raw_slots[id.index()].clone().unwrap_or_default();
-                let message = format_config_conflict(chord, owner);
-                warnings.push(KeymapWarning {
-                    id,
-                    value: raw,
-                    message,
-                });
+                let mut message = format_config_conflict(chord, owner);
                 let default_chord = id.default_chord();
                 match owner_of(&resolved, default_chord) {
                     None => resolved[id.index()] = Some(default_chord),
@@ -1286,13 +1281,24 @@ impl Keymap {
                             ),
                         });
                     }
-                    Some(_) => {
+                    Some(default_holder) => {
                         // Default was already claimed by an earlier valid
                         // override; leave this optional action unbound to
                         // preserve strict 1:1 uniqueness.
+                        message.push_str(&format!(
+                            "; fallback default {default_chord} is held by {} ('{}'), leaving {} unbound",
+                            default_holder.config_key(),
+                            default_holder.label(),
+                            id.config_key()
+                        ));
                         resolved[id.index()] = None;
                     }
                 }
+                warnings.push(KeymapWarning {
+                    id,
+                    value: raw,
+                    message,
+                });
             } else {
                 resolved[id.index()] = Some(chord);
             }
@@ -1331,8 +1337,14 @@ impl Keymap {
 
         let mut assigned = [None; ShortcutId::COUNT];
         for id in ShortcutId::ALL {
-            if matches!(candidates[id.index()], Candidate::Default) {
-                assigned[id.index()] = Some(id.default_chord());
+            match candidates[id.index()] {
+                Candidate::Default => {
+                    assigned[id.index()] = Some(id.default_chord());
+                }
+                Candidate::Explicit(chord) if chord == id.default_chord() => {
+                    assigned[id.index()] = Some(chord);
+                }
+                Candidate::Explicit(_) | Candidate::ExplicitUnbound => {}
             }
         }
 
@@ -1341,6 +1353,9 @@ impl Keymap {
             let Candidate::Explicit(chord) = candidates[id.index()] else {
                 continue;
             };
+            if assigned[id.index()] == Some(chord) {
+                continue;
+            }
             if let Some(existing) = owner_of(&assigned, chord)
                 && existing != id
             {
@@ -1928,6 +1943,7 @@ mod tests {
             (ShortcutId::OpenSettings, Some("Ctrl+,")),
         ]);
         assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].id, ShortcutId::CommandPalette);
         assert_eq!(
             own_default.get(ShortcutId::OpenSettings),
             Some("Ctrl+,".parse().unwrap())
@@ -1935,6 +1951,110 @@ mod tests {
         assert_eq!(
             own_default.get(ShortcutId::CommandPalette),
             Some("Ctrl+K".parse().unwrap())
+        );
+
+        // (h) Non-essential A (lower index) claiming B's default while B explicitly
+        // repeats its own default keeps B on its own default and warns on A.
+        let (non_essential_own, warnings) = Keymap::load_from_overrides([
+            (ShortcutId::SplitRight, Some("Ctrl+Shift+-")),
+            (ShortcutId::SplitDown, Some("Ctrl+Shift+-")),
+        ]);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].id, ShortcutId::SplitRight);
+        assert!(warnings[0].message.contains("shortcut-split-down"));
+        assert!(warnings[0].message.contains("Split down"));
+        assert_eq!(
+            non_essential_own.get(ShortcutId::SplitDown),
+            Some("Ctrl+Shift+-".parse().unwrap())
+        );
+        assert_eq!(
+            non_essential_own.get(ShortcutId::SplitRight),
+            Some("Ctrl+Shift+\\".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn three_way_swaps_and_broken_essential_cycle() {
+        // Cycle direction 1: SplitRight -> SplitDown -> ClosePane -> SplitRight.
+        let overrides_fwd = [
+            (ShortcutId::SplitRight, Some("Ctrl+Shift+-")),
+            (ShortcutId::SplitDown, Some("Ctrl+Shift+W")),
+            (ShortcutId::ClosePane, Some("Ctrl+Shift+\\")),
+        ];
+        let (fwd, warnings) = Keymap::load_from_overrides(overrides_fwd);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(
+            fwd.get(ShortcutId::SplitRight),
+            Some("Ctrl+Shift+-".parse().unwrap())
+        );
+        assert_eq!(
+            fwd.get(ShortcutId::SplitDown),
+            Some("Ctrl+Shift+W".parse().unwrap())
+        );
+        assert_eq!(
+            fwd.get(ShortcutId::ClosePane),
+            Some("Ctrl+Shift+\\".parse().unwrap())
+        );
+        Keymap::validate_overrides(overrides_fwd).unwrap();
+
+        // Cycle direction 2: SplitRight -> ClosePane -> SplitDown -> SplitRight.
+        let overrides_rev = [
+            (ShortcutId::SplitRight, Some("Ctrl+Shift+W")),
+            (ShortcutId::ClosePane, Some("Ctrl+Shift+-")),
+            (ShortcutId::SplitDown, Some("Ctrl+Shift+\\")),
+        ];
+        let (rev, warnings) = Keymap::load_from_overrides(overrides_rev);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(
+            rev.get(ShortcutId::SplitRight),
+            Some("Ctrl+Shift+W".parse().unwrap())
+        );
+        assert_eq!(
+            rev.get(ShortcutId::ClosePane),
+            Some("Ctrl+Shift+-".parse().unwrap())
+        );
+        assert_eq!(
+            rev.get(ShortcutId::SplitDown),
+            Some("Ctrl+Shift+\\".parse().unwrap())
+        );
+        Keymap::validate_overrides(overrides_rev).unwrap();
+
+        // Broken 3-way cycle involving an essential and an invalid third leg:
+        // CommandPalette claims SplitRight's default, SplitRight claims
+        // ClosePane's default, and ClosePane fails Pass 1 (Ctrl+C blocked).
+        let (broken, warnings) = Keymap::load_from_overrides([
+            (ShortcutId::CommandPalette, Some("Ctrl+Shift+\\")),
+            (ShortcutId::SplitRight, Some("Ctrl+Shift+W")),
+            (ShortcutId::ClosePane, Some("Ctrl+C")),
+        ]);
+        assert_eq!(warnings.len(), 2);
+        let split_warning = warnings
+            .iter()
+            .find(|w| w.id == ShortcutId::SplitRight)
+            .expect("expected conflict warning on SplitRight");
+        assert!(split_warning.message.contains("shortcut-close-pane"));
+        assert!(
+            split_warning
+                .message
+                .contains("fallback default Ctrl+Shift+\\ is held by shortcut-command-palette"),
+            "got: {}",
+            split_warning.message
+        );
+        assert!(
+            split_warning
+                .message
+                .contains("leaving shortcut-split-right unbound"),
+            "got: {}",
+            split_warning.message
+        );
+        assert_eq!(
+            broken.get(ShortcutId::CommandPalette),
+            Some("Ctrl+Shift+\\".parse().unwrap())
+        );
+        assert_eq!(broken.get(ShortcutId::SplitRight), None);
+        assert_eq!(
+            broken.get(ShortcutId::ClosePane),
+            Some(ShortcutId::ClosePane.default_chord())
         );
     }
 
@@ -1963,5 +2083,24 @@ mod tests {
             .unwrap_err();
         assert_eq!(stolen.len(), 1);
         assert_eq!(stolen[0].existing, ShortcutId::ClosePane);
+
+        // Explicit own-default reservation blames the lower-index thief (A), not B.
+        let own_non_essential = Keymap::validate_overrides([
+            (ShortcutId::SplitRight, Some("Ctrl+Shift+-")),
+            (ShortcutId::SplitDown, Some("Ctrl+Shift+-")),
+        ])
+        .unwrap_err();
+        assert_eq!(own_non_essential.len(), 1);
+        assert_eq!(own_non_essential[0].id, ShortcutId::SplitRight);
+        assert_eq!(own_non_essential[0].existing, ShortcutId::SplitDown);
+
+        let own_essential = Keymap::validate_overrides([
+            (ShortcutId::CommandPalette, Some("Ctrl+,")),
+            (ShortcutId::OpenSettings, Some("Ctrl+,")),
+        ])
+        .unwrap_err();
+        assert_eq!(own_essential.len(), 1);
+        assert_eq!(own_essential[0].id, ShortcutId::CommandPalette);
+        assert_eq!(own_essential[0].existing, ShortcutId::OpenSettings);
     }
 }
