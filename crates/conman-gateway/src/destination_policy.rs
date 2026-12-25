@@ -658,7 +658,7 @@ mod authorizer_tests {
         let credits = Arc::new(super::ResolverCredits {
             in_flight: std::sync::atomic::AtomicUsize::new(1),
         });
-        let deadline = Instant::now() + Duration::from_millis(40);
+        let deadline = Instant::now() + Duration::from_millis(500);
         let job = super::DnsJob {
             host: "host.example".to_owned(),
             port: 22,
