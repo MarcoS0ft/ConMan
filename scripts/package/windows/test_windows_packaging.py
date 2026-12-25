@@ -76,22 +76,31 @@ class MsiVersionTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("pwsh") or shutil.which("powershell"), "PowerShell required")
 class ResolveVpkDotNetTests(unittest.TestCase):
     def _create_mock_dotnet(
-        self, directory: Path, sdk_version: str | None, runtimes: list[str]
+        self,
+        directory: Path,
+        sdk_version: str | None,
+        runtimes: list[str],
+        list_runtimes_exit: int = 0,
     ) -> Path:
         if os.name == "nt":
             script = directory / "dotnet.cmd"
             lines = ["@echo off"]
             lines.append('if "%~1"=="--version" (')
             if sdk_version is None:
+                lines.append("  echo No .NET SDKs were found. 1>&2")
                 lines.append("  exit /b 145")
             else:
                 lines.append(f"  echo {sdk_version}")
                 lines.append("  exit /b 0")
             lines.append(")")
             lines.append('if "%~1"=="--list-runtimes" (')
-            for runtime in runtimes:
-                lines.append(f"  echo {runtime}")
-            lines.append("  exit /b 0")
+            if list_runtimes_exit != 0:
+                lines.append("  echo Failed to enumerate runtimes. 1>&2")
+                lines.append(f"  exit /b {list_runtimes_exit}")
+            else:
+                for runtime in runtimes:
+                    lines.append(f"  echo {runtime}")
+                lines.append("  exit /b 0")
             lines.append(")")
             lines.append("exit /b 1")
             script.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
@@ -100,13 +109,18 @@ class ResolveVpkDotNetTests(unittest.TestCase):
         script = directory / "dotnet"
         lines = ["#!/bin/sh", 'case "$1" in', "  --version)"]
         if sdk_version is None:
+            lines.append("    printf '%s\\n' 'No .NET SDKs were found.' >&2")
             lines.append("    exit 145 ;;")
         else:
             lines.append(f"    printf '%s\\n' {json.dumps(sdk_version)} ;;")
         lines.append("  --list-runtimes)")
-        for runtime in runtimes:
-            lines.append(f"    printf '%s\\n' {json.dumps(runtime)}")
-        lines.append("    ;;")
+        if list_runtimes_exit != 0:
+            lines.append("    printf '%s\\n' 'Failed to enumerate runtimes.' >&2")
+            lines.append(f"    exit {list_runtimes_exit} ;;")
+        else:
+            for runtime in runtimes:
+                lines.append(f"    printf '%s\\n' {json.dumps(runtime)}")
+            lines.append("    ;;")
         lines.append("  *) exit 1 ;;")
         lines.append("esac")
         script.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -114,7 +128,10 @@ class ResolveVpkDotNetTests(unittest.TestCase):
         return script
 
     def _run_resolve_vpk(
-        self, sdk_version: str | None, runtimes: list[str]
+        self,
+        sdk_version: str | None,
+        runtimes: list[str],
+        list_runtimes_exit: int = 0,
     ) -> tuple[subprocess.CompletedProcess[str], Path]:
         shell = shutil.which("pwsh") or shutil.which("powershell")
         assert shell is not None
@@ -125,7 +142,7 @@ class ResolveVpkDotNetTests(unittest.TestCase):
         with zipfile.ZipFile(nupkg, "w") as archive:
             archive.writestr("tools/net8.0/any/vpk.dll", b"stub")
         digest = hashlib.sha256(nupkg.read_bytes()).hexdigest()
-        mock_dotnet = self._create_mock_dotnet(tmp, sdk_version, runtimes)
+        mock_dotnet = self._create_mock_dotnet(tmp, sdk_version, runtimes, list_runtimes_exit)
 
         def ps_quote(value: str) -> str:
             return "'" + value.replace("'", "''") + "'"
@@ -144,15 +161,11 @@ class ResolveVpkDotNetTests(unittest.TestCase):
             f"$res = Resolve-Vpk -RequestedPath {ps_quote(str(nupkg))}; "
             "$res | ConvertTo-Json -Compress"
         )
+        env = {**os.environ, "TMPDIR": str(tmp), "TEMP": str(tmp), "TMP": str(tmp)}
         proc = subprocess.run(
             [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", pwsh_cmd],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, env=env,
         )
-        if proc.returncode == 0:
-            payload = json.loads(proc.stdout.strip())
-            extract_root = Path(payload["File"]).parents[3]
-            if extract_root.name.startswith("conman-vpk-1.2.0-"):
-                self.addCleanup(shutil.rmtree, extract_root, True)
         return proc, mock_dotnet
 
     def test_selects_highest_net8_runtime_when_newer_sdk_installed(self) -> None:
@@ -207,6 +220,13 @@ class ResolveVpkDotNetTests(unittest.TestCase):
             payload["Prefix"],
             [str(mock_dotnet), "exec", "--fx-version", "8.0.14"],
         )
+
+    def test_fails_loudly_when_list_runtimes_exits_nonzero(self) -> None:
+        proc, _ = self._run_resolve_vpk("10.0.303", [], list_runtimes_exit=42)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Failed to list dotnet runtimes", proc.stderr)
+        self.assertIn("exit code 42", proc.stderr)
+        self.assertNotIn("NativeCommandError", proc.stderr)
 
 
 class WindowsPackagingContracts(unittest.TestCase):

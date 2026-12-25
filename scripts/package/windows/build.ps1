@@ -103,15 +103,23 @@ function Resolve-Vpk {
         Where-Object { $_.FullName -match "[\\/]tools[\\/]net8\.0[\\/]any[\\/]vpk\.dll$" } |
         Select-Object -First 1
     if (-not $dll) { throw "Pinned vpk package contains no net8.0 vpk.dll" }
-    $dotnet = if ($DotNetPath) { $DotNetPath } else { (Get-Command dotnet.exe -ErrorAction SilentlyContinue).Source }
+    $dotnet = if ($DotNetPath) {
+        $DotNetPath
+    } else {
+        $dotnetCmd = Get-Command dotnet.exe -ErrorAction SilentlyContinue
+        if ($dotnetCmd) { $dotnetCmd.Source } else { $null }
+    }
     if (-not $dotnet -or -not (Test-Path -LiteralPath $dotnet -PathType Leaf)) {
         throw "dotnet 8 is required to run pinned Velopack vpk.dll"
     }
-    $sdkVersion = ((& $dotnet --version 2>$null) -join " ").Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $sdkVersion) { $sdkVersion = "unknown" }
-    $runtimeLines = @(& $dotnet --list-runtimes)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to list dotnet runtimes using '$dotnet' (exit code $LASTEXITCODE)"
+    $sdkOut = & { $ErrorActionPreference = "Continue"; & $dotnet --version 2>$null }
+    $sdkCode = $LASTEXITCODE
+    $sdkVersion = ($sdkOut -join " ").Trim()
+    if ($sdkCode -ne 0 -or -not $sdkVersion) { $sdkVersion = "unknown" }
+    $runtimeLines = @(& { $ErrorActionPreference = "Continue"; & $dotnet --list-runtimes 2>$null })
+    $rtCode = $LASTEXITCODE
+    if ($rtCode -ne 0) {
+        throw "Failed to list dotnet runtimes using '$dotnet' (exit code $rtCode)"
     }
     $netCoreRuntimes = @()
     $net8Versions = @()
