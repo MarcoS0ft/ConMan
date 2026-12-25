@@ -17,8 +17,21 @@ use unicode_script::Script;
 
 use super::{CellMetrics, FONT_BOLD, FONT_BOLD_ITALIC, FONT_ITALIC, FONT_REGULAR, FONT_SYMBOLS};
 
+const BUNDLED_BASE_FAMILY: &str = "JetBrains Mono";
 const SYMBOLS_FAMILY: &str = "Symbols Nerd Font Mono";
 const PRIMARY_METRICS_SAMPLE: char = 'M';
+
+/// Map the persisted legacy default alias (`"JetBrainsMono Nerd Font Mono"`)
+/// onto the unpatched bundled `"JetBrains Mono"` base family so Powerline and
+/// Nerd Font glyphs come from the single `SymbolsNerdFontMono-Regular.ttf`
+/// fallback without changing the user-facing setting value.
+fn fontdb_family_name(requested: &str) -> &str {
+    if requested.eq_ignore_ascii_case(DEFAULT_TERMINAL_FONT_FAMILY) {
+        BUNDLED_BASE_FAMILY
+    } else {
+        requested
+    }
+}
 
 fn extend_with_new<T: Eq + Hash>(set: &mut HashSet<T>, items: impl IntoIterator<Item = T>) -> bool {
     let before = set.len();
@@ -160,7 +173,10 @@ impl TerminalFontSystem {
             .get_or_init(|| {
                 let started = Instant::now();
                 let backend = CosmicTextBackend::new_bundled_only();
-                let families = vec![DEFAULT_TERMINAL_FONT_FAMILY.to_owned()];
+                let families = vec![
+                    DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+                    BUNDLED_BASE_FAMILY.to_owned(),
+                ];
                 tracing::info!(
                     elapsed_ms = started.elapsed().as_millis(),
                     family_count = families.len(),
@@ -405,26 +421,26 @@ impl CosmicTextBackend {
             if !bundled {
                 continue;
             }
-            if face
-                .families
-                .iter()
-                .any(|(name, _)| name == DEFAULT_TERMINAL_FONT_FAMILY)
-            {
+            if face.families.iter().any(|(name, _)| {
+                name == BUNDLED_BASE_FAMILY || name == DEFAULT_TERMINAL_FONT_FAMILY
+            }) {
                 bundled_base.insert(face.id);
             } else if face.families.iter().any(|(name, _)| name == SYMBOLS_FAMILY) {
                 bundled_symbols.insert(face.id);
             }
         }
         // `new_with_fonts` scans the OS before adding supplied binaries. Remove installed
-        // duplicates of the two bundled family names so CSS matching cannot put an arbitrary
-        // system copy ahead of ConMan's pinned faces.
+        // duplicates of the bundled family names (and legacy alias) so CSS matching cannot
+        // put an arbitrary system copy ahead of ConMan's pinned faces.
         let installed_duplicates = db
             .faces()
             .filter(|face| !matches!(face.source, fontdb::Source::Binary(_)))
             .filter(|face| {
-                face.families
-                    .iter()
-                    .any(|(name, _)| name == DEFAULT_TERMINAL_FONT_FAMILY || name == SYMBOLS_FAMILY)
+                face.families.iter().any(|(name, _)| {
+                    name == DEFAULT_TERMINAL_FONT_FAMILY
+                        || name == BUNDLED_BASE_FAMILY
+                        || name == SYMBOLS_FAMILY
+                })
             })
             .map(|face| face.id)
             .collect::<Vec<_>>();
@@ -472,7 +488,7 @@ impl CosmicTextBackend {
         preferred_family: &str,
         physical_px: f32,
     ) -> Result<CellMetrics, String> {
-        let family = Family::Name(preferred_family);
+        let family = Family::Name(fontdb_family_name(preferred_family));
         let id = system
             .db()
             .query(&fontdb::Query {
@@ -531,7 +547,9 @@ impl CosmicTextBackend {
         buffer.set_size(None, Some(metrics.line_height));
         buffer.set_text(
             request.grapheme,
-            &request.style.attrs(request.preferred_family),
+            &request
+                .style
+                .attrs(fontdb_family_name(request.preferred_family)),
             Shaping::Advanced,
             None,
         );
@@ -636,7 +654,7 @@ impl CosmicTextBackend {
 
     fn notdef(&mut self, request: &FontRequest<'_>) -> RasterizedCluster {
         let (weight, style) = request.style.weight_and_style();
-        let family = Family::Name(request.preferred_family);
+        let family = Family::Name(fontdb_family_name(request.preferred_family));
         let Some(id) = self.primary.db().query(&fontdb::Query {
             families: &[family],
             weight,
@@ -990,5 +1008,165 @@ mod tests {
         );
         assert_eq!(fonts.resolve_family("cascadia mono"), "Cascadia Mono");
         assert_eq!(fonts.resolve_family("Fira Code"), "Fira Code");
+    }
+
+    #[test]
+    fn all_four_bundled_weights_load_with_matching_monospace_advance() {
+        let mut backend = CosmicTextBackend::new_bundled_only();
+        assert_eq!(
+            backend.bundled_base.len(),
+            4,
+            "expected Regular, Bold, Italic, and BoldItalic bundled base faces"
+        );
+        assert_eq!(
+            backend.bundled_symbols.len(),
+            1,
+            "expected exactly one bundled symbols fallback face"
+        );
+
+        let mut seen_ids = HashSet::new();
+        let mut expected_advance = None;
+        for style in [
+            FontStyle::Regular,
+            FontStyle::Bold,
+            FontStyle::Italic,
+            FontStyle::BoldItalic,
+        ] {
+            let (weight, slant) = style.weight_and_style();
+            let id = backend
+                .primary
+                .db()
+                .query(&fontdb::Query {
+                    families: &[Family::Name(BUNDLED_BASE_FAMILY)],
+                    weight,
+                    stretch: fontdb::Stretch::Normal,
+                    style: slant,
+                })
+                .expect("bundled weight must resolve");
+            assert!(
+                backend.bundled_base.contains(&id),
+                "{style:?} must resolve to a bundled base face"
+            );
+            assert!(
+                seen_ids.insert(id),
+                "{style:?} must resolve to a distinct face id"
+            );
+            let font = backend
+                .primary
+                .get_font(id, weight)
+                .expect("bundled face must load");
+            let swash = font.as_swash();
+            let metrics = swash.metrics(&[]);
+            let glyph_metrics = swash.glyph_metrics(&[]);
+            let charmap = swash.charmap();
+            let m_glyph = charmap.map(PRIMARY_METRICS_SAMPLE);
+            assert_ne!(m_glyph, 0, "{style:?} must map 'M'");
+            let advance = glyph_metrics.advance_width(m_glyph);
+            assert_eq!(metrics.units_per_em, 1000, "{style:?} units_per_em");
+            if let Some(expected) = expected_advance {
+                assert_eq!(advance, expected, "{style:?} advance width mismatch");
+            } else {
+                expected_advance = Some(advance);
+            }
+            for ch in ' '..='~' {
+                let gid = charmap.map(ch);
+                assert_ne!(gid, 0, "{style:?} missing printable ASCII {ch:?}");
+                assert_eq!(
+                    glyph_metrics.advance_width(gid),
+                    advance,
+                    "{style:?} non-monospace advance for {ch:?}"
+                );
+            }
+        }
+        assert_eq!(expected_advance, Some(600.0));
+    }
+
+    #[test]
+    fn nerd_font_pua_and_powerline_fall_back_to_symbols_for_both_family_names() {
+        let mut backend = CosmicTextBackend::new_bundled_only();
+        for family in [DEFAULT_TERMINAL_FONT_FAMILY, BUNDLED_BASE_FAMILY] {
+            for style in [
+                FontStyle::Regular,
+                FontStyle::Bold,
+                FontStyle::Italic,
+                FontStyle::BoldItalic,
+            ] {
+                for grapheme in ["A", "~", "─", "│", "┌", "\u{E0B0}", "\u{E0A0}"] {
+                    let cluster = backend
+                        .rasterize(FontRequest {
+                            grapheme,
+                            style,
+                            physical_px: 16.0,
+                            preferred_family: family,
+                        })
+                        .expect("base glyph rasterization must succeed");
+                    assert!(
+                        cluster.has_ink(),
+                        "{grapheme} ({family}, {style:?}) must have ink"
+                    );
+                    assert_eq!(
+                        cluster.source,
+                        GlyphSource::BundledBase,
+                        "{grapheme} ({family}, {style:?}) must come from JetBrains Mono base"
+                    );
+                }
+
+                for grapheme in ["\u{E0B4}", "\u{EAB4}", "\u{F07B}", "\u{F113}", "\u{EA60}"] {
+                    let cluster = backend
+                        .rasterize(FontRequest {
+                            grapheme,
+                            style,
+                            physical_px: 16.0,
+                            preferred_family: family,
+                        })
+                        .expect("symbols fallback rasterization must succeed");
+                    assert!(
+                        cluster.has_ink(),
+                        "{grapheme} ({family}, {style:?}) must produce visible pixels"
+                    );
+                    assert_eq!(
+                        cluster.source,
+                        GlyphSource::BundledSymbols,
+                        "{grapheme} ({family}, {style:?}) must fall back to SymbolsNerdFontMono"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bundled_font_selection_supports_legacy_alias_and_jetbrains_mono() {
+        let mut backend = CosmicTextBackend::new_bundled_only();
+        let families = backend.available_monospace_families();
+        assert_eq!(
+            families,
+            vec![
+                DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+                BUNDLED_BASE_FAMILY.to_owned(),
+            ]
+        );
+        let alias_metrics = backend
+            .primary_metrics(DEFAULT_TERMINAL_FONT_FAMILY, 16.0)
+            .expect("legacy alias metrics");
+        let base_metrics = backend
+            .primary_metrics(BUNDLED_BASE_FAMILY, 16.0)
+            .expect("JetBrains Mono metrics");
+        assert_eq!(alias_metrics, base_metrics);
+
+        let fonts = TerminalFontSystem::with_test_backend(backend, families);
+        assert_eq!(
+            fonts.resolve_family("JetBrainsMono Nerd Font Mono"),
+            DEFAULT_TERMINAL_FONT_FAMILY
+        );
+        assert_eq!(
+            fonts.resolve_family("jetbrainsmono nerd font mono"),
+            DEFAULT_TERMINAL_FONT_FAMILY
+        );
+        assert_eq!(fonts.resolve_family("JetBrains Mono"), BUNDLED_BASE_FAMILY);
+        assert_eq!(fonts.resolve_family("jetbrains mono"), BUNDLED_BASE_FAMILY);
+        assert_eq!(
+            fonts.resolve_family("Unknown Missing Font"),
+            DEFAULT_TERMINAL_FONT_FAMILY
+        );
     }
 }
