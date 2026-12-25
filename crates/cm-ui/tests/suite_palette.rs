@@ -1024,6 +1024,34 @@ fn palette_native_escape_and_scrim_after_live_edit_restore_session_focus() {
         keys_before_scrim + 1,
         "scrim dismiss after live palette edit must restore focus to the active session"
     );
+
+    // 3. Activating Find from Ctrl+K and dismissing Ctrl+K with Escape while Find is open
+    //    must both keep TerminalSurface focused so typed characters route into terminal-search-query.
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("find");
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(2);
+    assert!(h.ui.get_terminal_search_open());
+    dispatch_text(&h.ui, "abc");
+    assert_eq!(
+        h.ui.get_terminal_search_query().as_str(),
+        "abc",
+        "activating Find from Ctrl+K must restore TerminalSurface focus for SearchOverlay"
+    );
+
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    dispatch_key_pair(&h.ui, Key::Escape);
+    pump_ticks(2);
+    assert!(!h.ui.get_palette_open());
+    assert!(h.ui.get_terminal_search_open());
+    dispatch_text(&h.ui, "d");
+    assert_eq!(
+        h.ui.get_terminal_search_query().as_str(),
+        "abcd",
+        "dismissing Ctrl+K with Escape while Find is open must route typed keys to terminal-search-query"
+    );
 }
 
 fn palette_disabled_stepper_pointer_click_does_not_leak_to_row() {

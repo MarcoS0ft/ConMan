@@ -196,7 +196,6 @@ fn wire_palette_closed(ctx: &Ctx) {
                     || ui.get_tab_rename_open()
                     || ui.get_blocking_modal_open()
                     || ui.get_broadcast_target_open()
-                    || ui.get_terminal_search_open()
                     || (ui.get_editable_focus_active()
                         && ui.get_editable_focus_revision() != editable_rev)
                 {
