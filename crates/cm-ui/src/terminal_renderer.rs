@@ -13,8 +13,10 @@
 //! thread that owns the (`!Send`) VT engine; only the buffer crosses to the UI thread.
 //!
 //! ## Fonts (bundled, see `assets/fonts/`)
-//! Base: JetBrains Mono Nerd Font Mono (regular/bold/italic/bold-italic), SIL OFL-1.1.
+//! Base: JetBrains Mono (regular/bold/italic/bold-italic), SIL OFL-1.1.
 //! Fallback: Symbols Nerd Font Mono, MIT, followed by best-effort installed system fonts.
+//! The setting alias `"JetBrainsMono Nerd Font Mono"` maps to the bundled base font
+//! so existing configs keep working while avoiding 4x duplicated Nerd Font glyphs.
 //! A selected family is preferred rather than exclusive; the primary regular face alone
 //! determines terminal geometry.
 
@@ -33,12 +35,10 @@ use font_backend::{FontRequest, FontStyle, GlyphPixels, RasterizedCluster, Raste
 const GLYPH_ATLAS_ENTRY_CAP: usize = 2_048;
 
 // ── Bundled fonts ───────────────────────────────────────────────────────────────────
-static FONT_REGULAR: &[u8] =
-    include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf");
-static FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Bold.ttf");
-static FONT_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Italic.ttf");
-static FONT_BOLD_ITALIC: &[u8] =
-    include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-BoldItalic.ttf");
+static FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+static FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
+static FONT_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf");
+static FONT_BOLD_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf");
 static FONT_SYMBOLS: &[u8] = include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
 
 /// An RGB color (no alpha; the buffer is composited opaque).
