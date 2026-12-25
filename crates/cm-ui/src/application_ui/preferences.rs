@@ -87,6 +87,8 @@ pub(super) fn wire_preferences(ui: &crate::AppWindow, shared: &SharedUiState) {
                 query.as_str(),
                 ui.get_native_settings_available(),
                 ui.get_agent_mode_available(),
+                ui.get_pane_detach_available(),
+                ui.get_pane_broadcast_available(),
             );
             ui.set_settings_filter(mask);
         }

@@ -33,13 +33,16 @@ fn matches_tokens(tokens: &[String], haystack: &str) -> bool {
 /// Splits `query` on ASCII whitespace into lowercase tokens; a row matches when
 /// **every** token appears in its combined section title, label, helper copy,
 /// and option synonyms. Capability flags (`native_settings_available`,
-/// `agent_mode_available`) ensure hidden controls never produce false matches
-/// on WASM or non-`agent-mode` builds.
+/// `agent_mode_available`, `detach_available`, `broadcast_available`) ensure
+/// hidden or unavailable controls never produce false matches on WASM or
+/// non-`agent-mode` builds.
 #[must_use]
 pub fn compute_settings_filter(
     query: &str,
     native_settings_available: bool,
     agent_mode_available: bool,
+    detach_available: bool,
+    broadcast_available: bool,
 ) -> SettingsFilterMask {
     let tokens: Vec<String> = query
         .split_ascii_whitespace()
@@ -180,10 +183,21 @@ pub fn compute_settings_filter(
     );
 
     // Keyboard shortcuts
-    let row_shortcuts = row_match(
-        true,
-        "keyboard shortcuts keymap hotkeys ctrl shift global split right down close pane detach broadcast focus new tab side panel open settings command palette switch tab jump home",
-    );
+    let shortcuts_haystack = match (detach_available, broadcast_available) {
+        (true, true) => {
+            "keyboard shortcuts keymap hotkeys ctrl shift global split right down close pane detach broadcast focus new tab side panel open settings command palette switch tab jump home"
+        }
+        (true, false) => {
+            "keyboard shortcuts keymap hotkeys ctrl shift global split right down close pane detach focus new tab side panel open settings command palette switch tab jump home"
+        }
+        (false, true) => {
+            "keyboard shortcuts keymap hotkeys ctrl shift global split right down close pane broadcast focus new tab side panel open settings command palette switch tab jump home"
+        }
+        (false, false) => {
+            "keyboard shortcuts keymap hotkeys ctrl shift global split right down close pane focus new tab side panel open settings command palette switch tab jump home"
+        }
+    };
+    let row_shortcuts = row_match(true, shortcuts_haystack);
 
     let sec_appearance = row_theme || row_accent || row_density;
     let sec_terminal = row_terminal_theme
@@ -272,7 +286,7 @@ mod tests {
 
     #[test]
     fn empty_query_matches_all_available_sections_and_rows() {
-        let full = compute_settings_filter("", true, true);
+        let full = compute_settings_filter("", true, true, true, true);
         assert!(full.any_match);
         assert!(full.sec_appearance && full.row_theme && full.row_accent && full.row_density);
         assert!(full.sec_terminal && full.row_font_family && full.row_shell_path);
@@ -280,7 +294,7 @@ mod tests {
         assert!(full.sec_security && full.sec_rendering && full.sec_agent_mode);
         assert!(full.sec_config_file && full.sec_about && full.sec_shortcuts);
 
-        let browser = compute_settings_filter("   ", false, false);
+        let browser = compute_settings_filter("   ", false, false, false, false);
         assert!(browser.any_match);
         assert!(browser.sec_appearance && browser.sec_terminal && browser.sec_confirmations);
         assert!(browser.sec_about && browser.sec_shortcuts);
@@ -291,45 +305,81 @@ mod tests {
 
     #[test]
     fn multi_token_search_matches_label_and_helper_text() {
-        let padding = compute_settings_filter("padding", true, true);
+        let padding = compute_settings_filter("padding", true, true, true, true);
         assert!(padding.any_match);
         assert!(padding.sec_appearance);
         assert!(padding.row_density);
         assert!(!padding.row_theme);
         assert!(!padding.sec_terminal);
 
-        let host_key = compute_settings_filter("HOST   key", true, true);
+        let host_key = compute_settings_filter("HOST   key", true, true, true, true);
         assert!(host_key.any_match);
         assert!(host_key.sec_security);
         assert!(host_key.row_auto_accept_ssh);
         assert!(!host_key.row_auto_accept_rdp);
         assert!(!host_key.sec_appearance);
 
-        let config = compute_settings_filter("conman.ini", true, true);
+        let config = compute_settings_filter("conman.ini", true, true, true, true);
         assert!(config.any_match);
         assert!(config.sec_config_file);
         assert!(config.row_config_actions);
         assert!(!config.sec_terminal);
 
-        let none = compute_settings_filter("zzzz-no-such-setting", true, true);
+        let none = compute_settings_filter("zzzz-no-such-setting", true, true, true, true);
         assert!(!none.any_match);
         assert!(!none.sec_appearance && !none.sec_terminal && !none.sec_shortcuts);
     }
 
     #[test]
     fn capability_gating_prevents_hidden_rows_from_matching() {
-        let wasm_host_key = compute_settings_filter("host key", false, false);
+        let wasm_host_key = compute_settings_filter("host key", false, false, false, false);
         assert!(!wasm_host_key.any_match);
         assert!(!wasm_host_key.sec_security);
 
-        let no_agent_mcp = compute_settings_filter("mcp", true, false);
+        let no_agent_mcp = compute_settings_filter("mcp", true, false, true, true);
         assert!(!no_agent_mcp.any_match);
         assert!(!no_agent_mcp.sec_agent_mode);
 
-        let with_agent_mcp = compute_settings_filter("mcp", true, true);
+        let with_agent_mcp = compute_settings_filter("mcp", true, true, true, true);
         assert!(with_agent_mcp.any_match);
         assert!(with_agent_mcp.sec_agent_mode);
         assert!(with_agent_mcp.row_agent_mode_enable);
         assert!(with_agent_mcp.row_agent_mode_scopes);
+    }
+
+    #[test]
+    fn shortcut_detach_and_broadcast_tokens_follow_capability_flags() {
+        // Browser: neither detach nor broadcast available -> no matches at all.
+        let browser_detach = compute_settings_filter("detach", false, false, false, false);
+        assert!(!browser_detach.any_match);
+        assert!(!browser_detach.row_shortcuts);
+
+        let browser_broadcast = compute_settings_filter("broadcast", false, false, false, false);
+        assert!(!browser_broadcast.any_match);
+        assert!(!browser_broadcast.row_shortcuts);
+
+        // Detach only.
+        let detach_only_d = compute_settings_filter("detach", false, false, true, false);
+        assert!(detach_only_d.any_match && detach_only_d.row_shortcuts);
+        let detach_only_b = compute_settings_filter("broadcast", false, false, true, false);
+        assert!(!detach_only_b.any_match && !detach_only_b.row_shortcuts);
+
+        // Broadcast only.
+        let bc_only_d = compute_settings_filter("detach", false, false, false, true);
+        assert!(!bc_only_d.any_match && !bc_only_d.row_shortcuts);
+        let bc_only_b = compute_settings_filter("broadcast", false, false, false, true);
+        assert!(bc_only_b.any_match && bc_only_b.row_shortcuts);
+
+        // Native: both available.
+        let native_d = compute_settings_filter("detach", true, false, true, true);
+        assert!(native_d.any_match && native_d.row_shortcuts);
+        let native_b = compute_settings_filter("broadcast", true, false, true, true);
+        assert!(native_b.any_match && native_b.row_shortcuts);
+
+        // Agent-mode broadcast scope stays independent of shortcut broadcast gating.
+        let agent_only_b = compute_settings_filter("broadcast", true, true, false, false);
+        assert!(agent_only_b.any_match);
+        assert!(agent_only_b.row_agent_mode_scopes);
+        assert!(!agent_only_b.row_shortcuts);
     }
 }

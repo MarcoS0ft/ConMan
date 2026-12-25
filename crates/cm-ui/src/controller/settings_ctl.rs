@@ -240,6 +240,8 @@ fn wire_settings_search_edited(ctx: &Ctx) {
                 query.as_str(),
                 ui.get_native_settings_available(),
                 ui.get_agent_mode_available(),
+                ui.get_pane_detach_available(),
+                ui.get_pane_broadcast_available(),
             );
             ui.set_settings_filter(mask);
         }
