@@ -918,6 +918,7 @@ pub(super) fn revoke_control_for_error(
             super::sessions::invalidate_rdp_geometry(shared);
             update_control_request_availability(ui, shared);
             super::sessions::refresh_session_actions(ui, shared);
+            super::palette::refresh_open_normal_palette(ui, shared);
         }
         AppError::StaleEpoch => {
             let mut state = shared.borrow_mut();
@@ -931,6 +932,7 @@ pub(super) fn revoke_control_for_error(
             super::sessions::invalidate_rdp_geometry(shared);
             update_control_request_availability(ui, shared);
             super::sessions::refresh_session_actions(ui, shared);
+            super::palette::refresh_open_normal_palette(ui, shared);
         }
         _ => {}
     }
@@ -1019,6 +1021,7 @@ fn handle_notification(
                 super::sessions::invalidate_rdp_geometry(shared);
             }
             super::sessions::refresh_session_actions(ui, shared);
+            super::palette::refresh_open_normal_palette(ui, shared);
             if writable && !was_writable {
                 super::sessions::resample_rdp_surface(ui);
             }
@@ -1049,6 +1052,7 @@ fn handle_notification(
             super::sessions::invalidate_rdp_geometry(shared);
             ui.set_workspace_writable(false);
             super::sessions::refresh_session_actions(ui, shared);
+            super::palette::refresh_open_normal_palette(ui, shared);
             ui.set_workspace_control_request_pending(false);
             update_control_request_availability(ui, shared);
             discard_order_plan(shared, ui);

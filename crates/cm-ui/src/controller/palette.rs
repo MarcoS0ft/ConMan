@@ -182,20 +182,30 @@ fn wire_palette_closed(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move || {
             state.borrow_mut().palette_mode = PaletteMode::Normal;
-            // Defer Settings focus restoration past any synchronous
-            // `palette-activated` dispatch that follows `close-palette()`.
-            // Otherwise activating an action that dismisses Settings (e.g.
-            // Reattach, Switch to, New local tab, Connect) or opens a modal
-            // would still trigger `changed open-revision` on the unmounting
-            // or occluded `SettingsPanel` and strand `EditableFocus`.
+            let Some(ui) = weak.upgrade() else { return };
+            let editable_rev = ui.get_editable_focus_revision();
+            // Defer focus restoration past any synchronous `palette-activated`
+            // dispatch that follows `close-palette()`. Otherwise activating an
+            // action that dismisses Settings, opens a modal, or focuses an
+            // editable field would be overridden when this timer fires.
             let weak = weak.clone();
             slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-                if let Some(ui) = weak.upgrade()
-                    && ui.get_settings_page_open()
-                    && !ui.get_palette_open()
-                    && !ui.get_blocking_modal_open()
+                let Some(ui) = weak.upgrade() else { return };
+                if ui.get_palette_open()
+                    || ui.get_close_confirm_open()
+                    || ui.get_tab_rename_open()
+                    || ui.get_blocking_modal_open()
+                    || ui.get_broadcast_target_open()
+                    || ui.get_terminal_search_open()
+                    || (ui.get_editable_focus_active()
+                        && ui.get_editable_focus_revision() != editable_rev)
                 {
+                    return;
+                }
+                if ui.get_settings_page_open() {
                     ui.set_settings_open_revision(ui.get_settings_open_revision().wrapping_add(1));
+                } else if !ui.get_launchpad_open() {
+                    ui.invoke_focus_active_session();
                 }
             });
         }

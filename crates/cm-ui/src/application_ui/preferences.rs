@@ -337,7 +337,12 @@ pub(super) fn settled(
         }
     }
     ui.set_preferences_saving(false);
-    if let Some(value) = authoritative.as_ref() {
+    // Only project an authoritative settlement onto live UI/open palette when
+    // no newer desired generation is queued; otherwise a slow earlier response
+    // would flash the UI backward and clobber pending rapid inline edits.
+    if next_value.is_none()
+        && let Some(value) = authoritative.as_ref()
+    {
         install_preferences(ui, value, shared);
     }
     if let Some(error) = error_text {

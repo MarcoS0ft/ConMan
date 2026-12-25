@@ -34,6 +34,8 @@ export struct PaletteAction {
 
 export component CommandPalette inherits Rectangle {
     in property <bool>                open: false;
+    in property <length>              available-width: 1280px;
+    in property <length>              available-height: 760px;
     in-out property <string>          query;
     in property <string>              placeholder: "Type a host, action, or setting…";
     in property <string>              hint: "";
@@ -64,7 +66,12 @@ export component CommandPalette inherits Rectangle {
     accessible-role: groupbox;
     accessible-label: "Command palette dialog";
 
-    width: 620px;
+    property <length> max-card-height: max(0px, root.available-height - Theme.space-6 * 2);
+    property <length> chrome-height: 53px
+        + (root.hint != "" ? 48px : 0px)
+        + (root.selected-control-kind() != 0 ? 25px : 0px);
+
+    width: min(620px, max(0px, root.available-width - Theme.space-6 * 2));
     background: Theme.color-overlay;
     border-radius: Theme.radius-lg;
     border-width: 1px;
@@ -176,6 +183,8 @@ export component CommandPalette inherits Rectangle {
                     font-size: Theme.icon-md;
                     color: Theme.color-text-secondary; vertical-alignment: center; }   // Search
                 input := LineEdit {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
                     placeholder-text: root.placeholder;
                     text <=> root.query;
                     font-size: Theme.font-lg;
@@ -214,7 +223,7 @@ export component CommandPalette inherits Rectangle {
 
         // Results.
         results := ScrollView {
-            height: 300px;
+            height: min(300px, max(0px, root.max-card-height - root.chrome-height));
             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
             content-width: self.visible-width;
             accessible-role: list;
@@ -417,11 +426,12 @@ export component CommandPalette inherits Rectangle {
                                         height: parent.height;
                                     }
                                     dec-touch := TouchArea {
-                                        enabled: act.can-decrement;
                                         mouse-cursor: act.can-decrement ? pointer : default;
                                         clicked => {
                                             root.selected-index = idx;
-                                            root.stepped(idx, -1);
+                                            if (act.can-decrement) {
+                                                root.stepped(idx, -1);
+                                            }
                                         }
                                     }
                                 }
@@ -476,11 +486,12 @@ export component CommandPalette inherits Rectangle {
                                         height: parent.height;
                                     }
                                     inc-touch := TouchArea {
-                                        enabled: act.can-increment;
                                         mouse-cursor: act.can-increment ? pointer : default;
                                         clicked => {
                                             root.selected-index = idx;
-                                            root.stepped(idx, 1);
+                                            if (act.can-increment) {
+                                                root.stepped(idx, 1);
+                                            }
                                         }
                                     }
                                 }
@@ -493,12 +504,11 @@ export component CommandPalette inherits Rectangle {
         }
         if root.selected-control-kind() != 0 : Rectangle { height: 1px; background: Theme.color-stroke; }
         if root.selected-control-kind() != 0 : palette-control-footer := Rectangle {
+            height: 24px;
             background: Theme.color-elevated;
             HorizontalLayout {
                 padding-left: Theme.space-4;
                 padding-right: Theme.space-4;
-                padding-top: Theme.space-1;
-                padding-bottom: Theme.space-1;
                 Text {
                     text: root.selected-control-kind() == 1
                         ? "Enter to toggle live · Esc to close"
@@ -506,6 +516,10 @@ export component CommandPalette inherits Rectangle {
                     color: Theme.color-text-secondary;
                     font-size: Theme.font-xs;
                     font-family: Theme.font-family;
+                    vertical-alignment: center;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    overflow: elide;
                 }
             }
         }

@@ -1516,4 +1516,139 @@ mod tests {
         assert!(controller.state.borrow().desired_preferences.is_none());
         assert!(app.0.borrow_mut().take_command().is_none());
     }
+
+    #[test]
+    fn browser_palette_rapid_steps_do_not_revert_when_earlier_generation_settles() {
+        let (app, ui, mut controller) = setup_bootstrapped_browser();
+        ui.invoke_open_palette();
+        ui.invoke_palette_edited("font".into());
+        assert_eq!(ui.get_settings_font_size(), 14);
+
+        // Rapid gen-1 (+1 -> 15) then gen-2 (+1 -> 16) before gen-1 settles.
+        ui.invoke_palette_stepped(0, 1);
+        let (gen1_req, gen1_cmd) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("gen1 SetPreferences");
+        let gen1_prefs = match gen1_cmd {
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::SetPreferences { value },
+                ..
+            } => {
+                assert_eq!(value.font_size, 15);
+                value
+            }
+            other => panic!("expected gen1 SetPreferences, got {other:?}"),
+        };
+
+        ui.invoke_palette_stepped(0, 1);
+        assert_eq!(ui.get_settings_font_size(), 16);
+        assert_eq!(
+            ui.get_palette_actions()
+                .row_data(0)
+                .unwrap()
+                .control_value
+                .as_str(),
+            "16 pt"
+        );
+        // Gen-2 waits behind in-flight gen-1.
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        // Gen-1 settles with font_size=15: open palette and UI must stay at 16 pt (no flash backward),
+        // and gen-2 (font_size=16) must immediately submit.
+        app.0
+            .borrow_mut()
+            .enqueue_completion(
+                gen1_req,
+                Ok(AppResult::MutationOutcome(
+                    cm_core::application::MutationOutcome::Committed {
+                        revision: WorkspaceRevision(2),
+                        result: cm_core::application::MutationResult::Preferences(gen1_prefs),
+                    },
+                )),
+            )
+            .unwrap();
+        controller.poll();
+
+        assert!(ui.get_palette_open());
+        assert_eq!(
+            ui.get_settings_font_size(),
+            16,
+            "settling stale gen-1 must not revert UI font size back to 15"
+        );
+        assert_eq!(
+            ui.get_palette_actions()
+                .row_data(0)
+                .unwrap()
+                .control_value
+                .as_str(),
+            "16 pt",
+            "settling stale gen-1 must not revert open palette display back to 15 pt"
+        );
+
+        let (gen2_req, gen2_cmd) = app
+            .0
+            .borrow_mut()
+            .take_command()
+            .expect("gen2 SetPreferences");
+        let gen2_prefs = match gen2_cmd {
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::SetPreferences { value },
+                ..
+            } => {
+                assert_eq!(value.font_size, 16);
+                value
+            }
+            other => panic!("expected gen2 SetPreferences, got {other:?}"),
+        };
+        app.0
+            .borrow_mut()
+            .enqueue_completion(
+                gen2_req,
+                Ok(AppResult::MutationOutcome(
+                    cm_core::application::MutationOutcome::Committed {
+                        revision: WorkspaceRevision(3),
+                        result: cm_core::application::MutationResult::Preferences(gen2_prefs),
+                    },
+                )),
+            )
+            .unwrap();
+        controller.poll();
+
+        assert_eq!(ui.get_settings_font_size(), 16);
+        assert!(controller.state.borrow().desired_preferences.is_none());
+    }
+
+    #[test]
+    fn browser_palette_prunes_inline_controls_live_on_async_readonly_transition() {
+        let (app, ui, mut controller) = setup_bootstrapped_browser();
+        ui.invoke_open_palette();
+        ui.invoke_palette_edited("scrollbar".into());
+        assert!(ui.get_palette_open());
+        assert_eq!(
+            ui.get_palette_actions().row_data(0).unwrap().label.as_str(),
+            "Always show scrollbar"
+        );
+
+        // Async authority revocation while Ctrl+K is open must prune inline controls immediately.
+        app.0
+            .borrow_mut()
+            .enqueue_notification(cm_core::application::AppNotification::ControlChanged {
+                control: ApplicationControl::ReadOnlyOtherApplication,
+            })
+            .unwrap();
+        controller.poll();
+
+        assert!(ui.get_palette_open());
+        assert!(!ui.get_workspace_writable());
+        let labels: Vec<String> = (0..ui.get_palette_actions().row_count())
+            .filter_map(|i| ui.get_palette_actions().row_data(i))
+            .map(|r| r.label.to_string())
+            .collect();
+        assert!(
+            !labels.iter().any(|l| l == "Always show scrollbar"),
+            "open palette must live-prune inline controls when control transitions to read-only; got {labels:?}"
+        );
+    }
 }

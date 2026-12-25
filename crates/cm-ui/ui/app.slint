@@ -6837,6 +6837,8 @@ export component AppWindow inherits Window {
         dismissed => { root.close-palette(); }
         command-palette-dialog := CommandPalette {
             open: root.palette-open;
+            available-width: root.resolved-window-width * 1px;
+            available-height: root.resolved-window-height * 1px;
             query <=> root.palette-query;
             placeholder: root.palette-placeholder;
             hint: root.palette-hint;

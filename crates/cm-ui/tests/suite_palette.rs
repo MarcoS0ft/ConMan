@@ -21,6 +21,9 @@ fn command_palette_keeps_groups_and_selection_visible() {
     palette_connect_in_split_respects_agent_mode_execute_gate();
     palette_escape_and_enter_close_swallow_matching_keyup_over_rdp();
     palette_inline_live_controls_toggle_step_clamp_persist_and_rdp_safe();
+    palette_compact_520x400_contains_inline_controls_within_viewport();
+    palette_native_escape_and_scrim_after_live_edit_restore_session_focus();
+    palette_disabled_stepper_pointer_click_does_not_leak_to_row();
     browser_palette_closed_respects_editable_focus_and_reopened_palette();
 }
 
@@ -899,6 +902,191 @@ fn palette_inline_live_controls_toggle_step_clamp_persist_and_rdp_safe() {
         "live toggle + Escape over RDP must not leak keys: downs={:?} ups={:?}",
         leaked_downs.borrow(),
         leaked_ups.borrow()
+    );
+}
+
+fn palette_compact_520x400_contains_inline_controls_within_viewport() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
+    pump_ticks(1);
+
+    let assert_inside_520x400 = |elem: &ElementHandle, name: &str| {
+        let pos = elem.absolute_position();
+        let size = elem.size();
+        assert!(
+            size.width > 0.0 && size.height > 0.0,
+            "{name} must have positive size at 520x400, got {size:?}"
+        );
+        assert!(
+            pos.x >= -0.5
+                && pos.y >= -0.5
+                && pos.x + size.width <= 520.5
+                && pos.y + size.height <= 400.5,
+            "{name} overflows 520x400 viewport: pos=({}, {}), size=({}, {})",
+            pos.x,
+            pos.y,
+            size.width,
+            size.height
+        );
+    };
+
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+
+    // Font size exposes dec/inc buttons + live footer; everything stays inside 520x400.
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("font");
+    pump_ticks(1);
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "AppWindow::command-palette-dialog"),
+        "CommandPalette card (font)",
+    );
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "CommandPalette::palette-step-dec"),
+        "palette-step-dec",
+    );
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "CommandPalette::palette-step-inc"),
+        "palette-step-inc",
+    );
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "CommandPalette::palette-control-footer"),
+        "palette-control-footer (font)",
+    );
+
+    // Scrollbar exposes toggle pill + live footer; everything stays inside 520x400.
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("scrollbar");
+    pump_ticks(1);
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "AppWindow::command-palette-dialog"),
+        "CommandPalette card (scrollbar)",
+    );
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "CommandPalette::palette-toggle-pill"),
+        "palette-toggle-pill",
+    );
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "CommandPalette::palette-control-footer"),
+        "palette-control-footer (scrollbar)",
+    );
+}
+
+fn palette_native_escape_and_scrim_after_live_edit_restore_session_focus() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+    h.ui.invoke_new_tab();
+    pump_ticks(2);
+    assert!(!h.ui.get_launchpad_open());
+
+    // 1. Live toggle + Escape must restore keyboard focus to the active terminal session.
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("scrollbar");
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(h.ui.get_palette_open());
+    dispatch_key_pair(&h.ui, Key::Escape);
+    assert!(!h.ui.get_palette_open());
+    pump_ticks(2);
+
+    let keys_before = provider.terminal_key_input_count();
+    dispatch_text(&h.ui, "z");
+    assert_eq!(
+        provider.terminal_key_input_count(),
+        keys_before + 1,
+        "Escape after live palette edit must restore focus to the active session"
+    );
+
+    // 2. Live toggle + scrim click outside must also restore keyboard focus to the session.
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("scrollbar");
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(h.ui.get_palette_open());
+    let outside = LogicalPosition::new(2.0, 2.0);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: outside });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: outside,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: outside,
+        button: PointerEventButton::Left,
+    });
+    assert!(!h.ui.get_palette_open());
+    pump_ticks(2);
+
+    let keys_before_scrim = provider.terminal_key_input_count();
+    dispatch_text(&h.ui, "q");
+    assert_eq!(
+        provider.terminal_key_input_count(),
+        keys_before_scrim + 1,
+        "scrim dismiss after live palette edit must restore focus to the active session"
+    );
+}
+
+fn palette_disabled_stepper_pointer_click_does_not_leak_to_row() {
+    use cm_core::{MAX_FONT_SIZE, MIN_FONT_SIZE};
+
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+
+    // At MIN_FONT_SIZE, clicking the disabled '−' button must be absorbed (NOT leak to row-touch +1).
+    h.ui.set_settings_font_size(MIN_FONT_SIZE);
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("font");
+    pump_ticks(1);
+    let dec = find_by_id(&h.ui, "CommandPalette::palette-step-dec");
+    let dec_center = LogicalPosition::new(
+        dec.absolute_position().x + dec.size().width / 2.0,
+        dec.absolute_position().y + dec.size().height / 2.0,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: dec_center,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: dec_center,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: dec_center,
+        button: PointerEventButton::Left,
+    });
+    assert!(h.ui.get_palette_open());
+    assert_eq!(
+        h.ui.get_settings_font_size(),
+        MIN_FONT_SIZE,
+        "pointer click on disabled '−' button must not fall through to row-touch and increment"
+    );
+
+    // At MAX_FONT_SIZE, clicking the disabled '+' button must also be a clean no-op.
+    h.ui.set_settings_font_size(MAX_FONT_SIZE);
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("font");
+    pump_ticks(1);
+    let inc = find_by_id(&h.ui, "CommandPalette::palette-step-inc");
+    let inc_center = LogicalPosition::new(
+        inc.absolute_position().x + inc.size().width / 2.0,
+        inc.absolute_position().y + inc.size().height / 2.0,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: inc_center,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: inc_center,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: inc_center,
+        button: PointerEventButton::Left,
+    });
+    assert!(h.ui.get_palette_open());
+    assert_eq!(
+        h.ui.get_settings_font_size(),
+        MAX_FONT_SIZE,
+        "pointer click on disabled '+' button must remain clamped at MAX_FONT_SIZE"
     );
 }
 
