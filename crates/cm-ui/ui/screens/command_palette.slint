@@ -13,8 +13,10 @@ import { LineEdit, ScrollView } from "std-widgets.slint";
 // One row. `category` is a group header shown when it differs from the previous row's
 // (Rust sets `first-in-group` to avoid repeats). `glyph` is an optional icon;
 // `status`/`kind` decorate connection rows.
+// `control-kind`: 0 = standard closing action, 1 = non-closing boolean toggle pill,
+// 2 = non-closing cycle control, 3 = non-closing numeric stepper.
 export struct PaletteAction {
-    category: string,        // "CONNECT TO" | "ACTIONS" | "TABS" | "SETTINGS"
+    category: string,        // "CONNECT TO" | "ACTIONS" | "TABS" | "QUICK SETTINGS" | "SETTINGS"
     first-in-group: bool,
     label: string,
     detail: string,          // secondary text, e.g. "ops@10.0.4.11"
@@ -23,10 +25,17 @@ export struct PaletteAction {
     glyph: string,           // Nerd Font codepoint ("" → none)
     status: string,          // StatusDot state ("" → none)
     selected: bool,
+    control-kind: int,
+    toggle-checked: bool,
+    control-value: string,
+    can-decrement: bool,
+    can-increment: bool,
 }
 
 export component CommandPalette inherits Rectangle {
     in property <bool>                open: false;
+    in property <length>              available-width: 1280px;
+    in property <length>              available-height: 760px;
     in-out property <string>          query;
     in property <string>              placeholder: "Type a host, action, or setting…";
     in property <string>              hint: "";
@@ -41,19 +50,33 @@ export component CommandPalette inherits Rectangle {
     callback edited(string);
     callback dismissed(bool /* from-escape */);
     callback open-settings();
-    // activated(idx, from-enter): dispatches the action at `idx` in the current filtered list.
+    // activated(idx, from-enter): dispatches a standard closing action at `idx`.
     callback activated(int, bool /* from-enter */);
+    // stepped(idx, delta): toggles or steps an inline live control at `idx`
+    // (-1 = previous/decrease, +1 = next/increase/toggle) without closing.
+    callback stepped(int, int);
+
+    pure function selected-control-kind() -> int {
+        (root.selected-index >= 0 && root.selected-index < root.actions.length)
+            ? root.actions[root.selected-index].control-kind : 0
+    }
 
     // no dialog role in Slint 1.17 — groupbox + "<Title> dialog" (static
     // title here; the palette's own content, not its chrome, is dynamic).
     accessible-role: groupbox;
     accessible-label: "Command palette dialog";
 
-    width: 620px;
+    property <length> max-card-height: max(0px, root.available-height - Theme.space-6 * 2);
+    property <length> chrome-height: 53px
+        + (root.hint != "" ? 48px : 0px)
+        + (root.selected-control-kind() != 0 ? 25px : 0px);
+
+    width: min(620px, max(0px, root.available-width - Theme.space-6 * 2));
     background: Theme.color-overlay;
     border-radius: Theme.radius-lg;
     border-width: 1px;
     border-color: Theme.color-stroke;
+    clip: true;
     forward-focus: input;
 
     changed open => {
@@ -97,8 +120,30 @@ export component CommandPalette inherits Rectangle {
             } else if (e.text == Key.Return) {
                 if (root.selected-index >= 0
                         && root.selected-index < root.actions.length) {
-                    root.activated(root.selected-index, true);
+                    if (root.actions[root.selected-index].control-kind == 0) {
+                        root.activated(root.selected-index, true);
+                    } else {
+                        root.stepped(root.selected-index, 1);
+                    }
                 }
+                accept
+            } else if (e.text == Key.Space
+                    && root.query == ""
+                    && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift && !e.modifiers.meta
+                    && root.selected-control-kind() == 1) {
+                root.stepped(root.selected-index, 1);
+                accept
+            } else if (e.text == Key.LeftArrow
+                    && !e.modifiers.control && !e.modifiers.shift && !e.modifiers.meta
+                    && (e.modifiers.alt || root.query == "")
+                    && root.selected-control-kind() != 0) {
+                root.stepped(root.selected-index, -1);
+                accept
+            } else if (e.text == Key.RightArrow
+                    && !e.modifiers.control && !e.modifiers.shift && !e.modifiers.meta
+                    && (e.modifiers.alt || root.query == "")
+                    && root.selected-control-kind() != 0) {
+                root.stepped(root.selected-index, 1);
                 accept
             } else {
                 reject
@@ -107,6 +152,16 @@ export component CommandPalette inherits Rectangle {
         capture-key-released(e) => {
             if (e.text == Key.Escape || e.text == Key.UpArrow
                     || e.text == Key.DownArrow || e.text == Key.Return) {
+                accept
+            } else if ((e.text == Key.LeftArrow || e.text == Key.RightArrow)
+                    && !e.modifiers.control && !e.modifiers.shift && !e.modifiers.meta
+                    && (e.modifiers.alt || root.query == "")
+                    && root.selected-control-kind() != 0) {
+                accept
+            } else if (e.text == Key.Space
+                    && root.query == ""
+                    && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift && !e.modifiers.meta
+                    && root.selected-control-kind() == 1) {
                 accept
             } else {
                 reject
@@ -128,6 +183,8 @@ export component CommandPalette inherits Rectangle {
                     font-size: Theme.icon-md;
                     color: Theme.color-text-secondary; vertical-alignment: center; }   // Search
                 input := LineEdit {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
                     placeholder-text: root.placeholder;
                     text <=> root.query;
                     font-size: Theme.font-lg;
@@ -166,7 +223,7 @@ export component CommandPalette inherits Rectangle {
 
         // Results.
         results := ScrollView {
-            height: 300px;
+            height: min(300px, max(0px, root.max-card-height - root.chrome-height));
             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
             content-width: self.visible-width;
             accessible-role: list;
@@ -223,12 +280,35 @@ export component CommandPalette inherits Rectangle {
                     // visible primary + secondary text (dynamic per action).
                     accessible-role: list-item;
                     accessible-label: act.detail == "" ? act.label : act.label + " — " + act.detail;
+                    accessible-value: act.control-kind == 1
+                        ? (act.toggle-checked ? "On" : "Off")
+                        : act.control-value;
                     accessible-item-index: idx;
                     accessible-item-count: root.actions.length;
                     accessible-item-selected: idx == root.selected-index;
-                    accessible-action-default => { root.activated(idx, false); }
+                    accessible-action-default => {
+                        if (act.control-kind == 0) {
+                            root.activated(idx, false);
+                        } else {
+                            root.selected-index = idx;
+                            root.stepped(idx, 1);
+                        }
+                    }
+                    // Base TouchArea declared FIRST so inline toggle/stepper controls
+                    // rendered inside the HorizontalLayout sit on top and receive clicks first.
+                    row-touch := TouchArea {
+                        clicked => {
+                            if (act.control-kind == 0) {
+                                root.activated(idx, false);
+                            } else {
+                                root.selected-index = idx;
+                                root.stepped(idx, 1);
+                            }
+                        }
+                    }
                     HorizontalLayout {
-                        padding-left: Theme.space-3; padding-right: Theme.space-3;
+                        padding-left: Theme.space-3;
+                        padding-right: act.control-kind != 0 ? Theme.space-3 + Theme.scrollbar-gutter : Theme.space-3;
                         spacing: Theme.space-3;
                         // Leading glyph or status dot.
                         VerticalLayout { alignment: center;
@@ -238,7 +318,7 @@ export component CommandPalette inherits Rectangle {
                                 font-family: Theme.font-family-icons; font-size: Theme.icon-action;
                                 color: Theme.color-text-secondary; }
                         }
-                        VerticalLayout { alignment: center; horizontal-stretch: 1;
+                        VerticalLayout { alignment: center; horizontal-stretch: 1; min-width: 0px;
                             Text { text: act.label; color: Theme.color-text;
                                 font-size: Theme.font-base; font-family: Theme.font-family;
                                 overflow: elide; }
@@ -253,9 +333,193 @@ export component CommandPalette inherits Rectangle {
                             Text { text: act.shortcut; color: Theme.color-text-secondary;
                                 font-size: Theme.font-xs; font-family: Theme.font-family-mono;
                                 font-weight: 700; } }
+                        // Inline boolean toggle pill (control-kind == 1).
+                        if act.control-kind == 1 : VerticalLayout {
+                            alignment: center;
+                            palette-toggle-pill := Rectangle {
+                                min-width: 54px;
+                                height: 22px;
+                                border-radius: Theme.radius-pill;
+                                background: act.toggle-checked
+                                    ? (toggle-touch.has-hover ? Theme.color-accent-hover : Theme.color-accent)
+                                    : (toggle-touch.has-hover ? Theme.color-hover : Theme.color-elevated);
+                                border-width: act.toggle-checked ? 0px : 1px;
+                                border-color: Theme.color-stroke;
+                                accessible-role: switch;
+                                accessible-label: act.label;
+                                accessible-checkable: true;
+                                accessible-checked: act.toggle-checked;
+                                accessible-value: act.toggle-checked ? "On" : "Off";
+                                accessible-action-default => {
+                                    root.selected-index = idx;
+                                    root.stepped(idx, 1);
+                                }
+                                HorizontalLayout {
+                                    padding-left: Theme.space-2;
+                                    padding-right: Theme.space-2;
+                                    spacing: 5px;
+                                    alignment: center;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 7px;
+                                            height: 7px;
+                                            border-radius: 3.5px;
+                                            background: act.toggle-checked
+                                                ? Theme.color-accent-text
+                                                : Theme.color-text-disabled;
+                                        }
+                                    }
+                                    Text {
+                                        text: act.toggle-checked ? "On" : "Off";
+                                        color: act.toggle-checked
+                                            ? Theme.color-accent-text
+                                            : Theme.color-text-secondary;
+                                        font-size: Theme.font-xs;
+                                        font-family: Theme.font-family;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                toggle-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.selected-index = idx;
+                                        root.stepped(idx, 1);
+                                    }
+                                }
+                            }
+                        }
+                        // Inline cycle (control-kind == 2) or numeric stepper (control-kind == 3).
+                        if act.control-kind == 2 || act.control-kind == 3 : VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: Theme.space-1;
+                                alignment: center;
+                                palette-step-dec := Rectangle {
+                                    width: 24px;
+                                    height: 24px;
+                                    border-radius: Theme.radius-sm;
+                                    background: dec-touch.has-hover && act.can-decrement
+                                        ? Theme.color-hover : Theme.color-card;
+                                    border-width: 1px;
+                                    border-color: Theme.color-stroke;
+                                    accessible-role: button;
+                                    accessible-label: (act.control-kind == 3 ? "Decrease " : "Previous ") + act.label;
+                                    accessible-enabled: act.can-decrement;
+                                    accessible-action-default => {
+                                        if (act.can-decrement) {
+                                            root.selected-index = idx;
+                                            root.stepped(idx, -1);
+                                        }
+                                    }
+                                    Text {
+                                        text: act.control-kind == 3 ? "−" : "‹";
+                                        color: act.can-decrement
+                                            ? Theme.color-text : Theme.color-text-disabled;
+                                        font-size: Theme.font-base;
+                                        font-family: Theme.font-family;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        width: parent.width;
+                                        height: parent.height;
+                                    }
+                                    dec-touch := TouchArea {
+                                        mouse-cursor: act.can-decrement ? pointer : default;
+                                        clicked => {
+                                            root.selected-index = idx;
+                                            if (act.can-decrement) {
+                                                root.stepped(idx, -1);
+                                            }
+                                        }
+                                    }
+                                }
+                                palette-control-value := Rectangle {
+                                    min-width: 68px;
+                                    height: 24px;
+                                    border-radius: Theme.radius-sm;
+                                    background: Theme.color-elevated;
+                                    border-width: 1px;
+                                    border-color: Theme.color-stroke;
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-2;
+                                        padding-right: Theme.space-2;
+                                        alignment: center;
+                                        Text {
+                                            text: act.control-value;
+                                            color: Theme.color-text;
+                                            font-size: Theme.font-sm;
+                                            font-family: Theme.font-family-mono;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                palette-step-inc := Rectangle {
+                                    width: 24px;
+                                    height: 24px;
+                                    border-radius: Theme.radius-sm;
+                                    background: inc-touch.has-hover && act.can-increment
+                                        ? Theme.color-hover : Theme.color-card;
+                                    border-width: 1px;
+                                    border-color: Theme.color-stroke;
+                                    accessible-role: button;
+                                    accessible-label: (act.control-kind == 3 ? "Increase " : "Next ") + act.label;
+                                    accessible-enabled: act.can-increment;
+                                    accessible-action-default => {
+                                        if (act.can-increment) {
+                                            root.selected-index = idx;
+                                            root.stepped(idx, 1);
+                                        }
+                                    }
+                                    Text {
+                                        text: act.control-kind == 3 ? "+" : "›";
+                                        color: act.can-increment
+                                            ? Theme.color-text : Theme.color-text-disabled;
+                                        font-size: Theme.font-base;
+                                        font-family: Theme.font-family;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        width: parent.width;
+                                        height: parent.height;
+                                    }
+                                    inc-touch := TouchArea {
+                                        mouse-cursor: act.can-increment ? pointer : default;
+                                        clicked => {
+                                            root.selected-index = idx;
+                                            if (act.can-increment) {
+                                                root.stepped(idx, 1);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    row-touch := TouchArea { clicked => { root.activated(idx, false); } }
                 }
+                }
+            }
+        }
+        if root.selected-control-kind() != 0 : Rectangle { height: 1px; background: Theme.color-stroke; }
+        if root.selected-control-kind() != 0 : palette-control-footer := Rectangle {
+            height: 24px;
+            background: Theme.color-elevated;
+            HorizontalLayout {
+                padding-left: Theme.space-4;
+                padding-right: Theme.space-4;
+                Text {
+                    text: root.selected-control-kind() == 1
+                        ? "Enter to toggle live · Esc to close"
+                        : "Enter or Alt+←/→ to adjust live · Esc to close";
+                    color: Theme.color-text-secondary;
+                    font-size: Theme.font-xs;
+                    font-family: Theme.font-family;
+                    vertical-alignment: center;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    overflow: elide;
                 }
             }
         }

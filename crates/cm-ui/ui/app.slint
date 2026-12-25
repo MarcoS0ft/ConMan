@@ -4239,6 +4239,7 @@ export component AppWindow inherits Window {
     callback toggle-broadcast();
     callback palette-edited(string);
     callback palette-activated(int);
+    callback palette-stepped(int, int);
     callback theme-changed(int);
     callback apply-theme-mode(int);
     apply-theme-mode(mode) => {
@@ -6836,6 +6837,8 @@ export component AppWindow inherits Window {
         dismissed => { root.close-palette(); }
         command-palette-dialog := CommandPalette {
             open: root.palette-open;
+            available-width: root.resolved-window-width * 1px;
+            available-height: root.resolved-window-height * 1px;
             query <=> root.palette-query;
             placeholder: root.palette-placeholder;
             hint: root.palette-hint;
@@ -6861,6 +6864,9 @@ export component AppWindow inherits Window {
                 }
                 root.close-palette();
                 root.palette-activated(idx);
+            }
+            stepped(idx, delta) => {
+                root.palette-stepped(idx, delta);
             }
         }
     }

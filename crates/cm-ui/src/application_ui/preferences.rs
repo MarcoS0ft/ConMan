@@ -39,6 +39,7 @@ pub(super) fn install_preferences(
     ui.set_settings_confirm_close_active_tab(value.confirm_close_active_tab);
     state.borrow_mut().preferences = Some(value.clone());
     super::sessions::apply_terminal_theme(ui, state, value.terminal_theme);
+    super::palette::refresh_open_normal_palette(ui, state);
 }
 
 fn from_ui(ui: &crate::AppWindow, current: &GatewayPreferences) -> GatewayPreferences {
@@ -162,6 +163,69 @@ pub(super) fn apply_terminal_theme(
     queue_preferences(ui, shared);
 }
 
+pub(super) fn apply_density(ui: &crate::AppWindow, shared: &SharedUiState, density: Density) {
+    if !can_persist_preferences(&shared.borrow()) {
+        return;
+    }
+    ui.set_density(match density {
+        Density::Compact => 0,
+        Density::Cosy => 1,
+    });
+    queue_preferences(ui, shared);
+}
+
+pub(super) fn apply_font_size(ui: &crate::AppWindow, shared: &SharedUiState, size: i32) {
+    if !can_persist_preferences(&shared.borrow()) {
+        return;
+    }
+    let clamped = size.clamp(
+        crate::palette::BROWSER_MIN_FONT_SIZE,
+        cm_core::MAX_FONT_SIZE,
+    );
+    ui.set_settings_font_size(clamped);
+    queue_preferences(ui, shared);
+}
+
+pub(super) fn apply_always_show_scrollbar(
+    ui: &crate::AppWindow,
+    shared: &SharedUiState,
+    value: bool,
+) {
+    if !can_persist_preferences(&shared.borrow()) {
+        return;
+    }
+    ui.set_settings_always_show_scrollbar(value);
+    queue_preferences(ui, shared);
+}
+
+pub(super) fn apply_plain_copy_paste(ui: &crate::AppWindow, shared: &SharedUiState, value: bool) {
+    if !can_persist_preferences(&shared.borrow()) {
+        return;
+    }
+    ui.set_settings_plain_copy_paste(value);
+    queue_preferences(ui, shared);
+}
+
+pub(super) fn apply_copy_on_select(ui: &crate::AppWindow, shared: &SharedUiState, value: bool) {
+    if !can_persist_preferences(&shared.borrow()) {
+        return;
+    }
+    ui.set_settings_copy_on_select(value);
+    queue_preferences(ui, shared);
+}
+
+pub(super) fn apply_confirm_close_active_tab(
+    ui: &crate::AppWindow,
+    shared: &SharedUiState,
+    value: bool,
+) {
+    if !can_persist_preferences(&shared.borrow()) {
+        return;
+    }
+    ui.set_settings_confirm_close_active_tab(value);
+    queue_preferences(ui, shared);
+}
+
 pub(super) fn queue_preferences(ui: &crate::AppWindow, shared: &SharedUiState) {
     let desired = {
         let mut state = shared.borrow_mut();
@@ -273,7 +337,12 @@ pub(super) fn settled(
         }
     }
     ui.set_preferences_saving(false);
-    if let Some(value) = authoritative.as_ref() {
+    // Only project an authoritative settlement onto live UI/open palette when
+    // no newer desired generation is queued; otherwise a slow earlier response
+    // would flash the UI backward and clobber pending rapid inline edits.
+    if next_value.is_none()
+        && let Some(value) = authoritative.as_ref()
+    {
         install_preferences(ui, value, shared);
     }
     if let Some(error) = error_text {

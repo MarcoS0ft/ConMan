@@ -20,6 +20,10 @@ fn command_palette_keeps_groups_and_selection_visible() {
     connections_group_filters_by_name_group_host_and_dispatches_by_id();
     palette_connect_in_split_respects_agent_mode_execute_gate();
     palette_escape_and_enter_close_swallow_matching_keyup_over_rdp();
+    palette_inline_live_controls_toggle_step_clamp_persist_and_rdp_safe();
+    palette_compact_520x400_contains_inline_controls_within_viewport();
+    palette_native_escape_and_scrim_after_live_edit_restore_session_focus();
+    palette_disabled_stepper_pointer_click_does_not_leak_to_row();
     browser_palette_closed_respects_editable_focus_and_reopened_palette();
 }
 
@@ -532,6 +536,588 @@ fn palette_escape_and_enter_close_swallow_matching_keyup_over_rdp() {
     );
 }
 
+fn palette_inline_live_controls_toggle_step_clamp_persist_and_rdp_safe() {
+    use cm_core::{
+        Density, MAX_FONT_SIZE, MIN_FONT_SIZE, SettingsService, TerminalTheme, ThemeMode,
+    };
+
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+
+    // 1. Typing "font", "density", "copy", "scrollbar", "theme" surfaces live inline controls
+    //    with their current values alongside existing SETTINGS deep-links.
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+
+    let search = |query: &str| {
+        find_by_id(&h.ui, "CommandPalette::input").set_accessible_value(query);
+        pump_ticks(1);
+    };
+
+    search("font");
+    let font_actions = h.ui.get_palette_actions();
+    let font_row = font_actions.row_data(0).expect("Font size row");
+    assert_eq!(font_row.category.as_str(), "QUICK SETTINGS");
+    assert_eq!(font_row.label.as_str(), "Font size");
+    assert_eq!(font_row.control_kind, 3);
+    assert_eq!(font_row.control_value.as_str(), "14 pt");
+    assert!(font_row.can_decrement && font_row.can_increment);
+    assert!(
+        (0..font_actions.row_count()).any(|i| {
+            font_actions
+                .row_data(i)
+                .is_some_and(|a| a.label.as_str() == "Settings: Terminal")
+        }),
+        "existing Settings: Terminal deep-link must stay searchable alongside Font size"
+    );
+
+    // 2. Plain Left/Right with a non-empty query ("font") MUST NOT step Font size
+    //    (preserves caret movement inside the search box); Alt+Right / Alt+Left DOES step!
+    dispatch_key_pair(&h.ui, Key::RightArrow);
+    assert_eq!(h.ui.get_settings_font_size(), 14);
+    assert!(h.ui.get_palette_open());
+
+    dispatch_alt_key_pair(&h.ui, Key::RightArrow);
+    assert!(h.ui.get_palette_open(), "Alt+Right must keep palette open");
+    assert_eq!(h.ui.get_settings_font_size(), 15);
+    assert_eq!(
+        h.ui.get_palette_actions()
+            .row_data(0)
+            .expect("updated font row")
+            .control_value
+            .as_str(),
+        "15 pt"
+    );
+    assert_eq!(
+        SettingsService::new(h.config_store.as_ref())
+            .load()
+            .expect("load font")
+            .font_size,
+        15
+    );
+
+    dispatch_alt_key_pair(&h.ui, Key::LeftArrow);
+    assert!(h.ui.get_palette_open());
+    assert_eq!(h.ui.get_settings_font_size(), 14);
+
+    // Clicking '+' / '−' accessible chip buttons steps live without closing, and Enter steps +1.
+    find_by_id(&h.ui, "CommandPalette::palette-step-inc").invoke_accessible_default_action();
+    assert!(h.ui.get_palette_open());
+    assert_eq!(h.ui.get_settings_font_size(), 15);
+    assert_eq!(
+        h.ui.get_palette_actions()
+            .row_data(0)
+            .unwrap()
+            .control_value
+            .as_str(),
+        "15 pt"
+    );
+    find_by_id(&h.ui, "CommandPalette::palette-step-dec").invoke_accessible_default_action();
+    assert!(h.ui.get_palette_open());
+    assert_eq!(h.ui.get_settings_font_size(), 14);
+
+    // Clamping at MIN_FONT_SIZE and MAX_FONT_SIZE.
+    h.ui.set_settings_font_size(MIN_FONT_SIZE);
+    search("font");
+    let at_min = h.ui.get_palette_actions().row_data(0).unwrap();
+    assert_eq!(at_min.control_value.as_str(), format!("{MIN_FONT_SIZE} pt"));
+    assert!(!at_min.can_decrement);
+    assert!(at_min.can_increment);
+    dispatch_alt_key_pair(&h.ui, Key::LeftArrow);
+    assert_eq!(h.ui.get_settings_font_size(), MIN_FONT_SIZE);
+    assert!(h.ui.get_palette_open());
+
+    h.ui.set_settings_font_size(MAX_FONT_SIZE);
+    search("font");
+    let at_max = h.ui.get_palette_actions().row_data(0).unwrap();
+    assert_eq!(at_max.control_value.as_str(), format!("{MAX_FONT_SIZE} pt"));
+    assert!(at_max.can_decrement);
+    assert!(!at_max.can_increment);
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert_eq!(h.ui.get_settings_font_size(), MAX_FONT_SIZE);
+    assert!(h.ui.get_palette_open());
+
+    // Restore sensible default font size.
+    h.ui.set_settings_font_size(14);
+
+    // 3. Density cycle ("Compact" <-> "Cosy") updates live Theme.density and persists.
+    search("density");
+    let density_row = h.ui.get_palette_actions().row_data(0).expect("Density row");
+    assert_eq!(density_row.label.as_str(), "Density");
+    assert_eq!(density_row.control_kind, 2);
+    assert_eq!(density_row.control_value.as_str(), "Compact");
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(
+        h.ui.get_palette_open(),
+        "cycling Density must keep palette open"
+    );
+    assert_eq!(h.ui.get_density(), 1);
+    assert_eq!(
+        h.ui.get_palette_actions()
+            .row_data(0)
+            .unwrap()
+            .control_value
+            .as_str(),
+        "Cosy"
+    );
+    assert_eq!(
+        SettingsService::new(h.config_store.as_ref())
+            .load()
+            .expect("load density")
+            .density,
+        Density::Cosy
+    );
+
+    // 4. Theme & Terminal theme cycle controls live recolor and persist without closing.
+    search("theme");
+    let theme_actions = h.ui.get_palette_actions();
+    assert_eq!(
+        theme_actions.row_data(0).unwrap().label.as_str(),
+        "UI theme"
+    );
+    assert_eq!(
+        theme_actions.row_data(1).unwrap().label.as_str(),
+        "Terminal theme"
+    );
+    // UI theme cycles System -> Dark -> Light.
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(h.ui.get_palette_open());
+    assert_eq!(h.ui.get_theme_mode(), 0);
+    assert!(h.ui.get_dark_mode());
+    assert_eq!(
+        h.ui.get_palette_actions()
+            .row_data(0)
+            .unwrap()
+            .control_value
+            .as_str(),
+        "Dark"
+    );
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(h.ui.get_palette_open());
+    assert_eq!(h.ui.get_theme_mode(), 1);
+    assert!(!h.ui.get_dark_mode(), "UI theme Light must recolor live");
+    assert_eq!(
+        h.ui.get_palette_actions()
+            .row_data(0)
+            .unwrap()
+            .control_value
+            .as_str(),
+        "Light"
+    );
+    assert_eq!(
+        SettingsService::new(h.config_store.as_ref())
+            .load()
+            .expect("load theme")
+            .theme,
+        ThemeMode::Light
+    );
+
+    // Select Terminal theme (row 1) and cycle Dark -> Light via Return; selection stays at 1.
+    dispatch_key_pair(&h.ui, Key::DownArrow);
+    assert_eq!(h.ui.get_palette_selected(), 1);
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(h.ui.get_palette_open());
+    assert_eq!(h.ui.get_palette_selected(), 1);
+    assert_eq!(h.ui.get_settings_terminal_theme(), 1);
+    assert_eq!(
+        h.ui.get_palette_actions()
+            .row_data(1)
+            .unwrap()
+            .control_value
+            .as_str(),
+        "Light"
+    );
+    assert_eq!(
+        SettingsService::new(h.config_store.as_ref())
+            .load()
+            .expect("load terminal theme")
+            .terminal_theme,
+        TerminalTheme::Light
+    );
+
+    // 5. Boolean toggle pills: scrollbar, copy shortcuts, copy on select,
+    //    confirm close, confirm quit (native), auto-check updates (native).
+    search("scrollbar");
+    let sb_row = h.ui.get_palette_actions().row_data(0).unwrap();
+    assert_eq!(sb_row.label.as_str(), "Always show scrollbar");
+    assert_eq!(sb_row.control_kind, 1);
+    let sb_before = sb_row.toggle_checked;
+    find_by_id(&h.ui, "CommandPalette::palette-toggle-pill").invoke_accessible_default_action();
+    assert!(h.ui.get_palette_open());
+    assert_eq!(h.ui.get_settings_always_show_scrollbar(), !sb_before);
+    assert_eq!(
+        h.ui.get_palette_actions()
+            .row_data(0)
+            .unwrap()
+            .toggle_checked,
+        !sb_before
+    );
+    assert_eq!(
+        SettingsService::new(h.config_store.as_ref())
+            .load()
+            .expect("load scrollbar")
+            .always_show_scrollbar,
+        !sb_before
+    );
+
+    search("copy");
+    let copy_actions = h.ui.get_palette_actions();
+    assert_eq!(
+        copy_actions.row_data(0).unwrap().label.as_str(),
+        "Ctrl+C / Ctrl+V copy & paste"
+    );
+    assert_eq!(
+        copy_actions.row_data(1).unwrap().label.as_str(),
+        "Copy on select"
+    );
+    let plain_before = copy_actions.row_data(0).unwrap().toggle_checked;
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(h.ui.get_palette_open());
+    assert_eq!(h.ui.get_settings_plain_copy_paste(), !plain_before);
+    assert_eq!(
+        SettingsService::new(h.config_store.as_ref())
+            .load()
+            .expect("load plain_copy_paste")
+            .plain_copy_paste_shortcuts,
+        !plain_before
+    );
+
+    dispatch_key_pair(&h.ui, Key::DownArrow);
+    let cos_before =
+        h.ui.get_palette_actions()
+            .row_data(1)
+            .unwrap()
+            .toggle_checked;
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(h.ui.get_palette_open());
+    assert_eq!(h.ui.get_settings_copy_on_select(), !cos_before);
+    assert_eq!(
+        SettingsService::new(h.config_store.as_ref())
+            .load()
+            .expect("load copy_on_select")
+            .copy_on_select,
+        !cos_before
+    );
+
+    // Native-only toggles: Confirm quitting & Auto-check for updates.
+    search("confirm");
+    let confirm_actions = h.ui.get_palette_actions();
+    assert_eq!(
+        confirm_actions.row_data(0).unwrap().label.as_str(),
+        "Confirm closing active tab"
+    );
+    assert_eq!(
+        confirm_actions.row_data(1).unwrap().label.as_str(),
+        "Confirm quitting with active connections"
+    );
+    let close_before = confirm_actions.row_data(0).unwrap().toggle_checked;
+    let quit_before = confirm_actions.row_data(1).unwrap().toggle_checked;
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert_eq!(h.ui.get_settings_confirm_close_active_tab(), !close_before);
+    dispatch_key_pair(&h.ui, Key::DownArrow);
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert_eq!(
+        h.ui.get_settings_confirm_quit_active_connections(),
+        !quit_before
+    );
+    let loaded_confirm = SettingsService::new(h.config_store.as_ref())
+        .load()
+        .expect("load confirmations");
+    assert_eq!(loaded_confirm.confirm_close_active_tab, !close_before);
+    assert_eq!(loaded_confirm.confirm_quit_active_connections, !quit_before);
+
+    search("auto-check");
+    let upd_row = h.ui.get_palette_actions().row_data(0).unwrap();
+    assert_eq!(upd_row.label.as_str(), "Auto-check for updates");
+    let upd_before = upd_row.toggle_checked;
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(h.ui.get_palette_open());
+    assert_eq!(h.ui.get_settings_auto_check_updates(), !upd_before);
+    assert_eq!(
+        SettingsService::new(h.config_store.as_ref())
+            .load()
+            .expect("load auto_check_updates")
+            .auto_check_updates,
+        !upd_before
+    );
+
+    // 6. When query is empty, Space toggles a selected toggle pill and Left/Right steps a cycle/stepper.
+    search("");
+    let all = h.ui.get_palette_actions();
+    let sb_idx = (0..all.row_count())
+        .find(|&i| {
+            all.row_data(i)
+                .is_some_and(|a| a.label.as_str() == "Always show scrollbar")
+        })
+        .expect("Always show scrollbar index");
+    h.ui.set_palette_selected(sb_idx as i32);
+    let sb_now = h.ui.get_settings_always_show_scrollbar();
+    dispatch_key_pair(&h.ui, Key::Space);
+    assert!(h.ui.get_palette_open());
+    assert_eq!(h.ui.get_settings_always_show_scrollbar(), !sb_now);
+    assert_eq!(
+        h.ui.get_palette_query().as_str(),
+        "",
+        "Space on selected toggle with empty query must not insert a space into query"
+    );
+
+    let font_idx = (0..all.row_count())
+        .find(|&i| {
+            all.row_data(i)
+                .is_some_and(|a| a.label.as_str() == "Font size")
+        })
+        .expect("Font size index");
+    h.ui.set_palette_selected(font_idx as i32);
+    dispatch_key_pair(&h.ui, Key::RightArrow);
+    assert_eq!(h.ui.get_settings_font_size(), 15);
+    dispatch_key_pair(&h.ui, Key::LeftArrow);
+    assert_eq!(h.ui.get_settings_font_size(), 14);
+
+    // 7. Over RDP: Return on inline toggle does not close or leak keys; Esc closes cleanly
+    //    and swallows matching KeyUp without leaking to RdpSurface.
+    h.ui.set_launchpad_open(false);
+    h.ui.set_rdp_active(true);
+    let leaked_downs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, i32)>::new()));
+    let leaked_ups = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, i32)>::new()));
+    {
+        let downs = leaked_downs.clone();
+        h.ui.on_rdp_key_down(move |text, special, _mods| {
+            downs.borrow_mut().push((text.to_string(), special));
+        });
+    }
+    {
+        let ups = leaked_ups.clone();
+        h.ui.on_rdp_key_up(move |text, special, _mods| {
+            ups.borrow_mut().push((text.to_string(), special));
+        });
+    }
+    search("scrollbar");
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(h.ui.get_palette_open());
+    dispatch_key_pair(&h.ui, Key::Escape);
+    assert!(!h.ui.get_palette_open());
+    assert!(
+        leaked_downs.borrow().is_empty() && leaked_ups.borrow().is_empty(),
+        "live toggle + Escape over RDP must not leak keys: downs={:?} ups={:?}",
+        leaked_downs.borrow(),
+        leaked_ups.borrow()
+    );
+}
+
+fn palette_compact_520x400_contains_inline_controls_within_viewport() {
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
+    pump_ticks(1);
+
+    let assert_inside_520x400 = |elem: &ElementHandle, name: &str| {
+        let pos = elem.absolute_position();
+        let size = elem.size();
+        assert!(
+            size.width > 0.0 && size.height > 0.0,
+            "{name} must have positive size at 520x400, got {size:?}"
+        );
+        assert!(
+            pos.x >= -0.5
+                && pos.y >= -0.5
+                && pos.x + size.width <= 520.5
+                && pos.y + size.height <= 400.5,
+            "{name} overflows 520x400 viewport: pos=({}, {}), size=({}, {})",
+            pos.x,
+            pos.y,
+            size.width,
+            size.height
+        );
+    };
+
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+
+    // Font size exposes dec/inc buttons + live footer; everything stays inside 520x400.
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("font");
+    pump_ticks(1);
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "AppWindow::command-palette-dialog"),
+        "CommandPalette card (font)",
+    );
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "CommandPalette::palette-step-dec"),
+        "palette-step-dec",
+    );
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "CommandPalette::palette-step-inc"),
+        "palette-step-inc",
+    );
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "CommandPalette::palette-control-footer"),
+        "palette-control-footer (font)",
+    );
+
+    // Scrollbar exposes toggle pill + live footer; everything stays inside 520x400.
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("scrollbar");
+    pump_ticks(1);
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "AppWindow::command-palette-dialog"),
+        "CommandPalette card (scrollbar)",
+    );
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "CommandPalette::palette-toggle-pill"),
+        "palette-toggle-pill",
+    );
+    assert_inside_520x400(
+        &find_by_id(&h.ui, "CommandPalette::palette-control-footer"),
+        "palette-control-footer (scrollbar)",
+    );
+}
+
+fn palette_native_escape_and_scrim_after_live_edit_restore_session_focus() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+    h.ui.invoke_new_tab();
+    pump_ticks(2);
+    assert!(!h.ui.get_launchpad_open());
+
+    // 1. Live toggle + Escape must restore keyboard focus to the active terminal session.
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("scrollbar");
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(h.ui.get_palette_open());
+    dispatch_key_pair(&h.ui, Key::Escape);
+    assert!(!h.ui.get_palette_open());
+    pump_ticks(2);
+
+    let keys_before = provider.terminal_key_input_count();
+    dispatch_text(&h.ui, "z");
+    assert_eq!(
+        provider.terminal_key_input_count(),
+        keys_before + 1,
+        "Escape after live palette edit must restore focus to the active session"
+    );
+
+    // 2. Live toggle + scrim click outside must also restore keyboard focus to the session.
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("scrollbar");
+    dispatch_key_pair(&h.ui, Key::Return);
+    assert!(h.ui.get_palette_open());
+    let outside = LogicalPosition::new(2.0, 2.0);
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: outside });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: outside,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: outside,
+        button: PointerEventButton::Left,
+    });
+    assert!(!h.ui.get_palette_open());
+    pump_ticks(2);
+
+    let keys_before_scrim = provider.terminal_key_input_count();
+    dispatch_text(&h.ui, "q");
+    assert_eq!(
+        provider.terminal_key_input_count(),
+        keys_before_scrim + 1,
+        "scrim dismiss after live palette edit must restore focus to the active session"
+    );
+
+    // 3. Activating Find from Ctrl+K and dismissing Ctrl+K with Escape while Find is open
+    //    must both keep TerminalSurface focused so typed characters route into terminal-search-query.
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("find");
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(2);
+    assert!(h.ui.get_terminal_search_open());
+    dispatch_text(&h.ui, "abc");
+    assert_eq!(
+        h.ui.get_terminal_search_query().as_str(),
+        "abc",
+        "activating Find from Ctrl+K must restore TerminalSurface focus for SearchOverlay"
+    );
+
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    dispatch_key_pair(&h.ui, Key::Escape);
+    pump_ticks(2);
+    assert!(!h.ui.get_palette_open());
+    assert!(h.ui.get_terminal_search_open());
+    dispatch_text(&h.ui, "d");
+    assert_eq!(
+        h.ui.get_terminal_search_query().as_str(),
+        "abcd",
+        "dismissing Ctrl+K with Escape while Find is open must route typed keys to terminal-search-query"
+    );
+}
+
+fn palette_disabled_stepper_pointer_click_does_not_leak_to_row() {
+    use cm_core::{MAX_FONT_SIZE, MIN_FONT_SIZE};
+
+    let (h, _repo, _provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+
+    // At MIN_FONT_SIZE, clicking the disabled '−' button must be absorbed (NOT leak to row-touch +1).
+    h.ui.set_settings_font_size(MIN_FONT_SIZE);
+    h.ui.invoke_open_palette();
+    pump_ticks(1);
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("font");
+    pump_ticks(1);
+    let dec = find_by_id(&h.ui, "CommandPalette::palette-step-dec");
+    let dec_center = LogicalPosition::new(
+        dec.absolute_position().x + dec.size().width / 2.0,
+        dec.absolute_position().y + dec.size().height / 2.0,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: dec_center,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: dec_center,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: dec_center,
+        button: PointerEventButton::Left,
+    });
+    assert!(h.ui.get_palette_open());
+    assert_eq!(
+        h.ui.get_settings_font_size(),
+        MIN_FONT_SIZE,
+        "pointer click on disabled '−' button must not fall through to row-touch and increment"
+    );
+
+    // At MAX_FONT_SIZE, clicking the disabled '+' button must also be a clean no-op.
+    h.ui.set_settings_font_size(MAX_FONT_SIZE);
+    find_by_id(&h.ui, "CommandPalette::input").set_accessible_value("font");
+    pump_ticks(1);
+    let inc = find_by_id(&h.ui, "CommandPalette::palette-step-inc");
+    let inc_center = LogicalPosition::new(
+        inc.absolute_position().x + inc.size().width / 2.0,
+        inc.absolute_position().y + inc.size().height / 2.0,
+    );
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: inc_center,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: inc_center,
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: inc_center,
+        button: PointerEventButton::Left,
+    });
+    assert!(h.ui.get_palette_open());
+    assert_eq!(
+        h.ui.get_settings_font_size(),
+        MAX_FONT_SIZE,
+        "pointer click on disabled '+' button must remain clamped at MAX_FONT_SIZE"
+    );
+}
+
 fn browser_palette_closed_respects_editable_focus_and_reopened_palette() {
     #[derive(Default)]
     struct TestApp(std::cell::RefCell<cm_core::application::ApplicationMailbox>);
@@ -654,6 +1240,19 @@ fn dispatch_key_pair(ui: &cm_ui::AppWindow, key: Key) {
         .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
     ui.window()
         .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+}
+
+fn dispatch_alt_key_pair(ui: &cm_ui::AppWindow, key: Key) {
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Alt.into(),
+    });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Alt.into(),
+    });
 }
 
 fn visible_group_headings(ui: &cm_ui::AppWindow) -> Vec<&str> {

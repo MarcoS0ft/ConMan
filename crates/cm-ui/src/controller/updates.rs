@@ -165,6 +165,21 @@ pub(super) fn wire_settings(ctx: &Ctx) {
     });
 }
 
+pub(super) fn set_auto_check_updates(
+    store: &dyn AppConfigStore,
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    enabled: bool,
+) {
+    ui.set_settings_auto_check_updates(enabled);
+    persist_bool(store, SettingKey::AutoCheckUpdates, enabled);
+    submit_preferences(
+        state,
+        &ui.as_weak(),
+        UpdatePreferenceChange::AutoCheck(enabled),
+    );
+}
+
 fn persist_bool(store: &dyn AppConfigStore, key: SettingKey, enabled: bool) {
     if let Err(error) = SettingsService::new(store).set_bool(key, enabled) {
         tracing::warn!(%error, key = key.as_str(), "failed to persist update preference");
