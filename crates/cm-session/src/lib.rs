@@ -22,6 +22,7 @@ pub const MAX_TERMINAL_HISTORY_BYTES_PER_PANE: usize = 64 * 1024 * 1024;
 
 mod admission;
 mod challenge_router;
+mod wake;
 
 pub use challenge_router::{
     ChallengeClock, ChallengeIdAllocator, ChallengeRouterError,

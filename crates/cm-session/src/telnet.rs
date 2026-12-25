@@ -10,9 +10,7 @@ mod codec;
 use std::cell::RefCell;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{
-    self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
-};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -35,6 +33,7 @@ use crate::libghostty::EngineError;
 use crate::output::{OUTPUT_CHUNK_BYTES, OUTPUT_QUEUE_ITEMS, OutputChunk, OutputCredits};
 use crate::remote::{self, REMOTE_CHUNK_BYTES, RemoteReceiver, RemoteSender};
 use crate::session::{Session, SessionStatus, Surface, TerminalSession};
+use crate::wake::OwnerWake;
 
 /// Maximum time allowed for opening the TCP connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,9 +42,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// are never blocked indefinitely.
 const CONTROL_QUEUE_CAPACITY: usize = 256;
 const CONTROL_OVERLOAD_REASON: &str = "TELNET UI control queue overloaded";
-/// Decoded remote bytes use their own queue so hostile output cannot occupy
-/// capacity reserved for user controls.
-const QUEUE_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 /// Tokio may not be able to cancel an OS resolver's blocking worker. Explicit
 /// runtime shutdown bounds the driver join even when such work remains stuck.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
@@ -99,27 +95,57 @@ struct TelnetControlSource {
     remote_rx: RemoteReceiver,
     admission: AdmissionConsumer,
     shutdown: Arc<AtomicBool>,
+    wake: Arc<OwnerWake>,
     pending_control: RefCell<Option<Msg>>,
+}
+
+impl TelnetControlSource {
+    fn new(
+        ui_rx: Receiver<Msg>,
+        remote_rx: RemoteReceiver,
+        admission: AdmissionConsumer,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
+        let wake = admission.get_or_install_wake(|| {
+            remote_rx
+                .wake()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(OwnerWake::new()))
+        });
+        let remote_wake = remote_rx.install_wake(Arc::clone(&wake));
+        debug_assert!(
+            Arc::ptr_eq(&wake, &remote_wake),
+            "telnet admission and remote channels must share one OwnerWake"
+        );
+        Self {
+            ui_rx,
+            remote_rx,
+            admission,
+            shutdown,
+            wake,
+            pending_control: RefCell::new(None),
+        }
+    }
 }
 
 impl ControlSource for TelnetControlSource {
     fn recv_msg_timeout(&self, timeout: Duration) -> Result<Option<Msg>, ()> {
         let deadline = Instant::now() + timeout;
         loop {
+            let observed_gen = self.wake.generation();
             if self.shutdown.load(Ordering::Acquire) {
                 return Err(());
             }
             if let Some(message) = self.pending_control.borrow_mut().take() {
                 return Ok(Some(message));
             }
-            if let Some(command) = self.admission.recv_timeout(Duration::ZERO) {
+            if let Some(command) = self.admission.try_recv() {
                 return Ok(Some(Msg::Admitted(command)));
             }
-            let ui_disconnected = match self.ui_rx.try_recv() {
+            match self.ui_rx.try_recv() {
                 Ok(message) => return Ok(Some(message)),
-                Err(TryRecvError::Empty) => false,
-                Err(TryRecvError::Disconnected) => true,
-            };
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+            }
             if let Some(bytes) = self.remote_rx.try_recv() {
                 return Ok(Some(Msg::Bytes(bytes)));
             }
@@ -130,19 +156,7 @@ impl ControlSource for TelnetControlSource {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let wait = QUEUE_RETRY_INTERVAL.min(remaining);
-            let result = if ui_disconnected {
-                self.remote_rx
-                    .recv_timeout(wait)
-                    .map(Msg::Bytes)
-                    .ok_or(RecvTimeoutError::Disconnected)
-            } else {
-                self.ui_rx.recv_timeout(wait)
-            };
-            match result {
-                Ok(message) => return Ok(Some(message)),
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
-            }
+            self.wake.wait_timeout_if_unchanged(observed_gen, remaining);
         }
     }
 
@@ -211,6 +225,7 @@ impl Transport for TelnetTransport {
 #[derive(Debug)]
 pub struct TelnetTerminalSession {
     control_tx: SyncSender<Msg>,
+    owner_wake: Arc<OwnerWake>,
     admission: AdmissionProducer,
     surface: Surface,
     status: Arc<Mutex<SessionStatus>>,
@@ -239,8 +254,9 @@ impl TelnetTerminalSession {
             .validate_for_port(cfg.port)
             .map_err(|error| TelnetError::Connect(error.to_string()))?;
         let (control_tx, control_rx) = mpsc::sync_channel::<Msg>(CONTROL_QUEUE_CAPACITY);
-        let (admission, admission_rx) = admission::channel();
-        let (remote, remote_rx) = remote::channel();
+        let owner_wake = Arc::new(OwnerWake::new());
+        let (admission, admission_rx) = admission::channel_with_wake(Arc::clone(&owner_wake));
+        let (remote, remote_rx) = remote::channel_with_wake(Arc::clone(&owner_wake));
         let (snapshot_tx, snapshot_rx) = latest_channel::<cm_core::StagedArc<GridSnapshot>>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), EngineError>>();
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Outbound>(OUTPUT_QUEUE_ITEMS);
@@ -252,12 +268,14 @@ impl TelnetTerminalSession {
         let cancel_shutdown = shutdown_tx.clone();
         let cancel_flag = Arc::clone(&shutdown_flag);
         let cancel_control = control_tx.clone();
+        let cancel_wake = Arc::clone(&owner_wake);
         let cancellation = SessionCancelHandle::new(move || {
             cancel_admission.close();
             cancel_remote.close();
             cancel_flag.store(true, Ordering::Release);
             let _ = cancel_shutdown.send(true);
             let _ = cancel_control.try_send(Msg::Shutdown);
+            cancel_wake.notify();
         });
         let owner_remote = remote.clone();
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
@@ -272,13 +290,12 @@ impl TelnetTerminalSession {
                     out_credits,
                     resource_limit: Arc::clone(&resource_limit),
                 };
-                let control = TelnetControlSource {
-                    ui_rx: control_rx,
+                let control = TelnetControlSource::new(
+                    control_rx,
                     remote_rx,
-                    admission: admission_rx,
-                    shutdown: Arc::clone(&shutdown_flag),
-                    pending_control: RefCell::new(None),
-                };
+                    admission_rx,
+                    Arc::clone(&shutdown_flag),
+                );
                 let snapshots = snapshot_tx;
                 move || {
                     run_engine_owner(
@@ -356,6 +373,7 @@ impl TelnetTerminalSession {
 
         Ok(Self {
             control_tx,
+            owner_wake,
             admission,
             surface: Surface::TerminalGrid(snapshot_rx),
             status,
@@ -382,7 +400,10 @@ impl TelnetTerminalSession {
     /// key or paste would silently corrupt the interactive byte stream.
     fn enqueue_control(&self, message: Msg) -> bool {
         match self.control_tx.try_send(message) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.owner_wake.notify();
+                true
+            }
             Err(TrySendError::Full(_)) => {
                 set_status(
                     &self.status,
@@ -810,6 +831,7 @@ mod tests {
         });
         let session = TelnetTerminalSession {
             control_tx,
+            owner_wake: Arc::new(OwnerWake::new()),
             admission,
             surface: Surface::TerminalGrid(snapshot_rx),
             status: Arc::new(Mutex::new(SessionStatus::Connected)),
@@ -863,13 +885,12 @@ mod tests {
         let (ui_tx, ui_rx) = mpsc::sync_channel(2);
         let (remote_tx, remote_rx) = remote::channel();
         let (_admission_tx, admission) = admission::channel();
-        let source = TelnetControlSource {
+        let source = TelnetControlSource::new(
             ui_rx,
             remote_rx,
             admission,
-            shutdown: Arc::new(AtomicBool::new(false)),
-            pending_control: RefCell::new(None),
-        };
+            Arc::new(AtomicBool::new(false)),
+        );
         remote_tx.send(b"remote".to_vec()).expect("queue remote");
         ui_tx.send(Msg::Paste(b"ui".to_vec())).expect("queue UI");
 
@@ -888,13 +909,12 @@ mod tests {
         let (ui_tx, ui_rx) = mpsc::sync_channel(4);
         let (remote_tx, remote_rx) = remote::channel();
         let (admission_tx, admission) = admission::channel();
-        let source = TelnetControlSource {
+        let source = TelnetControlSource::new(
             ui_rx,
             remote_rx,
             admission,
-            shutdown: Arc::new(AtomicBool::new(false)),
-            pending_control: RefCell::new(None),
-        };
+            Arc::new(AtomicBool::new(false)),
+        );
 
         remote_tx.send(b"chunk-1".to_vec()).expect("queue remote 1");
         remote_tx.send(b"chunk-2".to_vec()).expect("queue remote 2");
@@ -924,15 +944,13 @@ mod tests {
             Ok(Some(Msg::Paste(bytes))) if bytes == b"keep-me"
         ));
 
-        // Remaining remote chunks drain cleanly, and clean EOF allows flush.
+        // Remaining remote chunks drain cleanly (packed into one bounded tail
+        // chunk), and clean EOF allows flush.
         assert_eq!(
             source.try_recv_bytes().as_deref(),
-            Some(b"chunk-1".as_slice())
+            Some(b"chunk-1chunk-2".as_slice())
         );
-        assert_eq!(
-            source.try_recv_bytes().as_deref(),
-            Some(b"chunk-2".as_slice())
-        );
+        assert!(source.try_recv_bytes().is_none());
         remote_tx.finish();
         assert!(source.should_flush_on_close());
         // Clean EOF terminates recv_msg_timeout even while ui_tx is still alive.
@@ -981,13 +999,7 @@ mod tests {
         let staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
         let start = Instant::now();
         let owner = thread::spawn(move || {
-            let control = TelnetControlSource {
-                ui_rx,
-                remote_rx,
-                admission: admission_rx,
-                shutdown: owner_shutdown,
-                pending_control: RefCell::new(None),
-            };
+            let control = TelnetControlSource::new(ui_rx, remote_rx, admission_rx, owner_shutdown);
             run_engine_owner(
                 TerminalSize { rows: 24, cols: 80 },
                 TerminalOptions::default(),

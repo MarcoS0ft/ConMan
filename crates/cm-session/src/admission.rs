@@ -4,10 +4,12 @@
 //! updates queue bookkeeping. The mutex is never held across engine, network,
 //! or caller processing; configured queue limits still reject immediately.
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use cm_core::StagingCredit;
 use cm_core::session::{AdmissionResult, SessionCommand, SessionCommandKind, SessionKind};
+
+use crate::wake::OwnerWake;
 
 pub(crate) const MAX_ITEMS: usize = 256;
 pub(crate) const MAX_QUEUE_BYTES: usize = 2 * 1024 * 1024;
@@ -18,6 +20,7 @@ const MAX_FIXED_BYTES: usize = MAX_ITEMS * std::mem::size_of::<Entry>()
     + std::mem::size_of::<State>()
     + std::mem::size_of::<Mutex<State>>()
     + std::mem::size_of::<Condvar>()
+    + std::mem::size_of::<OnceLock<Arc<OwnerWake>>>()
     + std::mem::size_of::<AdmittedCommand>();
 
 #[derive(Debug)]
@@ -44,7 +47,14 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     ready: Condvar,
+    wake: OnceLock<Arc<OwnerWake>>,
     fixed_bytes: usize,
+}
+
+fn notify_wake(shared: &Shared) {
+    if let Some(wake) = shared.wake.get() {
+        wake.notify();
+    }
 }
 
 /// The producer half of one session's bounded command FIFO.
@@ -66,12 +76,24 @@ pub(crate) struct AdmittedCommand {
 pub(crate) struct AdmissionConsumer(Arc<Shared>);
 
 pub(crate) fn channel() -> (AdmissionProducer, AdmissionConsumer) {
+    channel_inner(OnceLock::new())
+}
+
+#[cfg(feature = "engine-libghostty")]
+pub(crate) fn channel_with_wake(wake: Arc<OwnerWake>) -> (AdmissionProducer, AdmissionConsumer) {
+    let cell = OnceLock::new();
+    let _ = cell.set(wake);
+    channel_inner(cell)
+}
+
+fn channel_inner(wake: OnceLock<Arc<OwnerWake>>) -> (AdmissionProducer, AdmissionConsumer) {
     let queue = VecDeque::with_capacity(MAX_ITEMS);
     let fixed_bytes = queue.capacity() * std::mem::size_of::<Entry>()
         + std::mem::size_of::<Option<Entry>>()
         + std::mem::size_of::<State>()
         + std::mem::size_of::<Mutex<State>>()
         + std::mem::size_of::<Condvar>()
+        + std::mem::size_of::<OnceLock<Arc<OwnerWake>>>()
         + std::mem::size_of::<AdmittedCommand>();
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
@@ -86,6 +108,7 @@ pub(crate) fn channel() -> (AdmissionProducer, AdmissionConsumer) {
             in_flight: false,
         }),
         ready: Condvar::new(),
+        wake,
         fixed_bytes,
     });
     (AdmissionProducer(shared.clone()), AdmissionConsumer(shared))
@@ -166,6 +189,8 @@ impl AdmissionProducer {
                 retention,
             });
             self.0.ready.notify_one();
+            drop(state);
+            notify_wake(&self.0);
             return AdmissionResult::Accepted { sequence };
         }
         if (state.queue.len() >= MAX_ITEMS || total > MAX_QUEUE_BYTES)
@@ -182,6 +207,8 @@ impl AdmissionProducer {
                 retention,
             });
             self.0.ready.notify_one();
+            drop(state);
+            notify_wake(&self.0);
             return AdmissionResult::Accepted { sequence };
         }
         AdmissionResult::Full
@@ -196,6 +223,7 @@ impl AdmissionProducer {
             state.overflow_bytes = 0;
             self.0.ready.notify_all();
             drop(state);
+            notify_wake(&self.0);
             // Payload destruction may deallocate bounded but large buffers;
             // keep that work outside the queue bookkeeping critical section.
             drop((queued, overflow));
@@ -204,6 +232,14 @@ impl AdmissionProducer {
 }
 
 impl AdmissionConsumer {
+    #[cfg(feature = "engine-libghostty")]
+    pub(crate) fn get_or_install_wake(
+        &self,
+        make: impl FnOnce() -> Arc<OwnerWake>,
+    ) -> Arc<OwnerWake> {
+        Arc::clone(self.0.wake.get_or_init(make))
+    }
+
     #[cfg(any(test, feature = "engine-libghostty"))]
     pub(crate) fn has_pending(&self) -> bool {
         match self.0.state.lock() {
@@ -212,7 +248,12 @@ impl AdmissionConsumer {
         }
     }
 
-    #[cfg(any(test, feature = "engine-libghostty"))]
+    #[cfg(feature = "engine-libghostty")]
+    pub(crate) fn try_recv(&self) -> Option<AdmittedCommand> {
+        self.recv_if_ready()
+    }
+
+    #[cfg(test)]
     pub(crate) fn recv_timeout(&self, timeout: std::time::Duration) -> Option<AdmittedCommand> {
         let state = self.0.state.lock().ok()?;
         if !state.in_flight && (!state.queue.is_empty() || state.overflow.is_some()) {
@@ -337,7 +378,12 @@ impl Drop for AdmittedCommand {
                 state.queue.push_back(entry);
                 state.overflow_bytes = 0;
             }
+            let should_wake = !state.queue.is_empty() || state.overflow.is_some() || state.closed;
             shared.ready.notify_all();
+            drop(state);
+            if should_wake {
+                notify_wake(&shared);
+            }
         }
     }
 }

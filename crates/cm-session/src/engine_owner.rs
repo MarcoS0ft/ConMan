@@ -9,6 +9,7 @@
 use cm_core::latest::LatestSender;
 use std::cell::RefCell;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
@@ -27,6 +28,7 @@ use crate::admission::{AdmissionConsumer, AdmittedCommand};
 use crate::libghostty::{EngineError, LibghosttyEngine};
 use crate::output::OUTPUT_CHUNK_BYTES;
 use crate::remote::RemoteReceiver;
+use crate::wake::OwnerWake;
 
 /// Bracketed-paste wire markers (xterm ctlseqs / VT100.net, DECSET 2004).
 /// Single source of truth for the escape bytes, shared by
@@ -260,6 +262,7 @@ pub(crate) struct AdmissionControlSource<'a> {
     pub admission: &'a AdmissionConsumer,
     pub remote: &'a RemoteReceiver,
     pub shutdown: Option<&'a AtomicBool>,
+    wake: Arc<OwnerWake>,
     pending_control: RefCell<Option<Msg>>,
 }
 
@@ -270,11 +273,23 @@ impl<'a> AdmissionControlSource<'a> {
         remote: &'a RemoteReceiver,
         shutdown: Option<&'a AtomicBool>,
     ) -> Self {
+        let wake = admission.get_or_install_wake(|| {
+            remote
+                .wake()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(OwnerWake::new()))
+        });
+        let remote_wake = remote.install_wake(Arc::clone(&wake));
+        debug_assert!(
+            Arc::ptr_eq(&wake, &remote_wake),
+            "admission and remote channels must share one OwnerWake"
+        );
         Self {
             controls,
             admission,
             remote,
             shutdown,
+            wake,
             pending_control: RefCell::new(None),
         }
     }
@@ -284,6 +299,7 @@ impl ControlSource for AdmissionControlSource<'_> {
     fn recv_msg_timeout(&self, timeout: std::time::Duration) -> Result<Option<Msg>, ()> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            let observed_gen = self.wake.generation();
             if self
                 .shutdown
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -293,7 +309,7 @@ impl ControlSource for AdmissionControlSource<'_> {
             if let Some(message) = self.pending_control.borrow_mut().take() {
                 return Ok(Some(message));
             }
-            if let Some(command) = self.admission.recv_timeout(std::time::Duration::ZERO) {
+            if let Some(command) = self.admission.try_recv() {
                 return Ok(Some(Msg::Admitted(command)));
             }
             match self.controls.try_recv() {
@@ -311,17 +327,7 @@ impl ControlSource for AdmissionControlSource<'_> {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let wait = remaining.min(std::time::Duration::from_millis(1));
-            if let Some(command) = self.admission.recv_timeout(wait) {
-                return Ok(Some(Msg::Admitted(command)));
-            }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if let Some(bytes) = self
-                .remote
-                .recv_timeout(remaining.min(std::time::Duration::from_millis(1)))
-            {
-                return Ok(Some(Msg::Bytes(bytes)));
-            }
+            self.wake.wait_timeout_if_unchanged(observed_gen, remaining);
         }
     }
 
@@ -369,9 +375,10 @@ impl ControlSource for AdmissionControlSource<'_> {
 const BURST_DRAIN_MAX_BYTES: usize = 64 * 1024;
 /// Explicit chunk-count bound for each burst drain (CONVENTIONS §2 bounded loops).
 const BURST_DRAIN_MAX_CHUNKS: usize = crate::remote::REMOTE_QUEUE_ITEMS;
-/// Trailing-edge dirty-snapshot coalescing window (~120 Hz ceiling, half of
-/// `cm-ui`'s 16 ms redraw interval).
-const SNAPSHOT_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(8);
+/// Trailing-edge dirty-snapshot coalescing window (~60 Hz ceiling, aligned with
+/// `cm-ui`'s 16 ms redraw interval). Leading-edge publish after quiet remains
+/// immediate (0 ms first-frame typing latency).
+const SNAPSHOT_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(16);
 
 const SEARCH_QUERY_BYTES: usize = 4 * 1024;
 const SEARCH_NORMALIZED_BYTES: usize = 16 * 1024;
@@ -3071,7 +3078,7 @@ mod tests {
         admission.close();
         assert_eq!(
             *spy.burst_sizes.borrow(),
-            vec![BURST_DRAIN_MAX_BYTES, BURST_DRAIN_MAX_BYTES]
+            vec![BURST_DRAIN_MAX_BYTES; crate::remote::REMOTE_QUEUE_BYTES / BURST_DRAIN_MAX_BYTES]
         );
     }
 
@@ -3215,6 +3222,180 @@ mod tests {
         assert!(
             text.contains("LINE 099999"),
             "final snapshot missed last line of 100k flood:\n{text}"
+        );
+    }
+
+    #[test]
+    fn unified_wake_unblocks_owner_promptly_on_remote_admission_and_finish() {
+        let wake = Arc::new(OwnerWake::new());
+        let (admission, consumer) = crate::admission::channel_with_wake(Arc::clone(&wake));
+        let (_control_tx, control_rx) = std::sync::mpsc::channel::<Msg>();
+        let (remote_tx, remote_rx) = crate::remote::channel_with_wake(Arc::clone(&wake));
+
+        // 1. Remote send_slice wakes recv_msg_timeout(2s) well before timeout.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let producer_remote = remote_tx.clone();
+        let producer = std::thread::spawn(move || {
+            started_rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            producer_remote.send_slice(b"WAKE_REMOTE").unwrap();
+        });
+        let controls = AdmissionControlSource::new(&control_rx, &consumer, &remote_rx, None);
+        started_tx.send(()).unwrap();
+        let t0 = Instant::now();
+        let msg = controls
+            .recv_msg_timeout(std::time::Duration::from_secs(2))
+            .expect("should receive remote bytes");
+        let wake_elapsed = t0.elapsed();
+        producer.join().unwrap();
+        assert!(
+            matches!(msg, Some(Msg::Bytes(ref b)) if b == b"WAKE_REMOTE"),
+            "unexpected message on remote wake"
+        );
+        assert!(
+            wake_elapsed < std::time::Duration::from_millis(200),
+            "remote wake took too long: {wake_elapsed:?}"
+        );
+
+        // 2. Admission try_admit wakes recv_msg_timeout(2s) well before timeout.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let producer_admission = admission.clone();
+        let producer = std::thread::spawn(move || {
+            started_rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let _ = producer_admission.try_admit(
+                cm_core::SessionCommand::RefreshSurface,
+                cm_core::SessionKind::Terminal,
+            );
+        });
+        started_tx.send(()).unwrap();
+        let t0 = Instant::now();
+        let msg = controls
+            .recv_msg_timeout(std::time::Duration::from_secs(2))
+            .expect("should receive admitted command");
+        let wake_elapsed = t0.elapsed();
+        producer.join().unwrap();
+        assert!(matches!(msg, Some(Msg::Admitted(_))));
+        assert!(
+            wake_elapsed < std::time::Duration::from_millis(200),
+            "admission wake took too long: {wake_elapsed:?}"
+        );
+
+        // 3. Remote finish() wakes recv_msg_timeout(2s) promptly with clean EOF.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let producer_remote = remote_tx.clone();
+        let producer = std::thread::spawn(move || {
+            started_rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            producer_remote.finish();
+        });
+        started_tx.send(()).unwrap();
+        let t0 = Instant::now();
+        let res = controls.recv_msg_timeout(std::time::Duration::from_secs(2));
+        let wake_elapsed = t0.elapsed();
+        producer.join().unwrap();
+        assert!(res.is_err());
+        assert!(controls.should_flush_on_close());
+        assert!(
+            wake_elapsed < std::time::Duration::from_millis(200),
+            "finish wake took too long: {wake_elapsed:?}"
+        );
+        admission.close();
+    }
+
+    #[test]
+    fn admitted_key_input_is_not_starved_during_sustained_small_chunk_flood() {
+        let wake = Arc::new(OwnerWake::new());
+        let (admission, consumer) = crate::admission::channel_with_wake(Arc::clone(&wake));
+        let (_control_tx, control_rx) = std::sync::mpsc::channel::<Msg>();
+        let (remote_tx, remote_rx) = crate::remote::channel_with_wake(Arc::clone(&wake));
+        let (snapshot_tx, snapshot_rx) =
+            cm_core::latest::latest_channel::<StagedArc<GridSnapshot>>();
+        let (write_tx, write_rx) = std::sync::mpsc::channel();
+        let transport = RecordingTransport {
+            write_signal: Some(write_tx),
+            ..RecordingTransport::default()
+        };
+        let written = Arc::clone(&transport.written);
+        let terminal_staging = StreamStagingBudget::with_limit(64 * 1024 * 1024);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+
+        let owner = std::thread::spawn(move || {
+            let controls = AdmissionControlSource::new(&control_rx, &consumer, &remote_rx, None);
+            run_engine_owner(
+                TerminalSize { rows: 24, cols: 80 },
+                TerminalOptions::default(),
+                transport,
+                &controls,
+                &snapshot_tx,
+                &ready_tx,
+                start,
+                &terminal_staging,
+            );
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .expect("engine init");
+
+        // Flood 8,000 small 128-byte ANSI lines (similar to ConPTY's per-line writes)
+        // on a producer thread while admitting Ctrl+C mid-flood.
+        let (flood_started_tx, flood_started_rx) = std::sync::mpsc::channel();
+        let flood_tx = remote_tx.clone();
+        let flooder = std::thread::spawn(move || {
+            let line = b"\x1b[32m[FLOOD]\x1b[0m conman-nonstarve-payload-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n";
+            for idx in 0..8_000usize {
+                if idx == 50 {
+                    let _ = flood_started_tx.send(());
+                }
+                if flood_tx.send_slice(line).is_err() {
+                    break;
+                }
+            }
+            let _ = flood_tx.send_slice(b"FLOOD_END_MARKER\r\n");
+            flood_tx.finish();
+        });
+
+        flood_started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("flood started");
+
+        let key_sent = Instant::now();
+        assert!(matches!(
+            admission.try_admit(
+                cm_core::SessionCommand::Input(cm_core::SessionInput::Key(KeyEvent {
+                    key: Key::Char('c'),
+                    mods: cm_core::terminal::KeyModifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                })),
+                cm_core::SessionKind::Terminal,
+            ),
+            cm_core::AdmissionResult::Accepted { .. }
+        ));
+        write_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("Ctrl+C must reach transport promptly during flood");
+        let key_latency = key_sent.elapsed();
+        assert!(
+            key_latency < std::time::Duration::from_millis(250),
+            "admitted Ctrl+C starved during flood: latency={key_latency:?}"
+        );
+        assert_eq!(*written.lock().unwrap(), b"\x03");
+
+        flooder.join().unwrap();
+        owner.join().unwrap();
+        admission.close();
+
+        let final_snap = snapshot_rx
+            .try_recv_latest()
+            .expect("final snapshot available")
+            .expect("final snapshot present");
+        assert!(
+            snapshot_text(&final_snap).contains("FLOOD_END_MARKER"),
+            "flood tail missing after clean EOF"
         );
     }
 }
