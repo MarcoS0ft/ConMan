@@ -156,9 +156,27 @@ pub const fn shortcut_keys(id: ShortcutId) -> &'static str {
 /// Build the Home (Launchpad) shortcut reference rows from [`SHORTCUTS`].
 #[must_use]
 pub fn home_shortcut_items() -> Vec<ShortcutRefItem> {
+    home_shortcut_items_for_capabilities(true, true)
+}
+
+/// Build the Home (Launchpad) shortcut reference rows from [`SHORTCUTS`],
+/// omitting native-only shortcuts when the active composition does not
+/// provide detach or broadcast support.
+#[must_use]
+pub fn home_shortcut_items_for_capabilities(
+    supports_detach: bool,
+    supports_broadcast: bool,
+) -> Vec<ShortcutRefItem> {
     SHORTCUTS
         .iter()
-        .filter(|entry| entry.show_on_home)
+        .filter(|entry| {
+            entry.show_on_home
+                && match entry.id {
+                    ShortcutId::DetachPane => supports_detach,
+                    ShortcutId::BroadcastInput => supports_broadcast,
+                    _ => true,
+                }
+        })
         .map(|entry| ShortcutRefItem {
             label: SharedString::from(entry.label),
             shortcut: SharedString::from(entry.shortcut),
@@ -318,6 +336,46 @@ mod tests {
                 ("Toggle side panel", "Ctrl+Shift+E"),
             ]
         );
+    }
+
+    #[test]
+    fn home_shortcut_items_for_capabilities_filters_native_only_entries() {
+        let browser = home_shortcut_items_for_capabilities(false, false);
+        let browser_labels: Vec<&str> = browser.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(browser_labels.len(), 10);
+        assert!(!browser_labels.contains(&"Detach pane"));
+        assert!(!browser_labels.contains(&"Broadcast input"));
+        assert_eq!(
+            browser_labels,
+            vec![
+                "Command palette",
+                "Settings",
+                "New tab",
+                "Split right",
+                "Split down",
+                "Move focus",
+                "Close pane",
+                "Find in terminal",
+                "Switch tabs",
+                "Toggle side panel",
+            ]
+        );
+
+        let detach_only: Vec<String> = home_shortcut_items_for_capabilities(true, false)
+            .into_iter()
+            .map(|i| i.label.to_string())
+            .collect();
+        assert_eq!(detach_only.len(), 11);
+        assert!(detach_only.iter().any(|l| l == "Detach pane"));
+        assert!(!detach_only.iter().any(|l| l == "Broadcast input"));
+
+        let broadcast_only: Vec<String> = home_shortcut_items_for_capabilities(false, true)
+            .into_iter()
+            .map(|i| i.label.to_string())
+            .collect();
+        assert_eq!(broadcast_only.len(), 11);
+        assert!(!broadcast_only.iter().any(|l| l == "Detach pane"));
+        assert!(broadcast_only.iter().any(|l| l == "Broadcast input"));
     }
 
     #[test]

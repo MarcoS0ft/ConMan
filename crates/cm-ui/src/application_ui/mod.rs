@@ -351,7 +351,10 @@ pub fn attach_application_ui(
     ));
     window.set_new_tab_recents(ModelRc::from(state.borrow().new_tab_recents_model.clone()));
     window.set_launchpad_shortcuts(ModelRc::from(Rc::new(VecModel::from(
-        crate::shortcuts::home_shortcut_items(),
+        crate::shortcuts::home_shortcut_items_for_capabilities(
+            window.get_pane_detach_available(),
+            window.get_pane_broadcast_available(),
+        ),
     ))));
     browser_clipboard::initialize(window, &state, config.browser_clipboard.as_ref());
     import_export::initialize(window, &state, config.browser_import_export.as_ref());
@@ -723,6 +726,30 @@ mod tests {
         assert!(!window.get_sidebar_collapsed());
         window.invoke_toggle_sidebar();
         assert!(window.get_sidebar_collapsed());
+    }
+
+    #[test]
+    fn browser_launchpad_shortcuts_exclude_native_only_entries() {
+        let (_app, window, _controller) = attach_for_test();
+        assert!(!window.get_pane_detach_available());
+        assert!(!window.get_pane_broadcast_available());
+
+        let shortcuts = window.get_launchpad_shortcuts();
+        let expected = crate::shortcuts::home_shortcut_items_for_capabilities(false, false);
+        assert_eq!(shortcuts.row_count(), expected.len());
+        assert_eq!(shortcuts.row_count(), 10);
+
+        let labels: Vec<String> = (0..shortcuts.row_count())
+            .map(|i| {
+                shortcuts
+                    .row_data(i)
+                    .expect("shortcut row")
+                    .label
+                    .to_string()
+            })
+            .collect();
+        assert!(!labels.iter().any(|l| l == "Detach pane"));
+        assert!(!labels.iter().any(|l| l == "Broadcast input"));
     }
 
     #[test]

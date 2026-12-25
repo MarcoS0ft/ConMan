@@ -5829,6 +5829,8 @@ export component AppWindow inherits Window {
                 open: root.settings-page-open && !root.blocking-modal-open;
                 preferences-writable: root.workspace-writable;
                 native-settings-available: root.native-settings-available;
+                detach-available: root.pane-detach-available;
+                broadcast-available: root.pane-broadcast-available;
                 active-section      <=> root.settings-active-section;
                 open-revision       : root.settings-open-revision;
                 scroll-revision     : root.settings-scroll-revision;

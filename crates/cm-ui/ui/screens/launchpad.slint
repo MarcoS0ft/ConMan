@@ -278,10 +278,10 @@ export component Launchpad inherits Rectangle {
                     accessible-label: "Connection Manager";
                 }
 
-                Text { text: greeting; color: Theme.color-text; font-size: Theme.font-xl;
-                    font-family: Theme.font-family; font-weight: 700; }
-                Text { text: "Jump back in, or start something new."; color: Theme.color-text-secondary;
-                    font-size: Theme.font-base; font-family: Theme.font-family; }
+                launchpad-greeting := Text { text: greeting; color: Theme.color-text; font-size: Theme.font-xl;
+                    font-family: Theme.font-family; font-weight: 700; wrap: word-wrap; }
+                launchpad-subtitle := Text { text: "Jump back in, or start something new."; color: Theme.color-text-secondary;
+                    font-size: Theme.font-base; font-family: Theme.font-family; wrap: word-wrap; }
             }
 
             // Search-to-connect with keyboard cursor navigation over results.

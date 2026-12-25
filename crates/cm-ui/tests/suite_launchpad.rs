@@ -30,6 +30,8 @@ fn launchpad_suite() {
     action_row_visibility_gating_and_callbacks();
     ssh_query_enter_prefills_quick_connect_and_cursor_opens_saved_result();
     home_shortcut_reference_matches_shared_table_and_palette();
+    browser_shortcuts_two_col_and_settings_rows_respect_capabilities();
+    home_header_wraps_within_compact_sidebar_viewport();
     launchpad_scrolls_at_compact_height();
     new_tab_button_opens_a_live_shell_not_launchpad();
     empty_tab_is_titled_home_not_shell_n();
@@ -376,6 +378,100 @@ fn home_shortcut_reference_matches_shared_table_and_palette() {
     assert_eq!(
         palette_shortcut("Open Settings"),
         cm_ui::shortcuts::shortcut_keys(cm_ui::shortcuts::ShortcutId::OpenSettings)
+    );
+}
+
+fn browser_shortcuts_two_col_and_settings_rows_respect_capabilities() {
+    let (h, _repo, _provider) = harness_with(false);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 760.0));
+
+    let browser_items = cm_ui::shortcuts::home_shortcut_items_for_capabilities(false, false);
+    assert_eq!(browser_items.len(), 10);
+    h.ui.set_launchpad_shortcuts(ModelRc::from(Rc::new(VecModel::from(browser_items))));
+    pump_ticks(1);
+
+    let left_count =
+        ElementHandle::find_by_element_id(&h.ui, "Launchpad::shortcut-row-left").count();
+    let right_count =
+        ElementHandle::find_by_element_id(&h.ui, "Launchpad::shortcut-row-right").count();
+    assert_eq!(
+        left_count, 5,
+        "10 browser shortcuts must render 5 left rows"
+    );
+    assert_eq!(
+        right_count, 5,
+        "10 browser shortcuts must render 5 right rows with no empty slot"
+    );
+
+    // SettingsPanel gates detach/broadcast rows on the same capability flags.
+    h.ui.set_pane_detach_available(false);
+    h.ui.set_pane_broadcast_available(false);
+    h.ui.set_settings_page_open(true);
+    pump_ticks(1);
+    find_by_id(&h.ui, "SettingsPanel::settings-scroll").scroll(0.0, -10_000.0);
+    pump_ticks(1);
+    // Confirm the shortcuts section itself is actually scrolled into view.
+    find_by_id(&h.ui, "SettingsPanel::global-ctrl-k-shortcut");
+    assert!(
+        find_by_id_opt(&h.ui, "SettingsPanel::settings-detach-shortcut").is_none(),
+        "Settings must hide Detach shortcut when pane-detach-available is false"
+    );
+    assert!(
+        find_by_id_opt(&h.ui, "SettingsPanel::settings-broadcast-shortcut").is_none(),
+        "Settings must hide Broadcast shortcut when pane-broadcast-available is false"
+    );
+
+    h.ui.set_pane_detach_available(true);
+    h.ui.set_pane_broadcast_available(true);
+    pump_ticks(1);
+    find_by_id(&h.ui, "SettingsPanel::settings-scroll").scroll(0.0, -10_000.0);
+    pump_ticks(1);
+    find_by_id(&h.ui, "SettingsPanel::settings-detach-shortcut");
+    find_by_id(&h.ui, "SettingsPanel::settings-broadcast-shortcut");
+    h.ui.set_settings_page_open(false);
+}
+
+fn home_header_wraps_within_compact_sidebar_viewport() {
+    let (h, _repo, _provider) = harness_with(false);
+    h.ui.set_sidebar_collapsed(false);
+    h.ui.set_sidebar_width(260);
+    h.ui.set_launchpad_greeting("Good afternoon.".into());
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
+    pump_ticks(1);
+    assert!(h.ui.get_launchpad_open());
+
+    let scroll = find_by_id(&h.ui, "Launchpad::launchpad-scroll");
+    let scroll_right = scroll.absolute_position().x + scroll.size().width;
+    let greeting = find_by_id(&h.ui, "Launchpad::launchpad-greeting");
+    let subtitle = find_by_id(&h.ui, "Launchpad::launchpad-subtitle");
+    let search = find_by_id(&h.ui, "Launchpad::search-keyboard");
+
+    assert!(
+        greeting.absolute_position().x + greeting.size().width <= scroll_right + 0.5,
+        "greeting must fit within compact 520x400 viewport with 260px sidebar: right={} > scroll_right={scroll_right}",
+        greeting.absolute_position().x + greeting.size().width
+    );
+    assert!(
+        subtitle.absolute_position().x + subtitle.size().width <= scroll_right + 0.5,
+        "subtitle must wrap within compact 520x400 viewport with 260px sidebar: right={} > scroll_right={scroll_right}",
+        subtitle.absolute_position().x + subtitle.size().width
+    );
+    assert!(
+        subtitle.size().height > 20.0,
+        "subtitle must wrap onto multiple lines at ~210px Home width, got height={}",
+        subtitle.size().height
+    );
+    assert!(
+        subtitle.absolute_position().y + subtitle.size().height
+            <= search.absolute_position().y + 0.5,
+        "wrapped subtitle must not overlap search input below it"
+    );
+    assert!(
+        greeting.absolute_position().y + greeting.size().height
+            <= subtitle.absolute_position().y + 0.5,
+        "greeting must not overlap subtitle below it"
     );
 }
 
