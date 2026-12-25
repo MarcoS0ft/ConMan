@@ -469,6 +469,14 @@ pub(super) fn set_editor_error(ui: &AppWindow, kind: state::EditorKind, message:
 }
 
 pub(super) fn push_toast(ui: &AppWindow, state: &SharedUiState, message: &str) {
+    push_toast_with_kind(ui, state, message, 3);
+}
+
+pub(super) fn push_warning_toast(ui: &AppWindow, state: &SharedUiState, message: &str) {
+    push_toast_with_kind(ui, state, message, 2);
+}
+
+fn push_toast_with_kind(ui: &AppWindow, state: &SharedUiState, message: &str, kind: i32) {
     let (model, id) = {
         let mut state = state.borrow_mut();
         let id = state.toast_next_id;
@@ -478,7 +486,7 @@ pub(super) fn push_toast(ui: &AppWindow, state: &SharedUiState, message: &str) {
     model.push(ToastEntry {
         id,
         message: message.into(),
-        kind: 3,
+        kind,
     });
     ui.set_toasts(ModelRc::from(model));
 }

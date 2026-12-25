@@ -55,6 +55,94 @@ pub const MIN_SPLIT_RATIO: f32 = 0.15;
 /// Maximum first-child fraction for any split divider.
 pub const MAX_SPLIT_RATIO: f32 = 0.85;
 
+/// Minimum logical width of a post-split pane's content area (roughly 20 cells).
+pub const MIN_PANE_CONTENT_WIDTH: f32 = 160.0;
+
+/// Minimum logical height of a post-split pane's content area (roughly 5 rows),
+/// excluding the split-pane chrome header and card gutter.
+pub const MIN_PANE_CONTENT_HEIGHT: f32 = 96.0;
+
+/// Logical pixel tolerance for boundary comparisons (absorbs `f32` rounding on
+/// exact autobalanced shares such as `1/3` or `1/6`).
+const EXTENT_EPS: f32 = 1e-2;
+
+/// Logical pixel extents and chrome insets used to enforce minimum split-pane
+/// dimensions inside a split container rectangle (`pane-area`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneExtentLimits {
+    /// Width of the split container (`pane-area`) in logical pixels.
+    pub area_width: f32,
+    /// Height of the split container (`pane-area`) in logical pixels.
+    pub area_height: f32,
+    /// Per-pane chrome header height subtracted from each split cell's height.
+    pub chrome_height: f32,
+    /// Comfortable Cards outer/inter-pane gutter subtracted from each split cell.
+    pub gutter: f32,
+    /// Minimum content width per leaf in logical pixels.
+    pub min_content_width: f32,
+    /// Minimum content height per leaf in logical pixels.
+    pub min_content_height: f32,
+}
+
+impl PaneExtentLimits {
+    /// Construct limits with the standard [`MIN_PANE_CONTENT_WIDTH`] ×
+    /// [`MIN_PANE_CONTENT_HEIGHT`] floor.
+    pub const fn new(area_width: f32, area_height: f32, chrome_height: f32, gutter: f32) -> Self {
+        Self {
+            area_width,
+            area_height,
+            chrome_height,
+            gutter,
+            min_content_width: MIN_PANE_CONTENT_WIDTH,
+            min_content_height: MIN_PANE_CONTENT_HEIGHT,
+        }
+    }
+
+    /// Whether the container dimensions are known and finite for floor checks.
+    /// Non-positive or non-finite area sizes bypass floor enforcement so
+    /// unlaid-out initialization paths are not blocked.
+    #[inline]
+    pub fn has_valid_area(self) -> bool {
+        self.area_width.is_finite()
+            && self.area_height.is_finite()
+            && self.area_width > 0.0
+            && self.area_height > 0.0
+    }
+
+    /// Compute the `(content_width, content_height)` of a split leaf rect
+    /// inside this container, matching `pane-cards-area` -> `PaneSlot::pane-content`.
+    pub fn leaf_content_dims(self, rect: PaneRect) -> (f32, f32) {
+        let gutter = self.gutter.max(0.0);
+        let chrome = self.chrome_height.max(0.0);
+        let cards_w = (self.area_width - gutter).max(0.0);
+        let cards_h = (self.area_height - gutter).max(0.0);
+        (
+            rect.w * cards_w - gutter,
+            rect.h * cards_h - gutter - chrome,
+        )
+    }
+
+    /// Minimum cell `(cell_w, cell_h)` inside `pane-cards-area` required for
+    /// a single split leaf to meet the content floor.
+    fn min_cell_dims(self) -> (f32, f32) {
+        let gutter = self.gutter.max(0.0);
+        let chrome = self.chrome_height.max(0.0);
+        (
+            self.min_content_width.max(0.0) + gutter,
+            self.min_content_height.max(0.0) + gutter + chrome,
+        )
+    }
+}
+
+/// Outcome of checking whether a split is permitted by pane count and extent limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitCheck {
+    Allowed,
+    AtLimit,
+    TooSmall,
+    InvalidTarget,
+}
+
 /// Bounded step budget for iterative tree-to-shape and shape-to-tree traversals.
 /// Any valid full binary tree with `n <= MAX_PANES` leaves has `2n - 1` nodes
 /// and requires `3n - 2` post-order work frames (`16` for `MAX_PANES = 6`).
@@ -341,6 +429,79 @@ impl Node {
         }
         *index += 1;
         a.set_split_ratio(target, index, ratio) || b.set_split_ratio(target, index, ratio)
+    }
+
+    /// Minimum `(cell_w, cell_h)` this subtree requires so every leaf meets
+    /// `(min_cell_w, min_cell_h)` under its current fixed internal split ratios.
+    fn min_subtree_extent(&self, min_cell_w: f32, min_cell_h: f32) -> (f32, f32) {
+        match self {
+            Node::Leaf(_) => (min_cell_w, min_cell_h),
+            Node::Split {
+                dir, ratio, a, b, ..
+            } => {
+                let (aw, ah) = a.min_subtree_extent(min_cell_w, min_cell_h);
+                let (bw, bh) = b.min_subtree_extent(min_cell_w, min_cell_h);
+                let r = ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+                let inv = 1.0 - r;
+                match dir {
+                    PaneLayout::HSplit | PaneLayout::Single => ((aw / r).max(bw / inv), ah.max(bh)),
+                    PaneLayout::VSplit => (aw.max(bw), (ah / r).max(bh / inv)),
+                }
+            }
+        }
+    }
+
+    fn divider_ratio_bounds(
+        &self,
+        target: usize,
+        index: &mut usize,
+        cell_w: f32,
+        cell_h: f32,
+        min_cell_w: f32,
+        min_cell_h: f32,
+    ) -> Option<(f32, f32)> {
+        let Node::Split {
+            dir, ratio, a, b, ..
+        } = self
+        else {
+            return None;
+        };
+        let split = *index;
+        *index += 1;
+        if split == target {
+            let (min_aw, min_ah) = a.min_subtree_extent(min_cell_w, min_cell_h);
+            let (min_bw, min_bh) = b.min_subtree_extent(min_cell_w, min_cell_h);
+            let (parent_px, min_a_px, min_b_px) = match dir {
+                PaneLayout::HSplit | PaneLayout::Single => (cell_w, min_aw, min_bw),
+                PaneLayout::VSplit => (cell_h, min_ah, min_bh),
+            };
+            if parent_px <= 0.0 || !parent_px.is_finite() {
+                return Some((MIN_SPLIT_RATIO, MAX_SPLIT_RATIO));
+            }
+            let min_r = (min_a_px / parent_px).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+            let max_r = (1.0 - min_b_px / parent_px).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+            return if min_r <= max_r {
+                Some((min_r, max_r))
+            } else {
+                // Over-constrained container: lock at the current clamped ratio
+                // so dragging cannot worsen either side.
+                let pinned = ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+                Some((pinned, pinned))
+            };
+        }
+        let r = ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+        let (aw, ah, bw, bh) = match dir {
+            PaneLayout::HSplit | PaneLayout::Single => {
+                let first = cell_w * r;
+                (first, cell_h, cell_w - first, cell_h)
+            }
+            PaneLayout::VSplit => {
+                let first = cell_h * r;
+                (cell_w, first, cell_w, cell_h - first)
+            }
+        };
+        a.divider_ratio_bounds(target, index, aw, ah, min_cell_w, min_cell_h)
+            .or_else(|| b.divider_ratio_bounds(target, index, bw, bh, min_cell_w, min_cell_h))
     }
 
     fn dividers_into(
@@ -700,6 +861,110 @@ impl PaneGroup {
         self.root
             .dividers_into(0.0, 0.0, 1.0, 1.0, &mut next_split, &mut out);
         out
+    }
+
+    /// Check whether splitting leaf `target` along `layout` (`side`) fits
+    /// within [`MAX_PANES`] and keeps every affected leaf (the target, the new
+    /// child, and any sibling shrunk by C2 same-axis autobalance) at or above
+    /// `limits`'s minimum content floor.
+    #[must_use]
+    pub fn check_split_at(
+        &self,
+        target: usize,
+        layout: PaneLayout,
+        side: Side,
+        limits: PaneExtentLimits,
+    ) -> SplitCheck {
+        if self.count >= MAX_PANES {
+            return SplitCheck::AtLimit;
+        }
+        if target >= self.count || layout == PaneLayout::Single {
+            return SplitCheck::InvalidTarget;
+        }
+        if !limits.has_valid_area() {
+            return SplitCheck::Allowed;
+        }
+        let before = self.rects();
+        let mut probe = self.clone();
+        let Some(new_id) = probe.split_at(target, layout, side) else {
+            return SplitCheck::InvalidTarget;
+        };
+        let after = probe.rects();
+        for rect in after {
+            let affected = rect.pane == new_id
+                || rect.pane == target
+                || before.get(rect.pane).is_some_and(|prev| {
+                    rect.w < prev.w - AUTOBALANCE_RATIO_EPS
+                        || rect.h < prev.h - AUTOBALANCE_RATIO_EPS
+                });
+            if !affected {
+                continue;
+            }
+            let (content_w, content_h) = limits.leaf_content_dims(rect);
+            if content_w + EXTENT_EPS < limits.min_content_width
+                || content_h + EXTENT_EPS < limits.min_content_height
+            {
+                return SplitCheck::TooSmall;
+            }
+        }
+        SplitCheck::Allowed
+    }
+
+    /// Convenience predicate for [`Self::check_split_at`].
+    #[must_use]
+    pub fn can_split_at_within(
+        &self,
+        target: usize,
+        layout: PaneLayout,
+        side: Side,
+        limits: PaneExtentLimits,
+    ) -> bool {
+        matches!(
+            self.check_split_at(target, layout, side, limits),
+            SplitCheck::Allowed
+        )
+    }
+
+    /// Compute valid `[min_ratio, max_ratio]` bounds for preorder split divider
+    /// `split` so every leaf in both child subtrees remains at or above
+    /// `limits`'s content floor under current nested ratios.
+    ///
+    /// Returns `None` if `split` is out of range for the current tree.
+    #[must_use]
+    pub fn divider_ratio_bounds(
+        &self,
+        split: usize,
+        limits: PaneExtentLimits,
+    ) -> Option<(f32, f32)> {
+        if self.count <= 1 {
+            return None;
+        }
+        if !limits.has_valid_area() {
+            return (split < self.count - 1).then_some((MIN_SPLIT_RATIO, MAX_SPLIT_RATIO));
+        }
+        let gutter = limits.gutter.max(0.0);
+        let cards_w = (limits.area_width - gutter).max(0.0);
+        let cards_h = (limits.area_height - gutter).max(0.0);
+        let (min_cell_w, min_cell_h) = limits.min_cell_dims();
+        let mut index = 0;
+        self.root
+            .divider_ratio_bounds(split, &mut index, cards_w, cards_h, min_cell_w, min_cell_h)
+    }
+
+    /// Clamp a requested divider `ratio` against [`Self::divider_ratio_bounds`].
+    /// Returns `None` if `ratio` is non-finite or `split` is out of range.
+    #[must_use]
+    pub fn clamp_divider_ratio(
+        &self,
+        split: usize,
+        ratio: f32,
+        limits: PaneExtentLimits,
+    ) -> Option<f32> {
+        if !ratio.is_finite() {
+            return None;
+        }
+        let (min_r, max_r) = self.divider_ratio_bounds(split, limits)?;
+        Some(ratio.clamp(min_r, max_r))
     }
 
     /// Resize a split by preorder id and mark it as manually pinned so
@@ -2354,5 +2619,167 @@ mod tests {
             assert_eq!(pg.focused(), good_focused);
             assert_group_invariants(&pg);
         }
+    }
+
+    #[test]
+    fn alternating_splits_at_1024x720_refuse_sliver_pane() {
+        // Both full 1024x720 and sidebar-adjusted 764x640 must refuse the
+        // alternating 2^-k split that would shrink below 160x96 content px.
+        for (area_w, area_h) in [(1024.0, 720.0), (764.0, 640.0)] {
+            let limits = PaneExtentLimits::new(area_w, area_h, 28.0, 4.0);
+            let mut pg = PaneGroup::single();
+            let mut refused = false;
+            for step in 0..(MAX_PANES - 1) {
+                let dir = if step % 2 == 0 {
+                    PaneLayout::HSplit
+                } else {
+                    PaneLayout::VSplit
+                };
+                match pg.check_split_at(pg.focused(), dir, Side::After, limits) {
+                    SplitCheck::Allowed => {
+                        pg.split_at(pg.focused(), dir, Side::After)
+                            .expect("allowed split succeeds");
+                    }
+                    SplitCheck::TooSmall => {
+                        refused = true;
+                        break;
+                    }
+                    other => panic!("unexpected check result {other:?} at step {step}"),
+                }
+            }
+            assert!(
+                refused,
+                "alternating splits at {area_w}x{area_h} must refuse sliver"
+            );
+            for rect in pg.rects() {
+                let (cw, ch) = limits.leaf_content_dims(rect);
+                assert!(
+                    cw + EXTENT_EPS >= MIN_PANE_CONTENT_WIDTH
+                        && ch + EXTENT_EPS >= MIN_PANE_CONTENT_HEIGHT,
+                    "surviving pane {} ({cw:.1}x{ch:.1}) fell below floor at {area_w}x{area_h}",
+                    rect.pane
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn contiguous_same_axis_autobalance_allows_split_while_above_floor() {
+        // 3 equal HSplit panes: 3 * (160 + 4) + 4 = 496px wide fits; 4 panes need 660px.
+        let limits_3 = PaneExtentLimits::new(500.0, 300.0, 28.0, 4.0);
+        let mut pg = PaneGroup::single();
+        assert_eq!(
+            pg.check_split_at(0, PaneLayout::HSplit, Side::After, limits_3),
+            SplitCheck::Allowed
+        );
+        let p1 = pg.split_at(0, PaneLayout::HSplit, Side::After).unwrap();
+        assert_eq!(
+            pg.check_split_at(p1, PaneLayout::HSplit, Side::After, limits_3),
+            SplitCheck::Allowed
+        );
+        let p2 = pg.split_at(p1, PaneLayout::HSplit, Side::After).unwrap();
+        // 4th contiguous HSplit would drop every pane to ~120px < 160px.
+        assert_eq!(
+            pg.check_split_at(p2, PaneLayout::HSplit, Side::After, limits_3),
+            SplitCheck::TooSmall
+        );
+
+        // At 660px (cards_w = 656, 656/4 = 164, content = 160), 4th split is allowed.
+        let limits_4 = PaneExtentLimits::new(660.0, 300.0, 28.0, 4.0);
+        assert_eq!(
+            pg.check_split_at(p2, PaneLayout::HSplit, Side::After, limits_4),
+            SplitCheck::Allowed
+        );
+        assert!(pg.can_split_at_within(p2, PaneLayout::HSplit, Side::After, limits_4));
+    }
+
+    #[test]
+    fn check_split_at_ignores_unrelated_tiny_sibling_but_checks_autobalance() {
+        // Manually pin root HSplit at 0.15 in a 1000px container: leaf 0 is 145px (< 160),
+        // leaf 1 is 841px. Splitting leaf 1 vertically must still be allowed because
+        // leaf 0 is unaffected, while splitting leaf 1 horizontally fails if it shrinks leaf 0.
+        let limits = PaneExtentLimits::new(1000.0, 400.0, 28.0, 4.0);
+        let mut pg = PaneGroup::single();
+        let p1 = pg.split_at(0, PaneLayout::HSplit, Side::After).unwrap();
+        assert!(pg.resize_split(0, 0.15));
+        assert_eq!(
+            pg.check_split_at(p1, PaneLayout::VSplit, Side::After, limits),
+            SplitCheck::Allowed
+        );
+        // Root is manual so HSplit on leaf 1 does NOT rebalance leaf 0; both halves are ~418px.
+        assert_eq!(
+            pg.check_split_at(p1, PaneLayout::HSplit, Side::After, limits),
+            SplitCheck::Allowed
+        );
+        // Equalizing clears the pin; now a 3rd HSplit checks the tiny sibling? No, it rebalances
+        // all 3 to ~328px each, which is >= 160px and allowed!
+        pg.equalize();
+        assert_eq!(
+            pg.check_split_at(p1, PaneLayout::HSplit, Side::After, limits),
+            SplitCheck::Allowed
+        );
+    }
+
+    #[test]
+    fn divider_ratio_bounds_respect_subtree_floors_and_chrome() {
+        // Horizontal: 644px area, gutter=4 -> cards_w=640; min_cell_w=164 -> 164/640 = 0.25625
+        let h_limits = PaneExtentLimits::new(644.0, 400.0, 28.0, 4.0);
+        let mut h = PaneGroup::single();
+        let _ = h.split_at(0, PaneLayout::HSplit, Side::After).unwrap();
+        let (min_r, max_r) = h.divider_ratio_bounds(0, h_limits).unwrap();
+        assert!(approx(min_r, 164.0 / 640.0));
+        assert!(approx(max_r, 1.0 - 164.0 / 640.0));
+        assert!(approx(
+            h.clamp_divider_ratio(0, 0.15, h_limits).unwrap(),
+            min_r
+        ));
+        assert!(approx(
+            h.clamp_divider_ratio(0, 0.85, h_limits).unwrap(),
+            max_r
+        ));
+        assert!(h.clamp_divider_ratio(0, f32::NAN, h_limits).is_none());
+
+        // Vertical: 404px area, gutter=4, chrome=28 -> cards_h=400; min_cell_h=128 -> 128/400 = 0.32
+        let v_limits = PaneExtentLimits::new(644.0, 404.0, 28.0, 4.0);
+        let mut v = PaneGroup::single();
+        let _ = v.split_at(0, PaneLayout::VSplit, Side::After).unwrap();
+        let (vmin, vmax) = v.divider_ratio_bounds(0, v_limits).unwrap();
+        assert!(approx(vmin, 128.0 / 400.0));
+        assert!(approx(vmax, 1.0 - 128.0 / 400.0));
+
+        // Nested asymmetric subtree: left side has HSplit(0.25, 0.75) inside 1004px (cards_w=1000).
+        // Left child requires 164 / 0.25 = 656px -> root divider min_ratio = 0.656.
+        let nested_limits = PaneExtentLimits::new(1004.0, 400.0, 28.0, 4.0);
+        let mut nested = PaneGroup::single();
+        let _ = nested.split_at(0, PaneLayout::HSplit, Side::After).unwrap();
+        let _ = nested.split_at(0, PaneLayout::HSplit, Side::After).unwrap();
+        assert!(nested.resize_split(1, 0.25));
+        let (nmin, nmax) = nested.divider_ratio_bounds(0, nested_limits).unwrap();
+        assert!(approx(nmin, 0.656));
+        assert!(approx(nmax, 1.0 - 164.0 / 1000.0));
+
+        // Wide container collapses to [MIN_SPLIT_RATIO, MAX_SPLIT_RATIO].
+        let wide = PaneExtentLimits::new(2000.0, 1200.0, 28.0, 4.0);
+        assert_eq!(
+            h.divider_ratio_bounds(0, wide),
+            Some((MIN_SPLIT_RATIO, MAX_SPLIT_RATIO))
+        );
+
+        // Over-constrained container locks at current clamped ratio without panicking.
+        let tiny = PaneExtentLimits::new(280.0, 200.0, 28.0, 4.0);
+        let (tmin, tmax) = h.divider_ratio_bounds(0, tiny).unwrap();
+        assert!(approx(tmin, 0.5) && approx(tmax, 0.5));
+        assert!(approx(h.clamp_divider_ratio(0, 0.2, tiny).unwrap(), 0.5));
+
+        // Unknown area bypasses floor checks.
+        let unknown = PaneExtentLimits::new(0.0, 0.0, 28.0, 4.0);
+        assert_eq!(
+            h.check_split_at(0, PaneLayout::HSplit, Side::After, unknown),
+            SplitCheck::Allowed
+        );
+        assert_eq!(
+            h.divider_ratio_bounds(0, unknown),
+            Some((MIN_SPLIT_RATIO, MAX_SPLIT_RATIO))
+        );
     }
 }

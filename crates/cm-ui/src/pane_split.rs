@@ -13,6 +13,10 @@ use cm_core::{
 /// of the split container's axis).
 pub(crate) const KEY_RESIZE_STEP: f32 = 0.05;
 
+/// Warning toast emitted when splitting would drop an affected pane below the
+/// minimum content floor (`cm_core::pane::MIN_PANE_CONTENT_WIDTH` × `HEIGHT`).
+pub(crate) const PANE_TOO_SMALL_TOAST: &str = "Not enough space to split this pane.";
+
 /// Pick the split divider adjacent to `group.focused()` that should move for a
 /// keyboard resize in `dir`, returning `(split_id, next_ratio)` clamped to
 /// `[MIN_SPLIT_RATIO, MAX_SPLIT_RATIO]`.

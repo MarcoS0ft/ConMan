@@ -1482,9 +1482,11 @@ fn tab_strip_split_buttons_gating_and_max_panes_toast() {
         "Split down must grow pane count to 3"
     );
 
-    // Grow to MAX_PANES; tab-strip split buttons become disabled.
-    while (h.ui.get_tabs().row_data(0).expect("tab 0").pane_count as usize) < cm_session::MAX_PANES
-    {
+    // Grow to MAX_PANES by splitting each existing pane once (avoids 2^-k sliver
+    // decay under the 160x96 split-pane content floor); tab-strip split buttons
+    // become disabled at MAX_PANES.
+    for pane in 0..3 {
+        h.ui.invoke_pane_focused(pane);
         split_right.invoke_accessible_default_action();
         pump_ticks(1);
     }

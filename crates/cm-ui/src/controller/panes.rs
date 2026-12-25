@@ -1676,13 +1676,17 @@ pub(super) fn move_pane_divider(
         let mut st = state.borrow_mut();
         let active = st.active;
         let geom = st.viewport_geometry();
+        let limits = extent_limits(geom.area_w, geom.area_h, metrics);
         let Some(tab) = st.tabs.get_mut(active) else {
             return;
         };
         if tab.is_empty || tab.pane_group.count() <= 1 || tab.zoomed_pane.is_some() {
             return;
         }
-        if !tab.pane_group.resize_split(split, ratio) {
+        let Some(clamped_ratio) = tab.pane_group.clamp_divider_ratio(split, ratio, limits) else {
+            return;
+        };
+        if !tab.pane_group.resize_split(split, clamped_ratio) {
             return;
         }
         settle_tab_pane_sizes(tab, geom, metrics);
@@ -1719,7 +1723,23 @@ pub(super) fn keyboard_resize_pane(
         let Some((split, next_ratio)) = keyboard_resize_target(&tab.pane_group, dir) else {
             return false;
         };
-        if !tab.pane_group.resize_split(split, next_ratio) {
+        let limits = extent_limits(area_w, area_h, metrics);
+        let Some(clamped_ratio) = tab
+            .pane_group
+            .clamp_divider_ratio(split, next_ratio, limits)
+        else {
+            return false;
+        };
+        let current_ratio = tab
+            .pane_group
+            .dividers()
+            .into_iter()
+            .find(|d| d.split == split)
+            .map(|d| d.ratio);
+        if current_ratio.is_some_and(|r| (clamped_ratio - r).abs() <= 1e-5) {
+            return false;
+        }
+        if !tab.pane_group.resize_split(split, clamped_ratio) {
             return false;
         }
         if area_w > 0.0 && area_h > 0.0 {
@@ -1879,21 +1899,29 @@ fn reserve_split_slot_at(
     if should_unzoom {
         restore_zoom_active_tab(state, ui);
     }
+    let metrics = split_pane_metrics(ui);
     enum ReserveOutcome {
         Reserved(SplitSlot),
         AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        TooSmall(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        Unavailable,
+    }
+    enum ReserveErr {
+        AtLimit,
+        TooSmall,
         Unavailable,
     }
     let outcome = {
         let mut st = state.borrow_mut();
         let active = st.active;
         let primary_surface = st.effective_session_area();
+        let limits = extent_limits(primary_surface.0, primary_surface.1, metrics);
         let terminal_padding = st.terminal_padding;
         let toast_model = st.io.toast_model.clone();
         let toast_next_id = st.io.toast_next_id.clone();
         let split_info = match st.tabs.get_mut(active) {
-            None => Err(false),
-            Some(tab) if tab.is_empty => Err(false),
+            None => Err(ReserveErr::Unavailable),
+            Some(tab) if tab.is_empty => Err(ReserveErr::Unavailable),
             Some(tab) => {
                 let prev_focused = tab.pane_group.focused();
                 let incumbent_pane_idx = match target_pane {
@@ -1916,18 +1944,32 @@ fn reserve_split_slot_at(
                     })
                 };
                 match dims {
-                    None => Err(false),
+                    None => Err(ReserveErr::Unavailable),
                     Some((surface_w, surface_h)) => {
-                        match tab.pane_group.split_at(incumbent_pane_idx, layout, side) {
-                            Some(new_pane_idx) => Ok((
-                                prev_focused,
-                                incumbent_pane_idx,
-                                incumbent_has_chrome,
-                                surface_w,
-                                surface_h,
-                                new_pane_idx,
-                            )),
-                            None => Err(true),
+                        match tab.pane_group.check_split_at(
+                            incumbent_pane_idx,
+                            layout,
+                            side,
+                            limits,
+                        ) {
+                            cm_core::pane::SplitCheck::AtLimit => Err(ReserveErr::AtLimit),
+                            cm_core::pane::SplitCheck::TooSmall => Err(ReserveErr::TooSmall),
+                            cm_core::pane::SplitCheck::InvalidTarget => {
+                                Err(ReserveErr::Unavailable)
+                            }
+                            cm_core::pane::SplitCheck::Allowed => {
+                                match tab.pane_group.split_at(incumbent_pane_idx, layout, side) {
+                                    Some(new_pane_idx) => Ok((
+                                        prev_focused,
+                                        incumbent_pane_idx,
+                                        incumbent_has_chrome,
+                                        surface_w,
+                                        surface_h,
+                                        new_pane_idx,
+                                    )),
+                                    None => Err(ReserveErr::AtLimit),
+                                }
+                            }
                         }
                     }
                 }
@@ -1954,14 +1996,19 @@ fn reserve_split_slot_at(
                 font_size_px: st.font_size_px,
                 local_settings: st.local_settings.clone(),
             }),
-            Err(true) => ReserveOutcome::AtLimit(toast_model, toast_next_id),
-            Err(false) => ReserveOutcome::Unavailable,
+            Err(ReserveErr::AtLimit) => ReserveOutcome::AtLimit(toast_model, toast_next_id),
+            Err(ReserveErr::TooSmall) => ReserveOutcome::TooSmall(toast_model, toast_next_id),
+            Err(ReserveErr::Unavailable) => ReserveOutcome::Unavailable,
         }
     };
     match outcome {
         ReserveOutcome::Reserved(slot) => Some(slot),
         ReserveOutcome::AtLimit(toast_model, toast_next_id) => {
             push_pane_limit_toast(&toast_model, &toast_next_id);
+            None
+        }
+        ReserveOutcome::TooSmall(toast_model, toast_next_id) => {
+            push_pane_too_small_toast(&toast_model, &toast_next_id);
             None
         }
         ReserveOutcome::Unavailable => None,
@@ -1981,6 +2028,20 @@ pub(super) fn push_pane_limit_toast(
             "This tab already has the maximum of {} panes.",
             cm_session::MAX_PANES
         ),
+        2, // warning
+    );
+}
+
+/// Emit the warning toast when splitting would drop an affected pane below
+/// `cm_core::pane::MIN_PANE_CONTENT_WIDTH` × `MIN_PANE_CONTENT_HEIGHT`.
+pub(super) fn push_pane_too_small_toast(
+    toast_model: &Rc<VecModel<ToastEntry>>,
+    toast_next_id: &Rc<RefCell<i32>>,
+) {
+    push_toast_with_kind(
+        toast_model,
+        toast_next_id,
+        crate::pane_split::PANE_TOO_SMALL_TOAST.to_owned(),
         2, // warning
     );
 }
@@ -2030,6 +2091,14 @@ pub(super) fn split_pane_metrics(ui: &AppWindow) -> SplitPaneMetrics {
         gutter: theme.get_pane_split_gutter(),
         terminal_padding: theme.get_terminal_padding(),
     }
+}
+
+pub(super) fn extent_limits(
+    area_w: f32,
+    area_h: f32,
+    metrics: SplitPaneMetrics,
+) -> cm_core::pane::PaneExtentLimits {
+    cm_core::pane::PaneExtentLimits::new(area_w, area_h, metrics.chrome_height, metrics.gutter)
 }
 
 /// Inset a terminal pane's `pane-content` dimensions by `2 * terminal_padding`

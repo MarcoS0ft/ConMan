@@ -85,6 +85,7 @@ fn panes_suite() {
     broadcast_compact_split_header_preserves_title_and_unclipped_badge_at_520x400();
     broadcast_tab_transitions_refresh_label_dismiss_popup_and_clear_draft();
     split_pane_colours_sync_on_focus_live_edit_broadcast_compact_and_reattach();
+    split_extent_floor_refuses_sliver_and_clamps_dividers();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -3415,8 +3416,10 @@ fn divider_drag_guide_single_commit_cancel_and_double_click_equalize() {
 /// - Works from an RDP pane without leaking any key-down or key-up to RDP.
 fn keyboard_resize_moves_right_divider_clamps_and_debounces_held_keys() {
     let (h, _repo, provider) = harness();
+    // Use 1200x1000 so a 0.15 split child still clears the 96px content floor
+    // (+28px chrome, +4px gutter) and the test exercises MAX_SPLIT_RATIO (0.85).
     h.ui.window()
-        .set_size(slint::LogicalSize::new(1200.0, 800.0));
+        .set_size(slint::LogicalSize::new(1200.0, 1000.0));
     pump_ticks(10);
 
     // Build 3-pane mixed split: 0 (left) | { 1 (top-right) / 2 (bottom-right) }.
@@ -4578,11 +4581,16 @@ fn tab_dock_eligibility_guards_hints_and_escape_cancel() {
     assert_eq!(active_tab_pane_count(&h), 1);
 
     // 3) Destination at MAX_PANES -> no zones + hint.
+    // Arrange a 3x2 grid (3 H columns split vertically) so all 6 panes comfortably
+    // clear the 160x96 logical px minimum content floor inside 1200x800.
     h.ui.invoke_new_tab(); // tab 2 single-pane
     pump_ticks(2);
     h.ui.invoke_select_tab(0);
-    for _ in 1..cm_session::MAX_PANES {
-        h.ui.invoke_split_pane_h();
+    h.ui.invoke_split_pane_h();
+    h.ui.invoke_split_pane_h();
+    for col in 0..3 {
+        h.ui.invoke_pane_focused(col);
+        h.ui.invoke_split_pane_v();
     }
     pump_ticks(2);
     assert_eq!(active_tab_pane_count(&h), cm_session::MAX_PANES as i32);
@@ -6169,10 +6177,14 @@ fn tree_to_session_drag_guards_home_max_panes_group_return_and_execute_gate() {
     pump_ticks(2);
 
     // 3) Fill active tab to MAX_PANES (6 panes) -> shows pane limit hint and refuses drop.
-    while active_tab_pane_count(&h) < cm_session::MAX_PANES as i32 {
-        h.ui.invoke_split_pane_h();
-        pump_ticks(2);
+    // Arrange a 3x2 grid so every pane clears the 160x96 content floor.
+    h.ui.invoke_split_pane_h();
+    h.ui.invoke_split_pane_h();
+    for col in 0..3 {
+        h.ui.invoke_pane_focused(col);
+        h.ui.invoke_split_pane_v();
     }
+    pump_ticks(2);
     assert_eq!(active_tab_pane_count(&h), cm_session::MAX_PANES as i32);
 
     let conn_start = conn_row_drag_origin(&conn_row_by_label(&h.ui, "Guard SSH"));
@@ -6979,11 +6991,17 @@ fn broadcast_compact_split_header_preserves_title_and_unclipped_badge_at_520x400
 
     let (h, _repo, _provider) = harness();
     h.ui.show().expect("test AppWindow shows");
+    // Build the 2-pane split at a readable viewport, then shrink to 520x400 so
+    // the test exercises compact-header rendering without bypassing the 160x96
+    // split-creation floor guard.
     h.ui.window()
-        .set_size(slint::LogicalSize::new(520.0, 400.0));
+        .set_size(slint::LogicalSize::new(1000.0, 680.0));
     pump_ticks(2);
 
     h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
     pump_ticks(2);
     h.ui.invoke_pane_focused(0);
     h.ui.invoke_toggle_broadcast();
@@ -7111,7 +7129,13 @@ fn broadcast_compact_split_header_preserves_title_and_unclipped_badge_at_520x400
     pump_ticks(2);
     assert_compact_header_geometry("520x400 sidebar-collapsed 2-pane", 2);
 
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(1000.0, 680.0));
+    pump_ticks(2);
     h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
     pump_ticks(2);
     assert_compact_header_geometry("520x400 sidebar-collapsed 3-pane", 3);
 }
@@ -7578,4 +7602,116 @@ fn split_pane_colours_sync_on_focus_live_edit_broadcast_compact_and_reattach() {
 
     // Sanity-check prod_db still carries its persisted group inheritance.
     assert_eq!(prod_db.color, None);
+}
+
+fn split_extent_floor_refuses_sliver_and_clamps_dividers() {
+    let (h, _repo, _provider) = harness();
+    let theme = h.ui.global::<cm_ui::Theme>();
+    let chrome_h = theme.get_pane_chrome_height();
+    let gutter = theme.get_pane_split_gutter();
+
+    // 1. Alternating splits at 1024x720 refuse the sliver split with warning toast.
+    // Split once to mount `pane-area`, then pin the split container explicitly
+    // so `split-area-init-timer` does not overwrite the 1024x720 test area.
+    h.ui.invoke_split_area_resized(1024.0, 720.0);
+    h.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    h.ui.invoke_split_area_resized(1024.0, 720.0);
+    pump_ticks(1);
+
+    let toasts_before = h.ui.get_toasts().row_count();
+    let mut refused = false;
+    for step in 1..(cm_core::pane::MAX_PANES - 1) {
+        let count_before = active_tab_pane_count(&h);
+        if step % 2 == 0 {
+            h.ui.invoke_split_pane_h();
+        } else {
+            h.ui.invoke_split_pane_v();
+        }
+        pump_ticks(1);
+        if active_tab_pane_count(&h) == count_before {
+            refused = true;
+            break;
+        }
+    }
+    assert!(
+        refused,
+        "alternating splits at 1024x720 must refuse the sliver pane"
+    );
+    assert_eq!(h.ui.get_toasts().row_count(), toasts_before + 1);
+    let toast = h.ui.get_toasts().row_data(toasts_before).expect("toast");
+    assert_eq!(toast.kind, 2, "sliver refusal must emit a warning toast");
+    assert_eq!(
+        toast.message.as_str(),
+        "Not enough space to split this pane."
+    );
+    let limits = cm_core::pane::PaneExtentLimits::new(1024.0, 720.0, chrome_h, gutter);
+    for i in 0..h.ui.get_pane_cells().row_count() {
+        let cell = h.ui.get_pane_cells().row_data(i).unwrap();
+        let (cw, ch) = limits.leaf_content_dims(cm_core::pane::PaneRect {
+            pane: cell.pane as usize,
+            x: cell.x,
+            y: cell.y,
+            w: cell.w,
+            h: cell.h,
+        });
+        assert!(
+            cw + 0.01 >= cm_core::pane::MIN_PANE_CONTENT_WIDTH
+                && ch + 0.01 >= cm_core::pane::MIN_PANE_CONTENT_HEIGHT,
+            "pane {} ({cw:.1}x{ch:.1}) fell below 160x96 floor",
+            cell.pane
+        );
+    }
+
+    // 2. Contiguous same-axis autobalanced H splits (33/33/33) stay allowed at 500x300.
+    let (h_auto, _repo2, _provider2) = harness();
+    h_auto.ui.invoke_split_area_resized(500.0, 300.0);
+    h_auto.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    h_auto.ui.invoke_split_area_resized(500.0, 300.0);
+    pump_ticks(1);
+    h_auto.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert_eq!(
+        active_tab_pane_count(&h_auto),
+        3,
+        "three equal HSplit panes must fit inside 500x300"
+    );
+    h_auto.ui.invoke_split_pane_h();
+    pump_ticks(1);
+    assert_eq!(
+        active_tab_pane_count(&h_auto),
+        3,
+        "fourth contiguous HSplit pane must be refused inside 500x300"
+    );
+
+    // 3. Divider clamping prevents squashing below 160x96 on both HSplit and VSplit.
+    let (h_div, _repo3, _provider3) = harness();
+    h_div.ui.invoke_split_area_resized(644.0, 404.0);
+    h_div.ui.invoke_split_pane_h();
+    pump_ticks(2);
+    h_div.ui.invoke_split_area_resized(644.0, 404.0);
+    pump_ticks(1);
+    let expected_h_min = (cm_core::pane::MIN_PANE_CONTENT_WIDTH + gutter) / (644.0 - gutter);
+    h_div.ui.invoke_pane_divider_moved(0, 0.15);
+    pump_ticks(1);
+    assert!(
+        (h_div.ui.get_pane_cells().row_data(0).unwrap().w - expected_h_min).abs() < 1e-4,
+        "HSplit divider must clamp to minimum width floor"
+    );
+
+    let (v_div, _repo4, _provider4) = harness();
+    v_div.ui.invoke_split_area_resized(644.0, 404.0);
+    v_div.ui.invoke_split_pane_v();
+    pump_ticks(2);
+    v_div.ui.invoke_split_area_resized(644.0, 404.0);
+    pump_ticks(1);
+    let expected_v_max =
+        1.0 - (cm_core::pane::MIN_PANE_CONTENT_HEIGHT + gutter + chrome_h) / (404.0 - gutter);
+    v_div.ui.invoke_pane_divider_moved(0, 0.85);
+    pump_ticks(1);
+    assert!(
+        (v_div.ui.get_pane_cells().row_data(0).unwrap().h - expected_v_max).abs() < 1e-4,
+        "VSplit divider must clamp to minimum height floor"
+    );
 }

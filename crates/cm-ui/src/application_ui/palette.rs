@@ -173,6 +173,7 @@ pub(super) fn open_split_picker(
         ReadOnly,
         Unavailable,
         AtLimit,
+        TooSmall,
         Ready {
             pal_model: Rc<VecModel<PaletteAction>>,
             pal_payloads: Rc<RefCell<Vec<PalettePayload>>>,
@@ -188,20 +189,20 @@ pub(super) fn open_split_picker(
         } else if ui.get_launchpad_open() || ui.get_settings_page_open() {
             PickerGuard::Unavailable
         } else {
-            let (active_tab, pane_count, _) = super::sessions::active_tab_pane_summary(ui, &state);
-            if active_tab.is_none() {
-                PickerGuard::Unavailable
-            } else if pane_count >= MAX_PANES {
-                PickerGuard::AtLimit
-            } else {
-                state.palette_mode = PaletteMode::SplitPicker { layout };
-                let saved = collect_saved_connections(&state);
-                let local_available = super::sessions::can_open_gateway_terminal(ui, &state);
-                PickerGuard::Ready {
-                    pal_model: state.palette_model.clone(),
-                    pal_payloads: state.palette_payloads.clone(),
-                    saved,
-                    local_available,
+            match super::sessions::active_tab_split_check(ui, &state, layout) {
+                cm_core::pane::SplitCheck::InvalidTarget => PickerGuard::Unavailable,
+                cm_core::pane::SplitCheck::AtLimit => PickerGuard::AtLimit,
+                cm_core::pane::SplitCheck::TooSmall => PickerGuard::TooSmall,
+                cm_core::pane::SplitCheck::Allowed => {
+                    state.palette_mode = PaletteMode::SplitPicker { layout };
+                    let saved = collect_saved_connections(&state);
+                    let local_available = super::sessions::can_open_gateway_terminal(ui, &state);
+                    PickerGuard::Ready {
+                        pal_model: state.palette_model.clone(),
+                        pal_payloads: state.palette_payloads.clone(),
+                        saved,
+                        local_available,
+                    }
                 }
             }
         }
@@ -222,6 +223,9 @@ pub(super) fn open_split_picker(
                 shared,
                 &format!("This tab already has the maximum of {MAX_PANES} panes."),
             );
+        }
+        PickerGuard::TooSmall => {
+            super::push_warning_toast(ui, shared, crate::pane_split::PANE_TOO_SMALL_TOAST);
         }
         PickerGuard::Ready {
             pal_model,
