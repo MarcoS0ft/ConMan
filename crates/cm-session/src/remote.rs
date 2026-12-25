@@ -1,11 +1,12 @@
 //! Byte-capacity-accounted FIFO for terminal bytes received from a peer.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-pub(crate) const REMOTE_QUEUE_ITEMS: usize = 16;
-pub(crate) const REMOTE_QUEUE_BYTES: usize = 128 * 1024;
+use crate::wake::OwnerWake;
+
+pub(crate) const REMOTE_QUEUE_ITEMS: usize = 32;
+pub(crate) const REMOTE_QUEUE_BYTES: usize = 256 * 1024;
 pub(crate) const REMOTE_CHUNK_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -24,6 +25,64 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     ready: Condvar,
+    wake: OnceLock<Arc<OwnerWake>>,
+}
+
+fn notify_wake(shared: &Shared) {
+    if let Some(wake) = shared.wake.get() {
+        wake.notify();
+    }
+}
+
+/// Coalesce `bytes` onto the tail queued chunk when the combined length fits
+/// within [`REMOTE_CHUNK_BYTES`] and the resulting capacity stays within
+/// [`REMOTE_QUEUE_BYTES`].
+///
+/// Preserves the exact actual-capacity accounting invariant
+/// (`state.queued_bytes == sum(chunk.capacity()) <= REMOTE_QUEUE_BYTES`).
+fn try_pack_into_tail(state: &mut State, bytes: &[u8]) -> bool {
+    let Some(tail) = state.queue.back_mut() else {
+        return false;
+    };
+    let Some(new_len) = tail.len().checked_add(bytes.len()) else {
+        return false;
+    };
+    if new_len > REMOTE_CHUNK_BYTES {
+        return false;
+    }
+    let old_cap = tail.capacity();
+    if new_len <= old_cap {
+        tail.extend_from_slice(bytes);
+        return true;
+    }
+    let base_bytes = state.queued_bytes.saturating_sub(old_cap);
+    let target_cap = if base_bytes
+        .checked_add(REMOTE_CHUNK_BYTES)
+        .is_some_and(|total| total <= REMOTE_QUEUE_BYTES)
+    {
+        REMOTE_CHUNK_BYTES
+    } else if base_bytes
+        .checked_add(new_len)
+        .is_some_and(|total| total <= REMOTE_QUEUE_BYTES)
+    {
+        new_len
+    } else {
+        return false;
+    };
+    let additional = target_cap.saturating_sub(tail.len());
+    if tail.try_reserve_exact(additional).is_err() {
+        return false;
+    }
+    let new_cap = tail.capacity();
+    debug_assert!(
+        new_cap <= REMOTE_CHUNK_BYTES
+            && base_bytes
+                .checked_add(new_cap)
+                .is_some_and(|total| total <= REMOTE_QUEUE_BYTES)
+    );
+    state.queued_bytes = base_bytes.saturating_add(new_cap);
+    tail.extend_from_slice(bytes);
+    true
 }
 
 #[derive(Clone)]
@@ -37,7 +96,18 @@ impl std::fmt::Debug for RemoteSender {
 
 pub(crate) struct RemoteReceiver(Arc<Shared>);
 
+#[cfg(test)]
 pub(crate) fn channel() -> (RemoteSender, RemoteReceiver) {
+    channel_inner(OnceLock::new())
+}
+
+pub(crate) fn channel_with_wake(wake: Arc<OwnerWake>) -> (RemoteSender, RemoteReceiver) {
+    let cell = OnceLock::new();
+    let _ = cell.set(wake);
+    channel_inner(cell)
+}
+
+fn channel_inner(wake: OnceLock<Arc<OwnerWake>>) -> (RemoteSender, RemoteReceiver) {
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             queue: VecDeque::with_capacity(REMOTE_QUEUE_ITEMS),
@@ -46,6 +116,7 @@ pub(crate) fn channel() -> (RemoteSender, RemoteReceiver) {
             cancelled: false,
         }),
         ready: Condvar::new(),
+        wake,
     });
     (RemoteSender(Arc::clone(&shared)), RemoteReceiver(shared))
 }
@@ -53,7 +124,9 @@ pub(crate) fn channel() -> (RemoteSender, RemoteReceiver) {
 impl RemoteSender {
     /// Transfer one bounded chunk into the FIFO, waiting only on the dedicated
     /// transport reader thread until the owner consumes capacity or closes it.
-    /// While waiting, `bytes` is the separately accounted producer-held chunk.
+    /// Small consecutive chunks are packed into the tail buffer up to
+    /// [`REMOTE_CHUNK_BYTES`] to keep small OS reads (e.g. Windows ConPTY
+    /// per-line writes) from saturating the item slots prematurely.
     pub(crate) fn send(&self, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
         if bytes.is_empty() {
             return Ok(());
@@ -67,25 +140,83 @@ impl RemoteSender {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !state.closed
-            && (state.queue.len() == REMOTE_QUEUE_ITEMS
-                || state
-                    .queued_bytes
-                    .checked_add(capacity)
-                    .is_none_or(|total| total > REMOTE_QUEUE_BYTES))
-        {
+        loop {
+            if state.closed {
+                return Err(bytes);
+            }
+            if try_pack_into_tail(&mut state, &bytes) {
+                drop(state);
+                // Drop the caller's Vec outside the mutex.
+                drop(bytes);
+                return Ok(());
+            }
+            if state.queue.len() < REMOTE_QUEUE_ITEMS
+                && let Some(total) = state.queued_bytes.checked_add(capacity)
+                && total <= REMOTE_QUEUE_BYTES
+            {
+                let was_empty = state.queue.is_empty();
+                state.queued_bytes = total;
+                state.queue.push_back(bytes);
+                drop(state);
+                if was_empty {
+                    notify_wake(&self.0);
+                }
+                return Ok(());
+            }
             state = self
                 .0
                 .ready
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        if state.closed {
-            return Err(bytes);
+    }
+
+    /// Transfer a slice of arbitrary length into the FIFO in bounded
+    /// [`REMOTE_CHUNK_BYTES`] pieces, packing directly into the tail queued
+    /// buffer when possible to avoid per-read heap allocations on hot PTY
+    /// floods.
+    pub(crate) fn send_slice(&self, bytes: &[u8]) -> Result<(), ()> {
+        for part in bytes.chunks(REMOTE_CHUNK_BYTES) {
+            if part.is_empty() {
+                continue;
+            }
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if state.closed {
+                    return Err(());
+                }
+                if try_pack_into_tail(&mut state, part) {
+                    drop(state);
+                    break;
+                }
+                if state.queue.len() < REMOTE_QUEUE_ITEMS
+                    && let Some(total) = state.queued_bytes.checked_add(part.len())
+                    && total <= REMOTE_QUEUE_BYTES
+                {
+                    let was_empty = state.queue.is_empty();
+                    let mut chunk = Vec::with_capacity(part.len());
+                    chunk.extend_from_slice(part);
+                    let cap = chunk.capacity();
+                    debug_assert_eq!(cap, part.len());
+                    state.queued_bytes = state.queued_bytes.saturating_add(cap);
+                    state.queue.push_back(chunk);
+                    drop(state);
+                    if was_empty {
+                        notify_wake(&self.0);
+                    }
+                    break;
+                }
+                state = self
+                    .0
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
         }
-        state.queued_bytes += capacity;
-        state.queue.push_back(bytes);
-        self.0.ready.notify_all();
         Ok(())
     }
 
@@ -111,13 +242,22 @@ impl RemoteSender {
         if state.closed {
             return Err(TrySendError::Closed(bytes));
         }
+        if try_pack_into_tail(&mut state, &bytes) {
+            drop(state);
+            drop(bytes);
+            return Ok(());
+        }
         if state.queue.len() < REMOTE_QUEUE_ITEMS
             && let Some(total) = state.queued_bytes.checked_add(capacity)
             && total <= REMOTE_QUEUE_BYTES
         {
+            let was_empty = state.queue.is_empty();
             state.queued_bytes = total;
             state.queue.push_back(bytes);
-            self.0.ready.notify_all();
+            drop(state);
+            if was_empty {
+                notify_wake(&self.0);
+            }
             return Ok(());
         }
         Err(TrySendError::Full(bytes))
@@ -161,10 +301,20 @@ impl RemoteSender {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.closed = true;
         self.0.ready.notify_all();
+        drop(state);
+        notify_wake(&self.0);
     }
 }
 
 impl RemoteReceiver {
+    pub(crate) fn wake(&self) -> Option<&Arc<OwnerWake>> {
+        self.0.wake.get()
+    }
+
+    pub(crate) fn install_wake(&self, wake: Arc<OwnerWake>) -> Arc<OwnerWake> {
+        Arc::clone(self.0.wake.get_or_init(|| wake))
+    }
+
     pub(crate) fn try_recv(&self) -> Option<Vec<u8>> {
         let mut state = self
             .0
@@ -175,28 +325,6 @@ impl RemoteReceiver {
         state.queued_bytes = state.queued_bytes.saturating_sub(bytes.capacity());
         self.0.ready.notify_all();
         Some(bytes)
-    }
-
-    pub(crate) fn recv_timeout(&self, timeout: Duration) -> Option<Vec<u8>> {
-        let state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.queue.is_empty() {
-            drop(state);
-            return self.try_recv();
-        }
-        if state.closed {
-            return None;
-        }
-        let (state, _) = self
-            .0
-            .ready
-            .wait_timeout(state, timeout)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        drop(state);
-        self.try_recv()
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -231,16 +359,19 @@ fn close_shared(shared: &Shared) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     state.closed = true;
     state.cancelled = true;
-    state.queue.clear();
+    let queued = std::mem::take(&mut state.queue);
     state.queued_bytes = 0;
     shared.ready.notify_all();
+    drop(state);
+    notify_wake(shared);
+    drop(queued);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     fn chunk(label: u8) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(REMOTE_CHUNK_BYTES);
@@ -281,7 +412,7 @@ mod tests {
         assert_eq!(held[0], 0);
         assert_eq!(held.capacity(), REMOTE_CHUNK_BYTES);
         let producer_tx = tx.clone();
-        let producer = thread::spawn(move || producer_tx.send(chunk(16)));
+        let producer = thread::spawn(move || producer_tx.send(chunk(REMOTE_QUEUE_ITEMS as u8)));
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
             if tx.0.state.lock().unwrap().queue.len() == REMOTE_QUEUE_ITEMS {
@@ -297,7 +428,7 @@ mod tests {
         for expected in 1..REMOTE_QUEUE_ITEMS as u8 {
             assert_eq!(rx.try_recv().unwrap()[0], expected);
         }
-        assert_eq!(rx.try_recv().unwrap()[0], 16);
+        assert_eq!(rx.try_recv().unwrap()[0], REMOTE_QUEUE_ITEMS as u8);
         assert_eq!(held[0], 0);
     }
 
@@ -398,17 +529,22 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap()[0], 0);
         assert_eq!(tx.try_send(chunk(16)), Ok(()));
 
-        // Item-limit enforcement with tiny chunks (below REMOTE_QUEUE_BYTES).
+        // Item-limit enforcement with non-packable half+1 chunks (below REMOTE_QUEUE_BYTES).
         let (small_tx, small_rx) = channel();
+        let half_plus_one = REMOTE_CHUNK_BYTES / 2 + 1;
         for label in 0..REMOTE_QUEUE_ITEMS as u8 {
-            assert_eq!(small_tx.try_send(vec![label]), Ok(()));
+            let mut item = Vec::with_capacity(half_plus_one);
+            item.resize(half_plus_one, label);
+            assert_eq!(small_tx.try_send(item), Ok(()));
         }
-        let mut extra = Vec::with_capacity(4);
-        extra.extend_from_slice(b"abc");
+        assert!(small_tx.0.state.lock().unwrap().queued_bytes < REMOTE_QUEUE_BYTES);
+        let mut extra = Vec::with_capacity(half_plus_one);
+        extra.resize(half_plus_one, 0xee);
         let extra_cap = extra.capacity();
         match small_tx.try_send(extra) {
             Err(TrySendError::Full(returned)) => {
-                assert_eq!(returned, b"abc");
+                assert_eq!(returned.len(), half_plus_one);
+                assert!(returned.iter().all(|&b| b == 0xee));
                 assert_eq!(returned.capacity(), extra_cap);
             }
             other => panic!("expected Full on item limit, got {other:?}"),
@@ -523,5 +659,65 @@ mod tests {
             tx.close();
             drop(rx);
         });
+    }
+
+    #[test]
+    fn small_consecutive_chunks_pack_into_tail_within_chunk_and_byte_caps() {
+        let (tx, rx) = channel();
+        let mut expected = Vec::new();
+        for idx in 0..100u16 {
+            let mut bytes = format!("LINE-{idx:04}-payload-").into_bytes();
+            bytes.resize(126, b'x');
+            bytes.extend_from_slice(b"\r\n");
+            assert_eq!(bytes.len(), 128);
+            expected.extend_from_slice(&bytes);
+            if idx % 2 == 0 {
+                tx.send_slice(&bytes).unwrap();
+            } else {
+                tx.send(bytes).unwrap();
+            }
+        }
+        {
+            let state = tx.0.state.lock().unwrap();
+            let expected_items = expected.len().div_ceil(REMOTE_CHUNK_BYTES);
+            assert_eq!(
+                state.queue.len(),
+                expected_items,
+                "100 x 128B chunks should pack into {expected_items} bounded chunks"
+            );
+            let actual_cap_sum: usize = state.queue.iter().map(Vec::capacity).sum();
+            assert_eq!(state.queued_bytes, actual_cap_sum);
+            assert!(state.queued_bytes <= REMOTE_QUEUE_BYTES);
+            assert!(
+                state
+                    .queue
+                    .iter()
+                    .all(|item| item.len() <= REMOTE_CHUNK_BYTES
+                        && item.capacity() <= REMOTE_CHUNK_BYTES)
+            );
+        }
+
+        let mut received = Vec::new();
+        while let Some(chunk) = rx.try_recv() {
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, expected);
+        assert_eq!(tx.0.state.lock().unwrap().queued_bytes, 0);
+
+        // A 32 KiB send_slice splits cleanly into 4 x 8 KiB chunks.
+        let big: Vec<u8> = (0..(4 * REMOTE_CHUNK_BYTES))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        tx.send_slice(&big).unwrap();
+        {
+            let state = tx.0.state.lock().unwrap();
+            assert_eq!(state.queue.len(), 4);
+            assert_eq!(state.queued_bytes, 4 * REMOTE_CHUNK_BYTES);
+        }
+        let mut drained = Vec::new();
+        while let Some(chunk) = rx.try_recv() {
+            drained.extend_from_slice(&chunk);
+        }
+        assert_eq!(drained, big);
     }
 }

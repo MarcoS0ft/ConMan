@@ -39,6 +39,7 @@ use crate::libghostty::EngineError;
 use crate::output::{OUTPUT_QUEUE_ITEMS, OutputChunk, OutputCredits};
 use crate::remote::{self, REMOTE_CHUNK_BYTES, RemoteSender};
 use crate::session::{ExitStatus, Session, SessionStatus, Surface, TerminalSession};
+use crate::wake::OwnerWake;
 use cm_core::{SessionNetworkTarget, SshSettings};
 // the auth-input and host-key-verifier *contract* types moved to
 // `cm_core::ssh` (needed by the `SessionProvider` port, which must be
@@ -581,6 +582,7 @@ impl Transport for SshTransport {
 #[derive(Debug)]
 pub struct SshTerminalSession {
     control_tx: Sender<Msg>,
+    owner_wake: Arc<OwnerWake>,
     admission: AdmissionProducer,
     resource_limit: Arc<std::sync::atomic::AtomicBool>,
     cancellation: SessionCancelHandle,
@@ -706,8 +708,9 @@ impl SshTerminalSession {
     ) -> Result<Self, SshError> {
         target.validate_for_port(cfg.port)?;
         let (control_tx, control_rx) = mpsc::channel::<Msg>();
-        let (admission, admission_rx) = admission::channel();
-        let (remote, remote_rx) = remote::channel();
+        let owner_wake = Arc::new(OwnerWake::new());
+        let (admission, admission_rx) = admission::channel_with_wake(Arc::clone(&owner_wake));
+        let (remote, remote_rx) = remote::channel_with_wake(Arc::clone(&owner_wake));
         let (snapshot_tx, snapshot_rx) = latest_channel::<cm_core::StagedArc<GridSnapshot>>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), EngineError>>();
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Outbound>(OUTPUT_QUEUE_ITEMS);
@@ -717,11 +720,13 @@ impl SshTerminalSession {
         let cancel_remote = remote.clone();
         let cancel_shutdown = shutdown_tx.clone();
         let cancel_control = control_tx.clone();
+        let cancel_wake = Arc::clone(&owner_wake);
         let cancellation = SessionCancelHandle::new(move || {
             cancel_admission.close();
             cancel_remote.close();
             let _ = cancel_shutdown.send(true);
             let _ = cancel_control.send(Msg::Shutdown);
+            cancel_wake.notify();
         });
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
         let resource_limit = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -813,6 +818,7 @@ impl SshTerminalSession {
 
         Ok(Self {
             control_tx,
+            owner_wake,
             admission,
             resource_limit,
             cancellation,
@@ -911,22 +917,29 @@ impl Session for SshTerminalSession {
         reply: Sender<cm_core::TerminalSearchReply>,
     ) {
         let fallback = operation.rejection_reply(cm_core::TerminalSearchOutcome::ResourceLimit);
-        if let Err(error) = self
+        match self
             .control_tx
             .send(Msg::SearchTerminal { operation, reply })
-            && let Msg::SearchTerminal { reply, .. } = error.0
         {
-            let _ = reply.send(fallback);
+            Ok(()) => self.owner_wake.notify(),
+            Err(error) => {
+                if let Msg::SearchTerminal { reply, .. } = error.0 {
+                    let _ = reply.send(fallback);
+                }
+            }
         }
     }
 
     fn request_terminal_buffer_export(&self, reply: Sender<cm_core::TerminalBufferExportReply>) {
         let fallback_sender = reply.clone();
-        if let Err(error) = self.control_tx.send(Msg::ExportTerminalBuffer { reply }) {
-            if let Msg::ExportTerminalBuffer { reply } = error.0 {
-                let _ = reply.send(cm_core::TerminalBufferExportReply::ResourceLimit);
-            } else {
-                let _ = fallback_sender.send(cm_core::TerminalBufferExportReply::ResourceLimit);
+        match self.control_tx.send(Msg::ExportTerminalBuffer { reply }) {
+            Ok(()) => self.owner_wake.notify(),
+            Err(error) => {
+                if let Msg::ExportTerminalBuffer { reply } = error.0 {
+                    let _ = reply.send(cm_core::TerminalBufferExportReply::ResourceLimit);
+                } else {
+                    let _ = fallback_sender.send(cm_core::TerminalBufferExportReply::ResourceLimit);
+                }
             }
         }
     }
