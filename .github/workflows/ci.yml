@@ -140,9 +140,56 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $versionMatches = @(
+            Get-Content -LiteralPath 'scripts/bootstrap-zig.ps1' |
+              ForEach-Object { if ($_ -match '^\$ZigVersion\s*=\s*"([^"]+)"') { $Matches[1] } }
+          )
+          if ($versionMatches.Count -ne 1 -or [string]::IsNullOrWhiteSpace($versionMatches[0])) {
+            throw "Could not parse a unique `$ZigVersion from scripts/bootstrap-zig.ps1"
+          }
+          $expectedZig = $versionMatches[0].Trim()
+
+          function Get-ZigVersion([string]$ExePath) {
+            try {
+              $global:LASTEXITCODE = 0
+              $out = (& $ExePath version 2>$null) | Out-String
+              if ($LASTEXITCODE -ne 0) { return $null }
+              return $out.Trim()
+            } catch {
+              return $null
+            }
+          }
+
           ./scripts/bootstrap-zig.ps1
-          $zig = Get-ChildItem .zig -Filter zig.exe -Recurse | Select-Object -First 1
-          if (-not $zig) { throw "Zig bootstrap produced no zig.exe" }
+
+          $zig = $null
+          $candidates = @()
+          if (Test-Path -LiteralPath '.zig' -PathType Container) {
+            $all = @(Get-ChildItem -LiteralPath '.zig' -Filter 'zig.exe' -Recurse -File -ErrorAction SilentlyContinue)
+            $preferred = @($all | Where-Object { $_.Directory.Name -like "zig-*-$expectedZig" } | Sort-Object FullName)
+            $others = @($all | Where-Object { $_.Directory.Name -notlike "zig-*-$expectedZig" } | Sort-Object FullName)
+            $candidates = @($preferred + $others)
+          }
+          foreach ($candidate in $candidates) {
+            if ((Get-ZigVersion $candidate.FullName) -eq $expectedZig) {
+              $zig = $candidate
+              break
+            }
+          }
+          if (-not $zig) {
+            $zigCmd = Get-Command zig -CommandType Application -ErrorAction SilentlyContinue
+            if ($zigCmd -and (Get-ZigVersion $zigCmd.Source) -eq $expectedZig) {
+              $zig = Get-Item -LiteralPath $zigCmd.Source
+            }
+          }
+          if (-not $zig -or -not (Test-Path -LiteralPath $zig.FullName -PathType Leaf)) {
+            throw "Zig bootstrap produced no zig.exe matching version $expectedZig"
+          }
+          $verifiedVersion = Get-ZigVersion $zig.FullName
+          if ($verifiedVersion -ne $expectedZig) {
+            throw "Selected Zig at '$($zig.FullName)' reported '$verifiedVersion', expected '$expectedZig'"
+          }
           $zig.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & $zig.FullName version
 
@@ -321,9 +368,56 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $versionMatches = @(
+            Get-Content -LiteralPath 'scripts/bootstrap-zig.ps1' |
+              ForEach-Object { if ($_ -match '^\$ZigVersion\s*=\s*"([^"]+)"') { $Matches[1] } }
+          )
+          if ($versionMatches.Count -ne 1 -or [string]::IsNullOrWhiteSpace($versionMatches[0])) {
+            throw "Could not parse a unique `$ZigVersion from scripts/bootstrap-zig.ps1"
+          }
+          $expectedZig = $versionMatches[0].Trim()
+
+          function Get-ZigVersion([string]$ExePath) {
+            try {
+              $global:LASTEXITCODE = 0
+              $out = (& $ExePath version 2>$null) | Out-String
+              if ($LASTEXITCODE -ne 0) { return $null }
+              return $out.Trim()
+            } catch {
+              return $null
+            }
+          }
+
           ./scripts/bootstrap-zig.ps1
-          $zig = Get-ChildItem .zig -Filter zig.exe -Recurse | Select-Object -First 1
-          if (-not $zig) { throw "Zig bootstrap produced no zig.exe" }
+
+          $zig = $null
+          $candidates = @()
+          if (Test-Path -LiteralPath '.zig' -PathType Container) {
+            $all = @(Get-ChildItem -LiteralPath '.zig' -Filter 'zig.exe' -Recurse -File -ErrorAction SilentlyContinue)
+            $preferred = @($all | Where-Object { $_.Directory.Name -like "zig-*-$expectedZig" } | Sort-Object FullName)
+            $others = @($all | Where-Object { $_.Directory.Name -notlike "zig-*-$expectedZig" } | Sort-Object FullName)
+            $candidates = @($preferred + $others)
+          }
+          foreach ($candidate in $candidates) {
+            if ((Get-ZigVersion $candidate.FullName) -eq $expectedZig) {
+              $zig = $candidate
+              break
+            }
+          }
+          if (-not $zig) {
+            $zigCmd = Get-Command zig -CommandType Application -ErrorAction SilentlyContinue
+            if ($zigCmd -and (Get-ZigVersion $zigCmd.Source) -eq $expectedZig) {
+              $zig = Get-Item -LiteralPath $zigCmd.Source
+            }
+          }
+          if (-not $zig -or -not (Test-Path -LiteralPath $zig.FullName -PathType Leaf)) {
+            throw "Zig bootstrap produced no zig.exe matching version $expectedZig"
+          }
+          $verifiedVersion = Get-ZigVersion $zig.FullName
+          if ($verifiedVersion -ne $expectedZig) {
+            throw "Selected Zig at '$($zig.FullName)' reported '$verifiedVersion', expected '$expectedZig'"
+          }
           $zig.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & $zig.FullName version
 
