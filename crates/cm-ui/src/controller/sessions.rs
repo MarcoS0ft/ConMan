@@ -74,8 +74,8 @@ fn wire_key_input(ctx: &Ctx) {
             }
             if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 if special == 4 {
-                    ui.set_session_actions_open(false);
-                    ui.set_tab_list_open(false);
+                    ui.invoke_dismiss_session_actions();
+                    ui.invoke_dismiss_tab_list();
                 }
                 // A menu owns keyboard input while open. In particular, Esc
                 // dismisses without becoming a remote terminal/RDP key and
@@ -523,6 +523,7 @@ pub(super) fn focused_session_kind(st: &State) -> FocusedSessionKind {
 }
 
 fn wire_session_actions(ctx: &Ctx) {
+    crate::overlay_search::wire_searchable_overlays(&ctx.ui);
     ctx.ui.on_open_session_actions({
         let state = ctx.state.clone();
         let weak = ctx.ui.as_weak();
@@ -545,7 +546,14 @@ fn wire_session_actions(ctx: &Ctx) {
                     has_selection: true
                 }
             ));
-            ui.set_session_actions_open(is_session_tab);
+            if is_session_tab {
+                ui.set_session_actions_query(SharedString::default());
+                ui.set_session_actions_selected(0);
+                crate::overlay_search::refresh_session_actions(&ui);
+                ui.set_session_actions_open(true);
+            } else {
+                ui.invoke_dismiss_session_actions();
+            }
         }
     });
     ctx.ui.on_session_copy_selection({
@@ -2369,8 +2377,8 @@ fn wire_rdp_key_up(ctx: &Ctx) {
             }
             if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 if special == 4 {
-                    ui.set_session_actions_open(false);
-                    ui.set_tab_list_open(false);
+                    ui.invoke_dismiss_session_actions();
+                    ui.invoke_dismiss_tab_list();
                 }
                 return;
             }

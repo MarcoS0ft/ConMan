@@ -1333,8 +1333,8 @@ pub(super) fn open_save_layout_dialog(state: &Rc<RefCell<State>>, ui: &AppWindow
             panes::push_toast_with_kind(&toast_model, &toast_next_id, msg.to_owned(), 2);
         }
         Ok(suggested) => {
-            ui.set_tab_list_open(false);
-            ui.set_session_actions_open(false);
+            ui.invoke_dismiss_tab_list();
+            ui.invoke_dismiss_session_actions();
             ui.invoke_rdp_release_keys();
             ui.set_layout_name_title(SharedString::from("Save layout"));
             ui.set_layout_name_placeholder(SharedString::from("e.g. Prod cluster"));
@@ -1361,8 +1361,8 @@ pub(super) fn open_rename_layout_dialog(
             old_name: old_name.clone(),
         });
     }
-    ui.set_tab_list_open(false);
-    ui.set_session_actions_open(false);
+    ui.invoke_dismiss_tab_list();
+    ui.invoke_dismiss_session_actions();
     ui.invoke_rdp_release_keys();
     ui.set_layout_name_title(SharedString::from("Rename layout"));
     ui.set_layout_name_placeholder(SharedString::from("New layout name"));

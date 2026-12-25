@@ -135,8 +135,8 @@ fn wire_open_palette(ctx: &Ctx) {
                     focused,
                     active_ctx,
                 );
-                ui.set_session_actions_open(false);
-                ui.set_tab_list_open(false);
+                ui.invoke_dismiss_session_actions();
+                ui.invoke_dismiss_tab_list();
                 ui.set_palette_selected(0);
                 ui.set_palette_open(true);
                 ui.set_palette_open_revision(ui.get_palette_open_revision().wrapping_add(1));
@@ -164,8 +164,8 @@ fn wire_open_saved_connection_palette(ctx: &Ctx) {
                 &pal_payloads,
                 filter_saved_connections_entries(q.as_str(), &saved),
             );
-            ui.set_session_actions_open(false);
-            ui.set_tab_list_open(false);
+            ui.invoke_dismiss_session_actions();
+            ui.invoke_dismiss_tab_list();
             ui.set_palette_placeholder(SharedString::from(SAVED_CONNECTIONS_PALETTE_PLACEHOLDER));
             ui.set_palette_hint(SharedString::default());
             ui.set_palette_query(q);
@@ -291,8 +291,8 @@ pub(super) fn open_split_picker(
                 &pal_payloads,
                 filter_split_picker_entries(q.as_str(), layout, local_available, &saved),
             );
-            ui.set_session_actions_open(false);
-            ui.set_tab_list_open(false);
+            ui.invoke_dismiss_session_actions();
+            ui.invoke_dismiss_tab_list();
             ui.set_palette_placeholder(SharedString::from(SPLIT_PALETTE_PLACEHOLDER));
             ui.set_palette_hint(SharedString::from(reason.hint()));
             ui.set_palette_query(q);
@@ -347,8 +347,8 @@ pub(super) fn open_move_pane_picker(
         &pal_payloads,
         filter_move_pane_picker_entries(q.as_str(), src_tab_id, src_pane, &tabs),
     );
-    ui.set_session_actions_open(false);
-    ui.set_tab_list_open(false);
+    ui.invoke_dismiss_session_actions();
+    ui.invoke_dismiss_tab_list();
     ui.set_palette_placeholder(SharedString::from(MOVE_PANE_PALETTE_PLACEHOLDER));
     ui.set_palette_hint(SharedString::default());
     ui.set_palette_query(q);

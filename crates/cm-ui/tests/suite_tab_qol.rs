@@ -1058,22 +1058,21 @@ fn tab_list_menu_and_tab_rename_dialog_never_leak_keys_to_rdp() {
     assert!(h.ui.get_rdp_active());
     find_by_id(&h.ui, "RdpSurface::rdp-ta").mock_single_click(PointerEventButton::Left);
 
-    // (a) TabListMenu open over active RDP pane: non-Escape keys AND Escape
+    // (a) TabListMenu open over active RDP pane: navigation/typing/Escape
     // down+up must send 0 RDP key PDUs.
     let rdp_before = provider.rdp_keyboard_events().len();
     h.ui.set_tab_list_open(true);
     dispatch_key_pair(&h.ui, Key::DownArrow);
-    dispatch_key_pair(&h.ui, Key::Return);
     dispatch_key_pair(&h.ui, " ");
     dispatch_key_pair(&h.ui, "a");
     assert!(
         h.ui.get_tab_list_open(),
-        "non-Escape keys must keep TabListMenu open"
+        "navigation/typing keys must keep TabListMenu open"
     );
     assert_eq!(
         provider.rdp_keyboard_events().len(),
         rdp_before,
-        "non-Escape keys while TabListMenu is open must send 0 RDP key PDUs"
+        "navigation/typing keys while TabListMenu is open must send 0 RDP key PDUs"
     );
 
     h.ui.window().dispatch_event(WindowEvent::KeyPressed {
@@ -1090,16 +1089,43 @@ fn tab_list_menu_and_tab_rename_dialog_never_leak_keys_to_rdp() {
         "Escape down+up closing TabListMenu must send 0 RDP key PDUs"
     );
 
+    // (a2) TabListMenu closed via Return on the RDP tab: Return down+up must
+    // swallow matching KeyUp and send 0 RDP key PDUs (measure after focus
+    // transfer emits idempotent modifier key-ups).
+    h.ui.set_tab_list_open(true);
+    pump_ticks(2);
+    let rdp_before_menu_enter = provider.rdp_keyboard_events().len();
+    for _ in 0..rdp_idx {
+        dispatch_key_pair(&h.ui, Key::DownArrow);
+    }
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    assert!(
+        !h.ui.get_tab_list_open(),
+        "Return on highlighted tab must close TabListMenu"
+    );
+    pump_ticks(2);
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Return.into(),
+    });
+    assert_eq!(
+        provider.rdp_keyboard_events().len(),
+        rdp_before_menu_enter,
+        "Return down+up closing TabListMenu must send 0 RDP key PDUs"
+    );
+    assert_eq!(h.ui.get_active_tab(), rdp_idx);
+
     // Subsequent normal Escape press+release forwards cleanly to RDP.
     dispatch_key_pair(&h.ui, Key::Escape);
     let after_escape = provider.rdp_keyboard_events();
     assert_eq!(
         after_escape.len(),
-        rdp_before + 2,
+        rdp_before_menu_enter + 2,
         "normal Escape after TabListMenu close must forward KeyDown+KeyUp to RDP"
     );
     assert!(matches!(
-        &after_escape[rdp_before..],
+        &after_escape[rdp_before_menu_enter..],
         [
             cm_core::RdpInputEvent::KeyDown { scancode: 0x01, .. },
             cm_core::RdpInputEvent::KeyUp { scancode: 0x01, .. },

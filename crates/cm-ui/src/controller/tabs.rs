@@ -200,8 +200,8 @@ fn wire_tab_rename(ctx: &Ctx) {
                 st.pending_rename_tab_num = Some(num);
                 title
             };
-            ui.set_tab_list_open(false);
-            ui.set_session_actions_open(false);
+            ui.invoke_dismiss_tab_list();
+            ui.invoke_dismiss_session_actions();
             ui.set_tab_rename_text(SharedString::from(initial));
             ui.set_tab_rename_open(true);
             ui.set_tab_rename_open_revision(ui.get_tab_rename_open_revision().wrapping_add(1));

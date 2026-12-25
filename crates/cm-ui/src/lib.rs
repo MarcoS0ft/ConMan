@@ -32,6 +32,7 @@ mod domain_ui_id;
 mod input;
 pub mod keys;
 pub mod launchpad_query;
+pub(crate) mod overlay_search;
 pub(crate) mod palette;
 pub(crate) mod pane_drag;
 pub(crate) mod pane_split;
@@ -72,7 +73,8 @@ pub use application_ui::{
 };
 pub use generated_ui::{
     AppWindow, ConnRow, CredRow, KbdPromptRow, PaletteAction, PaneCell, PaneDivider, RecentItem,
-    RemoteCursor, SavedLayoutItem, SettingsFilterMask, ShortcutRefItem, TabItem, Theme, ToastEntry,
+    RemoteCursor, SavedLayoutItem, SessionActionEntry, SettingsFilterMask, ShortcutRefItem,
+    TabItem, TabListEntry, Theme, ToastEntry,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

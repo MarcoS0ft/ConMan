@@ -979,3 +979,155 @@ fn command_palette_inline_controls_are_labeled_with_zero_allowlist_entries() {
         );
     }
 }
+
+#[test]
+fn searchable_overlays_are_labeled_with_zero_allowlist_entries() {
+    use slint::{ComponentHandle, ModelRc, VecModel};
+    use std::rc::Rc;
+
+    i_slint_backend_testing::init_no_event_loop();
+
+    let app = cm_ui::AppWindow::new().expect("AppWindow::new() failed");
+    app.show().expect("AppWindow::show() failed");
+
+    let must_label = roles_requiring_label();
+    let shared_interactive = known_shared_interactive_types();
+    let allowlist = allowlisted_ids();
+    assert!(
+        allowlist.is_empty(),
+        "Searchable overlays must add zero a11y allowlist entries"
+    );
+
+    // Populate both overlays directly so we audit the exact rendered rows + search boxes.
+    app.set_session_actions_terminal(true);
+    app.set_pane_split_available(true);
+    app.set_pane_broadcast_available(true);
+    app.set_session_actions_entries(ModelRc::from(Rc::new(VecModel::from(vec![
+        cm_ui::SessionActionEntry {
+            id: 0,
+            label: "Copy Selection".into(),
+            shortcut: "Ctrl+Shift+C".into(),
+            enabled: false,
+            divider_before: false,
+        },
+        cm_ui::SessionActionEntry {
+            id: 11,
+            label: "Split pane".into(),
+            shortcut: "".into(),
+            enabled: true,
+            divider_before: true,
+        },
+    ]))));
+    app.set_session_actions_has_divider(true);
+    app.set_tab_list_entries(ModelRc::from(Rc::new(VecModel::from(vec![
+        cm_ui::TabListEntry {
+            tab_idx: 0,
+            title: "Home".into(),
+            is_home: true,
+            is_active: true,
+            pane_count: 1,
+            ..Default::default()
+        },
+        cm_ui::TabListEntry {
+            tab_idx: 4,
+            title: "prod-db-01".into(),
+            status: "connected".into(),
+            pane_count: 2,
+            ..Default::default()
+        },
+    ]))));
+
+    for (open_session, open_tabs, name) in
+        [(true, false, "session-actions"), (false, true, "tab-list")]
+    {
+        app.set_session_actions_open(open_session);
+        app.set_tab_list_open(open_tabs);
+
+        for (w, h) in [(1280.0_f32, 760.0_f32), (520.0, 400.0)] {
+            let label = format!("{name}-{w:.0}x{h:.0}");
+            app.window().set_size(slint::LogicalSize::new(w, h));
+            let _ = app.root_element().size();
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+
+            let mut violations: Vec<String> = Vec::new();
+            let mut saw_search_input = false;
+            let mut saw_row = false;
+
+            app.root_element().visit_descendants(|elem: ElementHandle| {
+                let id = elem.id().map(|s| s.to_string());
+                let id_str = id.as_deref().unwrap_or("<no id>");
+                if allowlist.contains(id_str) {
+                    return ControlFlow::<()>::Continue(());
+                }
+
+                if open_session
+                    && id_str == "SessionActionsMenu::session-actions-search-input"
+                    && elem.accessible_label().as_deref() == Some("Search session actions")
+                {
+                    saw_search_input = true;
+                }
+                if open_session
+                    && elem.accessible_role() == Some(AccessibleRole::Button)
+                    && elem.accessible_label().as_deref() == Some("Split pane")
+                {
+                    saw_row = true;
+                }
+                if open_tabs
+                    && id_str == "TabListMenu::tab-list-search-input"
+                    && elem.accessible_label().as_deref() == Some("Search tabs")
+                {
+                    saw_search_input = true;
+                }
+                if open_tabs
+                    && id_str == "TabListMenu::tab-list-row"
+                    && elem.accessible_role() == Some(AccessibleRole::ListItem)
+                    && elem.accessible_label().as_deref() == Some("prod-db-01")
+                {
+                    saw_row = true;
+                }
+
+                if let Some(role) = elem.accessible_role()
+                    && must_label.contains(&role)
+                {
+                    let label_empty = elem.accessible_label().is_none_or(|l| l.is_empty());
+                    if label_empty {
+                        violations.push(format!(
+                            "[{label}] unlabeled element: id={id_str} role={role:?} type={:?}",
+                            elem.type_name().map(|t| t.to_string())
+                        ));
+                    }
+                }
+
+                let type_name = elem.type_name().map(|t| t.to_string());
+                let inherits_shared = type_name
+                    .as_deref()
+                    .is_some_and(|t| shared_interactive.contains(t))
+                    || elem.bases().is_some_and(|mut bases| {
+                        bases.any(|b| shared_interactive.contains(b.as_str()))
+                    });
+                if inherits_shared && elem.accessible_role().is_none() {
+                    violations.push(format!(
+                        "[{label}] shared interactive component with no accessible-role: id={id_str} type={type_name:?}"
+                    ));
+                }
+
+                ControlFlow::Continue(())
+            });
+
+            assert!(
+                saw_search_input,
+                "[{label}] must expose labeled search LineEdit"
+            );
+            assert!(
+                saw_row,
+                "[{label}] must expose labeled filtered row (note: check element id)"
+            );
+            assert!(
+                violations.is_empty(),
+                "Searchable overlays a11y audit found {} violation(s) in {label}:\n{}",
+                violations.len(),
+                violations.join("\n")
+            );
+        }
+    }
+}

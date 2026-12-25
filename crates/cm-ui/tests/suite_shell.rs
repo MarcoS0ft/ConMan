@@ -24,8 +24,8 @@ use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, VecModel};
 
 use support::{
-    find_by_id, find_by_id_opt, find_descendant_by_label, find_singleton, harness, harness_with,
-    nth_by_id, pump_ticks,
+    find_by_id, find_by_id_opt, find_descendant_by_label, find_descendant_by_label_opt,
+    find_singleton, harness, harness_with, nth_by_id, pump_ticks,
 };
 
 #[test]
@@ -61,6 +61,7 @@ fn shell_suite() {
     tab_strip_shrinks_at_3_8_and_20_tabs_and_keeps_badge_and_close_visible();
     tab_strip_overflow_scrolls_by_chevrons_and_wheel_without_switching();
     tab_strip_all_tabs_popup_and_palette_select_duplicate_titles_by_index();
+    all_tabs_search_filter_keyboard_and_bounds();
     tab_strip_new_tab_button_gating_and_context_menu_actions();
 }
 
@@ -1988,4 +1989,163 @@ fn tab_strip_new_tab_button_gating_and_context_menu_actions() {
         h.ui.get_error_reason()
             .contains("execute scope not granted")
     );
+}
+
+fn all_tabs_search_filter_keyboard_and_bounds() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+    provider.publish_terminal_grid(0, terminal_snapshot_shell());
+    while h.ui.get_tabs().row_count() < 12 {
+        h.ui.invoke_new_tab();
+    }
+    pump_ticks(1);
+
+    // Rename distinct indices (1 and 9) to the same title so we prove selection
+    // uses the ORIGINAL tab index, never the filtered index.
+    h.ui.invoke_open_tab_rename(1);
+    h.ui.invoke_commit_tab_rename("dup-cluster".into());
+    h.ui.invoke_open_tab_rename(9);
+    h.ui.invoke_commit_tab_rename("dup-cluster".into());
+    h.ui.invoke_open_tab_rename(11);
+    h.ui.invoke_commit_tab_rename("prod-db-edge".into());
+    h.ui.invoke_request_tab_select(0);
+    pump_ticks(1);
+
+    let all_tabs_btn = find_by_id(&h.ui, "AppWindow::tab-list-btn");
+    all_tabs_btn.invoke_accessible_default_action();
+    pump_ticks(2);
+    assert!(h.ui.get_tab_list_open());
+    assert!(
+        h.ui.get_editable_focus_active(),
+        "opening All tabs must focus its search LineEdit and activate EditableFocus"
+    );
+    assert_eq!(h.ui.get_tab_list_entries().row_count(), 12);
+
+    // Type "dup" -> 2 matching rows (original indices 1 and 9); Down + Enter selects tab 9.
+    for ch in "dup".chars() {
+        let s: slint::SharedString = ch.to_string().into();
+        h.ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: s.clone() });
+        h.ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: s });
+    }
+    pump_ticks(1);
+    let entries = h.ui.get_tab_list_entries();
+    assert_eq!(entries.row_count(), 2);
+    assert_eq!(entries.row_data(0).unwrap().tab_idx, 1);
+    assert_eq!(entries.row_data(1).unwrap().tab_idx, 9);
+    assert_eq!(h.ui.get_tab_list_selected(), 0);
+
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::DownArrow.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::DownArrow.into(),
+    });
+    assert_eq!(h.ui.get_tab_list_selected(), 1);
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Return.into(),
+    });
+    pump_ticks(2);
+    assert!(!h.ui.get_tab_list_open());
+    assert!(!h.ui.get_editable_focus_active());
+    assert_eq!(
+        h.ui.get_active_tab(),
+        9,
+        "Down+Enter on filtered All tabs must select original tab index 9"
+    );
+
+    // Reopen -> query is cleared; filter to 0 matches -> shows empty state and Enter is safe no-op.
+    all_tabs_btn.invoke_accessible_default_action();
+    pump_ticks(2);
+    assert_eq!(h.ui.get_tab_list_query().as_str(), "");
+    assert_eq!(h.ui.get_tab_list_entries().row_count(), 12);
+    for ch in "zzz-no-tab".chars() {
+        let s: slint::SharedString = ch.to_string().into();
+        h.ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: s.clone() });
+        h.ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: s });
+    }
+    pump_ticks(1);
+    assert_eq!(h.ui.get_tab_list_entries().row_count(), 0);
+    let menu = find_by_id(&h.ui, "AppWindow::tab-list-menu");
+    assert!(
+        find_descendant_by_label_opt(&menu, "No matching tabs").is_some(),
+        "empty filter must show 'No matching tabs'"
+    );
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Return.into(),
+    });
+    pump_ticks(1);
+    assert!(
+        h.ui.get_tab_list_open(),
+        "Enter with 0 matching tabs must be a safe no-op"
+    );
+
+    // Escape closes and clears EditableFocus cleanly.
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    pump_ticks(2);
+    assert!(!h.ui.get_tab_list_open());
+    assert!(!h.ui.get_editable_focus_active());
+
+    // Compact 520x400 bounding-box containment check for All tabs popup & search input.
+    h.ui.set_sidebar_collapsed(true);
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(520.0, 400.0));
+    pump_ticks(1);
+    find_by_id(&h.ui, "AppWindow::tab-list-btn").invoke_accessible_default_action();
+    pump_ticks(1);
+    let menu = find_by_id(&h.ui, "AppWindow::tab-list-menu");
+    let pos = menu.absolute_position();
+    let size = menu.size();
+    let viewport = h.ui.root_element().size();
+    assert!(
+        pos.x >= -0.5
+            && pos.y >= 40.0 - 0.5
+            && pos.x + size.width <= viewport.width + 0.5
+            && pos.y + size.height <= viewport.height + 0.5,
+        "All tabs popup must stay inside 520x400 viewport below tab strip: pos={pos:?}, size={size:?}, viewport={viewport:?}"
+    );
+    let search_input = find_by_id(&h.ui, "TabListMenu::tab-list-search-input");
+    let ip = search_input.absolute_position();
+    let isz = search_input.size();
+    assert!(
+        ip.x >= pos.x - 0.5
+            && ip.y >= pos.y - 0.5
+            && ip.x + isz.width <= pos.x + size.width + 0.5
+            && ip.y + isz.height <= pos.y + size.height + 0.5,
+        "All tabs search input must fit inside menu bounds"
+    );
+}
+
+fn terminal_snapshot_shell() -> cm_core::GridSnapshot {
+    cm_core::GridSnapshot {
+        owner_content_revision: cm_core::TerminalContentRevision::new(
+            std::num::NonZeroU64::new(1).unwrap(),
+        ),
+        size: cm_core::TerminalSize { rows: 1, cols: 1 },
+        cells: vec![cm_core::Cell::default()],
+        cursor: cm_core::CursorState {
+            row: 0,
+            col: 0,
+            visible: false,
+            shape: cm_core::CursorShape::Block,
+        },
+        scrollback_len: 0,
+        scroll_offset: 0,
+        mouse_tracking: false,
+    }
 }

@@ -21,6 +21,7 @@ fn contextual_session_actions_suite() {
     rdp_menu_and_split_targeting();
     pane_section_gating_and_actionless_session_tab();
     compact_viewport_clamps_split_menu_without_overlapping_tab_strip();
+    searchable_session_actions_filter_focus_and_rdp_safety();
 }
 
 fn open_menu(ui: &cm_ui::AppWindow) -> i_slint_backend_testing::ElementHandle {
@@ -190,17 +191,21 @@ fn rdp_menu_and_split_targeting() {
 
     // RDP has separate down/up callbacks. Esc dismisses only after its key-up
     // so neither half of the local menu gesture can leak to the destination.
+    // (Opening the searchable menu moves focus off RdpSurface, which sends
+    // idempotent modifier key-ups; measure from right before the Esc gesture.)
+    let before_esc = provider.rdp_keyboard_events_for(1).len();
     h.ui.invoke_rdp_key_down("".into(), 4, 0);
     assert!(h.ui.get_session_actions_open());
     h.ui.invoke_rdp_key_up("".into(), 4, 0);
     assert!(!h.ui.get_session_actions_open());
-    assert!(provider.rdp_keyboard_events_for(1).is_empty());
+    assert_eq!(provider.rdp_keyboard_events_for(1).len(), before_esc);
 
     let menu = open_menu(&h.ui);
+    let before_cad = provider.rdp_keyboard_events_for(1).len();
     find_descendant_by_label(&menu, "Send Ctrl+Alt+Delete").invoke_accessible_default_action();
 
     assert_eq!(
-        key_events(&provider.rdp_keyboard_events_for(1)),
+        key_events(&provider.rdp_keyboard_events_for(1)[before_cad..]),
         vec![
             (true, 0x1d, false),
             (true, 0x38, false),
@@ -437,13 +442,13 @@ fn pane_section_gating_and_actionless_session_tab() {
 }
 
 fn compact_viewport_clamps_split_menu_without_overlapping_tab_strip() {
-    // 1) Split Terminal tab + second target tab (all 17 actions visible):
-    //    - At normal height (900x568), keeps exact natural height with no scrolling.
+    // 1) Split Terminal tab + second target tab (all 18 actions visible):
+    //    - At normal height (900x680), keeps exact natural height with no scrolling.
     //    - At compact 520x400, clamps below the 40px tab strip with y >= 40px,
     //      y + height <= 400px, and all actions still reachable inside the Flickable.
     let (h, _repo, provider) = harness();
     h.ui.window()
-        .set_size(slint::LogicalSize::new(900.0, 568.0));
+        .set_size(slint::LogicalSize::new(900.0, 680.0));
     provider.publish_terminal_grid(0, terminal_snapshot());
     h.ui.invoke_new_tab(); // creates a target tab so "Move pane to tab…" is shown
     h.ui.invoke_request_tab_select(0);
@@ -470,11 +475,11 @@ fn compact_viewport_clamps_split_menu_without_overlapping_tab_strip() {
     assert!(h.ui.get_broadcast_active());
 
     // 2) Split RDP tab + second target tab (19 actions visible, focused on RDP pane):
-    //    - At 900x600, exact natural height (538px <= 544px available) with no scrolling.
+    //    - At 900x680, exact natural height (with pinned search bar) with no scrolling.
     //    - At 520x400, clamped cleanly below tab strip (y >= 40px, y + height <= 400px).
     let (h, _repo, provider) = harness();
     h.ui.window()
-        .set_size(slint::LogicalSize::new(900.0, 600.0));
+        .set_size(slint::LogicalSize::new(900.0, 680.0));
     h.ui.invoke_quick_connect();
     h.ui.set_qc_kind(1);
     h.ui.set_qc_host("rdp-compact.example.invalid".into());
@@ -652,4 +657,201 @@ fn palette_has(ui: &cm_ui::AppWindow, label: &str) -> bool {
             .row_data(idx)
             .is_some_and(|action| action.label.as_str() == label)
     })
+}
+
+fn dispatch_key_pair(ui: &cm_ui::AppWindow, key: impl Into<slint::SharedString>) {
+    let text = key.into();
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn dispatch_text(ui: &cm_ui::AppWindow, text: &str) {
+    for ch in text.chars() {
+        dispatch_key_pair(ui, ch.to_string());
+    }
+}
+
+fn searchable_session_actions_filter_focus_and_rdp_safety() {
+    // ── Terminal: focus, filter, Enter, empty-state no-op, Find focus restore, scrim ──
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 680.0));
+    provider.publish_terminal_grid(0, terminal_snapshot());
+    pump_ticks(1);
+
+    let term_keys_before = provider.terminal_key_input_count();
+    let _menu = open_menu(&h.ui);
+    pump_ticks(2);
+    assert!(
+        h.ui.get_editable_focus_active(),
+        "opening SessionActionsMenu must focus its search LineEdit and activate EditableFocus"
+    );
+
+    dispatch_text(&h.ui, "split right");
+    pump_ticks(1);
+    assert_eq!(
+        provider.terminal_key_input_count(),
+        term_keys_before,
+        "typing in SessionActionsMenu search must never leak keys to TerminalSurface"
+    );
+    assert_eq!(h.ui.get_session_actions_query().as_str(), "split right");
+    let entries = h.ui.get_session_actions_entries();
+    assert_eq!(entries.row_count(), 2);
+    assert_eq!(entries.row_data(0).unwrap().label.as_str(), "Split right");
+    assert_eq!(
+        entries.row_data(1).unwrap().label.as_str(),
+        "Split right with\u{2026}"
+    );
+    assert_eq!(h.ui.get_session_actions_selected(), 0);
+    assert!(!h.ui.get_session_actions_has_divider());
+
+    // Enter triggers the highlighted filtered action ("Split right") and closes cleanly.
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(2);
+    assert!(!h.ui.get_session_actions_open());
+    assert!(!h.ui.get_editable_focus_active());
+    assert_eq!(h.ui.get_pane_cells().row_count(), 2);
+
+    // Reopening clears the previous query and restores all visible actions.
+    let menu = open_menu(&h.ui);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_session_actions_query().as_str(), "");
+    assert_eq!(h.ui.get_session_actions_selected(), 0);
+    assert!(h.ui.get_session_actions_entries().row_count() >= 10);
+
+    // Filtering to 0 matches displays "No matching actions" and Enter is a safe no-op.
+    dispatch_text(&h.ui, "zzz-no-match");
+    pump_ticks(1);
+    assert_eq!(h.ui.get_session_actions_entries().row_count(), 0);
+    assert!(find_descendant_by_label_opt(&menu, "No matching actions").is_some());
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(1);
+    assert!(
+        h.ui.get_session_actions_open(),
+        "Enter with 0 matches must be a safe no-op"
+    );
+
+    // Escape closes and restores focus to the active TerminalSurface.
+    dispatch_key_pair(&h.ui, Key::Escape);
+    pump_ticks(2);
+    assert!(!h.ui.get_session_actions_open());
+    assert!(!h.ui.get_editable_focus_active());
+    let before_post_esc = provider.terminal_key_input_count();
+    dispatch_text(&h.ui, "x");
+    assert_eq!(
+        provider.terminal_key_input_count(),
+        before_post_esc + 1,
+        "Escape close must restore TerminalSurface focus"
+    );
+
+    // With SearchOverlay (Find) open, closing SessionActionsMenu via Escape keeps
+    // TerminalSurface focused so typed keys continue feeding terminal-search-query.
+    h.ui.invoke_session_find();
+    pump_ticks(1);
+    assert!(h.ui.get_terminal_search_open());
+    dispatch_text(&h.ui, "ab");
+    assert_eq!(h.ui.get_terminal_search_query().as_str(), "ab");
+    let _menu = open_menu(&h.ui);
+    pump_ticks(1);
+    dispatch_text(&h.ui, "copy");
+    pump_ticks(1);
+    assert_eq!(h.ui.get_terminal_search_query().as_str(), "ab");
+    dispatch_key_pair(&h.ui, Key::Escape);
+    pump_ticks(2);
+    assert!(!h.ui.get_session_actions_open());
+    dispatch_text(&h.ui, "c");
+    assert_eq!(
+        h.ui.get_terminal_search_query().as_str(),
+        "abc",
+        "Escape close while Find is open must restore TerminalSurface focus for SearchOverlay"
+    );
+
+    // Scrim click dismisses and clears EditableFocus cleanly.
+    let _menu = open_menu(&h.ui);
+    pump_ticks(2);
+    assert!(h.ui.get_editable_focus_active());
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: LogicalPosition::new(20.0, 200.0),
+        button: PointerEventButton::Left,
+    });
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: LogicalPosition::new(20.0, 200.0),
+        button: PointerEventButton::Left,
+    });
+    pump_ticks(2);
+    assert!(!h.ui.get_session_actions_open());
+    assert!(!h.ui.get_editable_focus_active());
+
+    // ── RDP: typing "alt" leaks 0 keys; Down+Enter sends Alt+Tab without Return KeyUp leak ──
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 680.0));
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1);
+    h.ui.set_qc_host("rdp-filter.example.invalid".into());
+    h.ui.set_qc_username("synthetic-user".into());
+    h.ui.set_qc_secret("synthetic-password".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(2);
+    assert_eq!(provider.rdp_connect_count(), 1);
+    find_by_id(&h.ui, "RdpSurface::rdp-ta").mock_single_click(PointerEventButton::Left);
+
+    let _menu = open_menu(&h.ui);
+    pump_ticks(2);
+    assert!(h.ui.get_editable_focus_active());
+    let rdp_before = provider.rdp_keyboard_events_for(1).len();
+    dispatch_text(&h.ui, "alt");
+    pump_ticks(1);
+    assert_eq!(
+        provider.rdp_keyboard_events_for(1).len(),
+        rdp_before,
+        "typing 'alt' in SessionActionsMenu search must send 0 RDP key PDUs"
+    );
+    let entries = h.ui.get_session_actions_entries();
+    assert_eq!(entries.row_count(), 2);
+    assert_eq!(
+        entries.row_data(0).unwrap().label.as_str(),
+        "Send Ctrl+Alt+Delete"
+    );
+    assert_eq!(entries.row_data(1).unwrap().label.as_str(), "Send Alt+Tab");
+    assert!(!h.ui.get_session_actions_has_divider());
+
+    dispatch_key_pair(&h.ui, Key::DownArrow);
+    assert_eq!(h.ui.get_session_actions_selected(), 1);
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(2);
+    assert!(!h.ui.get_session_actions_open());
+    assert!(!h.ui.get_editable_focus_active());
+    assert_eq!(
+        key_events(&provider.rdp_keyboard_events_for(1)[rdp_before..]),
+        vec![
+            (true, 0x38, false),
+            (true, 0x0f, false),
+            (false, 0x0f, false),
+            (false, 0x38, false),
+        ],
+        "Down+Enter on 'alt' must dispatch Alt+Tab with zero leaked Return KeyUp"
+    );
+
+    // Escape down+up closing SessionActionsMenu over RDP leaks 0 PDUs,
+    // and the following normal Escape forwards KeyDown+KeyUp cleanly.
+    let _menu = open_menu(&h.ui);
+    pump_ticks(2);
+    let before_esc = provider.rdp_keyboard_events_for(1).len();
+    dispatch_key_pair(&h.ui, Key::Escape);
+    pump_ticks(2);
+    assert!(!h.ui.get_session_actions_open());
+    assert_eq!(
+        provider.rdp_keyboard_events_for(1).len(),
+        before_esc,
+        "Escape down+up closing SessionActionsMenu must send 0 RDP key PDUs"
+    );
+    dispatch_key_pair(&h.ui, Key::Escape);
+    assert_eq!(
+        key_events(&provider.rdp_keyboard_events_for(1)[before_esc..]),
+        vec![(true, 0x01, false), (false, 0x01, false)],
+        "normal Escape after close must forward KeyDown+KeyUp to RDP"
+    );
 }

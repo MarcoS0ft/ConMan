@@ -2441,8 +2441,8 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 if special == 4 {
-                    ui.set_session_actions_open(false);
-                    ui.set_tab_list_open(false);
+                    ui.invoke_dismiss_session_actions();
+                    ui.invoke_dismiss_tab_list();
                 }
                 return;
             }
@@ -2923,8 +2923,8 @@ pub(super) fn refresh_recents(ui: &AppWindow, shared: &SharedUiState) {
 
 fn open_home_view(ui: &AppWindow, shared: &SharedUiState) {
     ui.invoke_dismiss_settings_page();
-    ui.set_session_actions_open(false);
-    ui.set_tab_list_open(false);
+    ui.invoke_dismiss_session_actions();
+    ui.invoke_dismiss_tab_list();
     clear_browser_drop_overlay(ui, shared);
     ui.invoke_cancel_active_drags();
     shared.borrow_mut().sessions.launchpad_query.clear();
@@ -3032,8 +3032,8 @@ fn wire_tab_management(ui: &AppWindow, shared: &SharedUiState) {
                 state.sessions.pending_rename_group = Some(group_id);
                 title
             };
-            ui.set_tab_list_open(false);
-            ui.set_session_actions_open(false);
+            ui.invoke_dismiss_tab_list();
+            ui.invoke_dismiss_session_actions();
             ui.set_tab_rename_text(SharedString::from(initial));
             ui.set_tab_rename_open(true);
             ui.set_tab_rename_open_revision(ui.get_tab_rename_open_revision().wrapping_add(1));
@@ -6811,13 +6811,14 @@ fn wire_new_tab_and_home(ui: &AppWindow, shared: &SharedUiState) {
 }
 
 fn wire_session_actions(ui: &AppWindow, shared: &SharedUiState) {
+    crate::overlay_search::wire_searchable_overlays(ui);
     ui.on_open_session_actions({
         let shared = shared.clone();
         let weak = ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_settings_page_open() || ui.get_launchpad_open() {
-                ui.set_session_actions_open(false);
+                ui.invoke_dismiss_session_actions();
                 return;
             }
             refresh_browser_pane_move_targets(&ui, &shared);
@@ -6838,6 +6839,9 @@ fn wire_session_actions(ui: &AppWindow, shared: &SharedUiState) {
                     && has_session_tab
                     && (ui.get_pane_split_available() || has_multiple_panes))
             {
+                ui.set_session_actions_query(SharedString::default());
+                ui.set_session_actions_selected(0);
+                crate::overlay_search::refresh_session_actions(&ui);
                 ui.set_session_actions_open(true);
             }
         }
@@ -8253,7 +8257,7 @@ pub(super) fn refresh_session_actions(ui: &AppWindow, shared: &SharedUiState) {
     let pane_actions_available =
         authority_ok && has_session_tab && (ui.get_pane_split_available() || has_multiple_panes);
     if !rdp_available && terminal_key.is_none() && !pane_actions_available {
-        ui.set_session_actions_open(false);
+        ui.invoke_dismiss_session_actions();
     }
     if cfg!(target_arch = "wasm32") {
         let state = shared.borrow();
@@ -8707,9 +8711,8 @@ fn wire_rdp_inputs(ui: &AppWindow, shared: &SharedUiState) {
             }
             if ui.get_session_actions_open() || ui.get_tab_list_open() {
                 if special == 4 {
-                    ui.set_session_actions_open(false);
-                    ui.set_tab_list_open(false);
-                    ui.invoke_focus_active_session();
+                    ui.invoke_dismiss_session_actions();
+                    ui.invoke_dismiss_tab_list();
                 }
                 return;
             }
@@ -20157,5 +20160,77 @@ mod tests {
                 .as_str(),
             crate::pane_split::PANE_TOO_SMALL_TOAST
         );
+    }
+
+    #[test]
+    fn browser_searchable_overlays_filter_respect_capabilities_and_original_tab_index() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, _app, _shared) = rdp_test_ui(observer);
+
+        // Simulate browser capability gates: split & move on, copy-all/detach/broadcast off.
+        ui.set_session_actions_terminal(true);
+        ui.set_session_actions_rdp(false);
+        ui.set_session_copy_all_available(false);
+        ui.set_session_terminal_paste_available(true);
+        ui.set_pane_split_available(true);
+        ui.set_pane_manip_available(true);
+        ui.set_pane_move_available(true);
+        ui.set_pane_detach_available(false);
+        ui.set_pane_broadcast_available(false);
+
+        // Hidden capabilities must never appear when searching.
+        for hidden_query in ["scrollback", "detach", "broadcast", "alt+tab"] {
+            ui.set_session_actions_query(hidden_query.into());
+            ui.invoke_session_actions_edited(hidden_query.into());
+            assert_eq!(
+                ui.get_session_actions_entries().row_count(),
+                0,
+                "browser-gated query {hidden_query:?} must yield 0 matches"
+            );
+            assert!(!ui.get_session_actions_has_divider());
+        }
+
+        // Visible terminal + split actions still filter case-insensitively with no orphan divider.
+        ui.set_session_actions_query("SPLIT".into());
+        ui.invoke_session_actions_edited("SPLIT".into());
+        let entries = ui.get_session_actions_entries();
+        assert_eq!(entries.row_count(), 5);
+        assert_eq!(entries.row_data(0).unwrap().label.as_str(), "Split pane");
+        assert!(!ui.get_session_actions_has_divider());
+
+        // Refresh clears stale selection index when list shrinks.
+        ui.set_session_actions_selected(4);
+        ui.set_session_actions_query("find".into());
+        ui.invoke_session_actions_edited("find".into());
+        assert_eq!(ui.get_session_actions_entries().row_count(), 1);
+        assert_eq!(ui.get_session_actions_selected(), 0);
+
+        // TabListMenu filtering keeps original tab indices (including duplicates).
+        let tabs: Vec<TabItem> = ["Home", "alpha", "dup-box", "beta", "dup-box"]
+            .iter()
+            .enumerate()
+            .map(|(i, title)| TabItem {
+                id: i as i32,
+                title: (*title).into(),
+                is_home: i == 0,
+                pane_count: 1,
+                ..Default::default()
+            })
+            .collect();
+        ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(tabs))));
+        ui.set_active_tab(4);
+        ui.set_tab_list_query("DUP".into());
+        ui.invoke_tab_list_edited("DUP".into());
+        let filtered = ui.get_tab_list_entries();
+        assert_eq!(filtered.row_count(), 2);
+        assert_eq!(filtered.row_data(0).unwrap().tab_idx, 2);
+        assert!(!filtered.row_data(0).unwrap().is_active);
+        assert_eq!(filtered.row_data(1).unwrap().tab_idx, 4);
+        assert!(filtered.row_data(1).unwrap().is_active);
+
+        ui.set_tab_list_query("missing-tab".into());
+        ui.invoke_tab_list_edited("missing-tab".into());
+        assert_eq!(ui.get_tab_list_entries().row_count(), 0);
+        assert_eq!(ui.get_tab_list_selected(), 0);
     }
 }

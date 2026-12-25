@@ -133,8 +133,8 @@ fn wire_open_palette(ui: &AppWindow, shared: &SharedUiState) {
         let Some(ui) = weak.upgrade() else { return };
         shared.borrow_mut().palette_mode = PaletteMode::Normal;
         rebuild_normal_palette(&ui, &shared, "");
-        ui.set_session_actions_open(false);
-        ui.set_tab_list_open(false);
+        ui.invoke_dismiss_session_actions();
+        ui.invoke_dismiss_tab_list();
         ui.set_palette_placeholder(SharedString::from(DEFAULT_PALETTE_PLACEHOLDER));
         ui.set_palette_hint(SharedString::default());
         ui.set_palette_query(SharedString::default());
@@ -163,8 +163,8 @@ fn wire_open_saved_connection_palette(ui: &AppWindow, shared: &SharedUiState) {
             &pal_payloads,
             filter_saved_connections_entries("", &saved),
         );
-        ui.set_session_actions_open(false);
-        ui.set_tab_list_open(false);
+        ui.invoke_dismiss_session_actions();
+        ui.invoke_dismiss_tab_list();
         ui.set_palette_placeholder(SharedString::from(SAVED_CONNECTIONS_PALETTE_PLACEHOLDER));
         ui.set_palette_hint(SharedString::default());
         ui.set_palette_query(SharedString::default());
@@ -253,8 +253,8 @@ pub(super) fn open_split_picker(
                 &pal_payloads,
                 filter_split_picker_entries("", layout, local_available, &saved),
             );
-            ui.set_session_actions_open(false);
-            ui.set_tab_list_open(false);
+            ui.invoke_dismiss_session_actions();
+            ui.invoke_dismiss_tab_list();
             ui.set_palette_placeholder(SharedString::from(SPLIT_PALETTE_PLACEHOLDER));
             ui.set_palette_hint(SharedString::from(reason.hint()));
             ui.set_palette_query(SharedString::default());
@@ -310,8 +310,8 @@ pub(super) fn open_move_pane_picker(
         &pal_payloads,
         filter_move_pane_picker_entries("", src_tab_id, src_pane, &tabs),
     );
-    ui.set_session_actions_open(false);
-    ui.set_tab_list_open(false);
+    ui.invoke_dismiss_session_actions();
+    ui.invoke_dismiss_tab_list();
     ui.set_palette_placeholder(SharedString::from(MOVE_PANE_PALETTE_PLACEHOLDER));
     ui.set_palette_hint(SharedString::default());
     ui.set_palette_query(SharedString::default());
