@@ -372,6 +372,7 @@ export component CommandPalette inherits Rectangle {
                         VerticalLayout { alignment: center; horizontal-stretch: 1; min-width: 0px;
                             Text { text: act.label; color: Theme.color-text;
                                 font-size: Theme.font-base; font-family: Theme.font-family;
+                                min-width: 0px;
                                 overflow: elide; }
                         }
                         if act.detail != "" : VerticalLayout { alignment: center;
@@ -453,8 +454,10 @@ export component CommandPalette inherits Rectangle {
                         // Inline boolean toggle pill (control-kind == 1).
                         if act.control-kind == 1 : VerticalLayout {
                             alignment: center;
+                            horizontal-stretch: 0;
                             palette-toggle-pill := Rectangle {
-                                min-width: 54px;
+                                width: 54px;
+                                horizontal-stretch: 0;
                                 height: 22px;
                                 border-radius: Theme.radius-pill;
                                 background: act.toggle-checked
@@ -510,6 +513,7 @@ export component CommandPalette inherits Rectangle {
                         // Inline cycle (control-kind == 2) or numeric stepper (control-kind == 3).
                         if act.control-kind == 2 || act.control-kind == 3 : VerticalLayout {
                             alignment: center;
+                            horizontal-stretch: 0;
                             HorizontalLayout {
                                 spacing: Theme.space-1;
                                 alignment: center;

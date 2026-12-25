@@ -177,7 +177,11 @@ component ShortcutRow {
             spacing: Theme.space-3;
             // Key badge (interactive button when `editable` is true).
             shortcut-key-badge-wide := Rectangle {
-                width: Theme.settings-shortcut-label-width;
+                width: min(
+                    Theme.settings-shortcut-label-width,
+                    max(0px, root.width - Theme.space-2 * 2 - Theme.space-3 - (root.editable && root.is-modified ? 20px + Theme.space-3 : 0px))
+                );
+                horizontal-stretch: 0;
                 VerticalLayout {
                     alignment: center;
                     pill-wide := Rectangle {

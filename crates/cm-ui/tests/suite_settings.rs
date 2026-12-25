@@ -46,6 +46,7 @@ fn settings_suite() {
     terminal_and_rdp_ctrl_comma_and_escape_have_zero_key_leakage();
     palette_reattach_and_pane_move_over_settings_dismiss_settings_and_untrap_focus();
     palette_over_settings_hides_occluded_session_and_pane_actions();
+    shortcut_pills_fit_four_modifier_chords_without_truncation();
 }
 
 fn platform_shell_placeholders_are_truthful() {
@@ -1628,4 +1629,88 @@ fn palette_over_settings_hides_occluded_session_and_pane_actions() {
     pump_ticks(1);
     let rdp_filtered = snapshot_palette(&h.ui);
     assert_no_occluded(&rdp_filtered, "RDP query \"ctrl\"");
+}
+
+fn shortcut_pills_fit_four_modifier_chords_without_truncation() {
+    let target_chords = [
+        "Shortcut for Resize pane down: Ctrl+Shift+Alt+Down",
+        "Shortcut for Resize pane right: Ctrl+Shift+Alt+Right",
+        "Shortcut for Resize pane left: Ctrl+Shift+Alt+Left",
+        "Shortcut for Resize pane up: Ctrl+Shift+Alt+Up",
+        "Shortcut for Zoom focused pane: Ctrl+Shift+Enter",
+    ];
+    let cases = [
+        (1280.0_f32, 760.0_f32, 252, false, "wide"),
+        (520.0_f32, 400.0_f32, 252, false, "narrow"),
+        (520.0_f32, 400.0_f32, 252, true, "wide"),
+    ];
+    for (win_w, win_h, sidebar_width, sidebar_collapsed, control_suffix) in cases {
+        let (h, _repo, _provider) = harness();
+        h.ui.window()
+            .set_size(slint::LogicalSize::new(win_w, win_h));
+        h.ui.set_sidebar_width(sidebar_width);
+        h.ui.set_sidebar_collapsed(sidebar_collapsed);
+        open_settings(&h);
+        pump_ticks(1);
+
+        // Filter to "resize" or jump to Keyboard shortcuts (section 10) so rows are live.
+        let scroll = find_by_id(&h.ui, "SettingsPanel::settings-scroll");
+        let scroll_left = scroll.absolute_position().x;
+        let scroll_right = scroll_left + scroll.size().width;
+
+        let search = find_by_id(&h.ui, "SettingsPanel::settings-search-input");
+        let pill_id = format!("ShortcutRow::pill-{control_suffix}-ta");
+        let badge_id = format!("ShortcutRow::shortcut-key-badge-{control_suffix}");
+
+        // Check resize chords (4-modifier) and zoom chord (Ctrl+Shift+Enter).
+        let mut seen = Vec::new();
+        for query in ["resize pane", "zoom focused pane"] {
+            search.set_accessible_value(query);
+            pump_ticks(1);
+            let badges: Vec<_> = ElementHandle::find_by_element_id(&h.ui, &badge_id).collect();
+            let pills: Vec<_> = ElementHandle::find_by_element_id(&h.ui, &pill_id).collect();
+            assert!(
+                !pills.is_empty(),
+                "expected shortcut pills for {query:?} at {win_w}x{win_h} (collapsed={sidebar_collapsed})"
+            );
+            for (pill, badge) in pills.iter().zip(badges.iter()) {
+                let label = pill
+                    .accessible_label()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let pos = badge.absolute_position();
+                let w = badge.size().width;
+                let pill_w = pill.size().width;
+                assert!(
+                    pos.x >= scroll_left - 0.5 && pos.x + w <= scroll_right + 0.5,
+                    "shortcut badge {label:?} ({:.2}..{:.2}) overflows Settings viewport ({scroll_left:.2}..{scroll_right:.2}) at {win_w}x{win_h} (collapsed={sidebar_collapsed})",
+                    pos.x,
+                    pos.x + w
+                );
+                if target_chords.contains(&label.as_str()) {
+                    seen.push((label, pill_w));
+                }
+            }
+        }
+        assert!(
+            seen.len() >= 5,
+            "expected all 5 target chords at {win_w}x{win_h} (collapsed={sidebar_collapsed}), got {seen:?}"
+        );
+        for (label, pill_w) in &seen {
+            // Longest chord is "Ctrl+Shift+Alt+Right" (20 chars).
+            // At 10px monospace (~6.0-6.2px/char) + 16px horizontal padding + 2px border >= 142px.
+            let min_expected = if label.contains("Ctrl+Shift+Alt+Right")
+                || label.contains("Ctrl+Shift+Alt+Down")
+                || label.contains("Ctrl+Shift+Alt+Left")
+            {
+                148.0
+            } else {
+                132.0
+            };
+            assert!(
+                *pill_w >= min_expected,
+                "shortcut pill {label:?} width {pill_w:.2}px is too narrow to avoid truncation (need >= {min_expected:.1}px) at {win_w}x{win_h} (collapsed={sidebar_collapsed})"
+            );
+        }
+    }
 }
