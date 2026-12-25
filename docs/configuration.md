@@ -98,6 +98,50 @@ Boolean values are exactly `true` or `false`; values are case-sensitive.
 | `automation-enabled` | `false` (default) | Enables the MCP automation endpoint when the build includes agent mode. |
 | `automation-scopes` | Comma-separated subset of `read`, `write`, `execute`; empty by default | Grants MCP automation capabilities when automation is enabled. |
 
+## Keyboard shortcuts
+
+Shortcuts use flat `shortcut-<action>` keys directly in `conman.ini` (no
+`[shortcuts]` section header). Canonical modifier order is `Ctrl+Shift+Alt+<Key>`.
+Empty values reset an action to its built-in default. Setting an optional action
+to `none` explicitly unbinds it; `shortcut-command-palette` and
+`shortcut-open-settings` are essential and cannot be unbound (though both can be
+rebound to another safe chord). Indexed tab jumping (`Ctrl+1` through `Ctrl+9`)
+is fixed and reserved.
+
+| Setting | Default | Essential | Effect |
+|---|---|---|---|
+| `shortcut-command-palette` | `Ctrl+K` | Yes | Open command palette. |
+| `shortcut-open-settings` | `Ctrl+,` | Yes | Open settings. |
+| `shortcut-next-tab` | `Ctrl+Tab` | No | Switch to next tab. |
+| `shortcut-prev-tab` | `Ctrl+Shift+Tab` | No | Switch to previous tab. |
+| `shortcut-jump-to-home` | `Ctrl+0` | No | Jump to Home. |
+| `shortcut-new-tab` | `Ctrl+Shift+T` | No | Open new local tab. |
+| `shortcut-toggle-side-panel` | `Ctrl+Shift+E` | No | Toggle the side panel. |
+| `shortcut-split-right` | `Ctrl+Shift+\` | No | Split right. |
+| `shortcut-split-down` | `Ctrl+Shift+-` | No | Split down. |
+| `shortcut-close-pane` | `Ctrl+Shift+W` | No | Close focused pane. |
+| `shortcut-detach-pane` | `Ctrl+Shift+D` | No | Detach session (keep alive). |
+| `shortcut-broadcast-input` | `Ctrl+Shift+B` | No | Toggle broadcast to all panes. |
+| `shortcut-zoom-pane` | `Ctrl+Shift+Enter` | No | Zoom focused pane. |
+| `shortcut-focus-pane-left` | `Ctrl+Shift+Left` | No | Focus pane left. |
+| `shortcut-focus-pane-right` | `Ctrl+Shift+Right` | No | Focus pane right. |
+| `shortcut-focus-pane-up` | `Ctrl+Shift+Up` | No | Focus pane up. |
+| `shortcut-focus-pane-down` | `Ctrl+Shift+Down` | No | Focus pane down. |
+| `shortcut-resize-pane-left` | `Ctrl+Shift+Alt+Left` | No | Resize pane left. |
+| `shortcut-resize-pane-right` | `Ctrl+Shift+Alt+Right` | No | Resize pane right. |
+| `shortcut-resize-pane-up` | `Ctrl+Shift+Alt+Up` | No | Resize pane up. |
+| `shortcut-resize-pane-down` | `Ctrl+Shift+Alt+Down` | No | Resize pane down. |
+| `shortcut-find-in-terminal` | `Ctrl+Shift+F` | No | Find in terminal. |
+| `shortcut-copy-selection` | `Ctrl+Shift+C` | No | Copy selection (terminal only). |
+| `shortcut-paste` | `Ctrl+Shift+V` | No | Paste (terminal only). |
+
+Unsafe or reserved chords (bare non-function keys, `Shift+<non-F>`, `Escape`,
+`Meta`/`Super`, OS-reserved `Alt+F4`/`Alt+Tab`/`Ctrl+Alt+Delete`, RDP
+`Ctrl+Alt+End`, `Ctrl+1..9`, and terminal-control `Ctrl+<letter>` except
+`Ctrl+K`) are rejected by `conmanctl config validate` and fall back with a
+warning on startup. Swapping two shortcuts in `conman.ini` is supported without
+warnings.
+
 Update preferences are stored now, but automatic updates remain unavailable
 until the platform backends and signed release manifests are connected. The
 manual check button is disabled when no update worker is present.

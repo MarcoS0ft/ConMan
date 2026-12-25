@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use click::completion::get_completion_class;
-use cm_core::{AppConfigStore as _, ConnectionId, ConnectionRepository as _, Secret, SettingKey};
+use cm_core::{
+    AppConfigStore as _, ConnectionId, ConnectionRepository as _, Keymap, Secret, SettingKey,
+};
 use cm_platform::{ConfigDiagnosticLevel, ConfigDocument, TextConfigStore, read_config_file};
 use cm_secrets::{KeyringStore, initialize_native_keyring};
 use cm_storage::import::{import_from_path, import_from_path_with_password};
@@ -321,17 +323,36 @@ fn validate_config(text: &str) -> Result<Vec<Diagnostic>, CliError> {
         .assignments()
         .map(|(line, key, _)| (key.to_owned(), line))
         .collect::<std::collections::HashMap<_, _>>();
+    let mut shortcut_overrides = Vec::new();
     for (key, value) in document.effective_assignments() {
         let line = final_lines.get(&key).copied().unwrap_or(1);
         match key.parse::<SettingKey>() {
-            Ok(key) => key
-                .validate_value(&value)
-                .map_err(|error| CliError::Config(format!("line {line}: {error}")))?,
+            Ok(setting_key) => {
+                setting_key
+                    .validate_value(&value)
+                    .map_err(|error| CliError::Config(format!("line {line}: {error}")))?;
+                if let SettingKey::Shortcut(id) = setting_key {
+                    shortcut_overrides.push((id, (!value.is_empty()).then_some(value)));
+                }
+            }
             Err(()) => diagnostics.push(Diagnostic {
                 level: DiagnosticLevel::Warning,
                 message: format!("line {line}: unknown configuration key `{key}` is preserved"),
             }),
         }
+    }
+    if let Err(conflicts) = Keymap::validate_overrides(
+        shortcut_overrides
+            .iter()
+            .map(|(id, value)| (*id, value.as_deref())),
+    ) {
+        let first = &conflicts[0];
+        let line = final_lines.get(first.id.config_key()).copied().unwrap_or(1);
+        return Err(CliError::Config(format!(
+            "line {line}: invalid value for `{}`: {}",
+            first.id.config_key(),
+            first.message
+        )));
     }
     Ok(diagnostics)
 }
@@ -532,6 +553,84 @@ mod tests {
         .unwrap();
         assert_eq!(execution.diagnostics.len(), 1);
         assert!(execution.diagnostics[0].message.contains("future-key"));
+    }
+
+    #[test]
+    fn config_validation_allows_shortcut_swaps_and_rejects_conflicts_and_blocked_chords() {
+        let directory = tempfile::tempdir().unwrap();
+        let global = globals(directory.path());
+        let path = global.config_path.as_ref().unwrap();
+
+        // Swap succeeds cleanly with 0 warnings.
+        fs::write(
+            path,
+            "shortcut-split-right = Ctrl+Shift+-\nshortcut-split-down = Ctrl+Shift+\\\nshortcut-detach-pane = none\n",
+        )
+        .unwrap();
+        let ok = dispatch(
+            Invocation {
+                global: global.clone(),
+                command: Command::Config(ConfigCommand::Validate { source: None }),
+            },
+            &mut NoPassword,
+        )
+        .unwrap();
+        assert!(ok.diagnostics.is_empty());
+
+        // Cross-key duplicate fails with line number and conflicting action name.
+        fs::write(
+            path,
+            "shortcut-split-right = F11\nshortcut-zoom-pane = F11\n",
+        )
+        .unwrap();
+        let dup_err = dispatch(
+            Invocation {
+                global: global.clone(),
+                command: Command::Config(ConfigCommand::Validate { source: None }),
+            },
+            &mut NoPassword,
+        )
+        .unwrap_err();
+        let message = dup_err.to_string();
+        assert!(message.contains("line 2"), "got: {message}");
+        assert!(message.contains("shortcut-split-right"), "got: {message}");
+        assert!(message.contains("Split right"), "got: {message}");
+
+        // Single-line collision with an untouched default fails.
+        fs::write(path, "shortcut-split-right = Ctrl+Shift+W\n").unwrap();
+        let default_err = dispatch(
+            Invocation {
+                global: global.clone(),
+                command: Command::Config(ConfigCommand::Validate { source: None }),
+            },
+            &mut NoPassword,
+        )
+        .unwrap_err();
+        assert!(default_err.to_string().contains("shortcut-close-pane"));
+
+        // Blocked chord fails per-key validation with line number.
+        fs::write(path, "theme = dark\nshortcut-zoom-pane = Ctrl+C\n").unwrap();
+        let blocked_err = dispatch(
+            Invocation {
+                global: global.clone(),
+                command: Command::Config(ConfigCommand::Validate { source: None }),
+            },
+            &mut NoPassword,
+        )
+        .unwrap_err();
+        assert!(blocked_err.to_string().contains("line 2"));
+
+        // Essential shortcut cannot be unbound.
+        fs::write(path, "shortcut-command-palette = none\n").unwrap();
+        let essential_err = dispatch(
+            Invocation {
+                global,
+                command: Command::Config(ConfigCommand::Validate { source: None }),
+            },
+            &mut NoPassword,
+        )
+        .unwrap_err();
+        assert!(essential_err.to_string().contains("essential"));
     }
 
     #[test]

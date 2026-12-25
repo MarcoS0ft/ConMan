@@ -7,6 +7,7 @@
 
 use crate::error::{AppConfigError, LayoutError, RepositoryError};
 use crate::ids::ConnectionId;
+use crate::keymap::{Keymap, ShortcutId};
 use crate::ports::{AppConfigStore, AppStateRepository};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -175,6 +176,7 @@ pub enum SettingKey {
     UpdateChannel,
     AutomationEnabled,
     AutomationScopes,
+    Shortcut(ShortcutId),
 }
 
 pub const ALL_SETTING_KEYS: &[SettingKey] = &[
@@ -202,6 +204,30 @@ pub const ALL_SETTING_KEYS: &[SettingKey] = &[
     SettingKey::UpdateChannel,
     SettingKey::AutomationEnabled,
     SettingKey::AutomationScopes,
+    SettingKey::Shortcut(ShortcutId::CommandPalette),
+    SettingKey::Shortcut(ShortcutId::OpenSettings),
+    SettingKey::Shortcut(ShortcutId::NextTab),
+    SettingKey::Shortcut(ShortcutId::PrevTab),
+    SettingKey::Shortcut(ShortcutId::JumpToHome),
+    SettingKey::Shortcut(ShortcutId::NewTab),
+    SettingKey::Shortcut(ShortcutId::ToggleSidePanel),
+    SettingKey::Shortcut(ShortcutId::SplitRight),
+    SettingKey::Shortcut(ShortcutId::SplitDown),
+    SettingKey::Shortcut(ShortcutId::ClosePane),
+    SettingKey::Shortcut(ShortcutId::DetachPane),
+    SettingKey::Shortcut(ShortcutId::BroadcastInput),
+    SettingKey::Shortcut(ShortcutId::ZoomPane),
+    SettingKey::Shortcut(ShortcutId::FocusPaneLeft),
+    SettingKey::Shortcut(ShortcutId::FocusPaneRight),
+    SettingKey::Shortcut(ShortcutId::FocusPaneUp),
+    SettingKey::Shortcut(ShortcutId::FocusPaneDown),
+    SettingKey::Shortcut(ShortcutId::ResizePaneLeft),
+    SettingKey::Shortcut(ShortcutId::ResizePaneRight),
+    SettingKey::Shortcut(ShortcutId::ResizePaneUp),
+    SettingKey::Shortcut(ShortcutId::ResizePaneDown),
+    SettingKey::Shortcut(ShortcutId::FindInTerminal),
+    SettingKey::Shortcut(ShortcutId::CopySelection),
+    SettingKey::Shortcut(ShortcutId::Paste),
 ];
 
 impl SettingKey {
@@ -231,6 +257,7 @@ impl SettingKey {
             Self::UpdateChannel => "update-channel",
             Self::AutomationEnabled => "automation-enabled",
             Self::AutomationScopes => "automation-scopes",
+            Self::Shortcut(id) => id.config_key(),
         }
     }
 
@@ -260,6 +287,9 @@ impl SettingKey {
             | Self::AutomationEnabled => parse_bool(value),
             Self::UpdateChannel => parse_enum::<UpdateChannel>(value),
             Self::AutomationScopes => ScopeSet::validate(value).map_err(str::to_owned),
+            Self::Shortcut(id) => Keymap::parse_binding(id, value)
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
             Self::FontFamily | Self::Command | Self::CommandArgs | Self::WorkingDirectory => Ok(()),
         };
         result.map_err(|message| AppConfigError::InvalidValue {
@@ -336,6 +366,7 @@ pub struct AppSettings {
     /// running build, while `Some(Stable)` is an explicit stable selection.
     pub update_channel: Option<UpdateChannel>,
     pub automation: AutomationSettings,
+    pub keymap: Keymap,
 }
 
 impl Default for AppSettings {
@@ -364,6 +395,7 @@ impl Default for AppSettings {
             auto_download_updates: true,
             update_channel: None,
             automation: AutomationSettings::default(),
+            keymap: Keymap::default(),
         }
     }
 }
@@ -491,6 +523,19 @@ impl<'a> SettingsService<'a> {
                 s.automation.scopes = ScopeSet::parse(&raw);
             }
         }
+        let mut raw_shortcuts = Vec::with_capacity(ShortcutId::COUNT);
+        for id in ShortcutId::ALL {
+            raw_shortcuts.push((id, self.raw(SettingKey::Shortcut(id))?));
+        }
+        let (keymap, keymap_warnings) = Keymap::load_from_overrides(
+            raw_shortcuts.iter().map(|(id, raw)| (*id, raw.as_deref())),
+        );
+        s.keymap = keymap;
+        warnings.extend(keymap_warnings.into_iter().map(|item| SettingWarning {
+            key: SettingKey::Shortcut(item.id),
+            value: item.value,
+            message: item.message,
+        }));
         Ok(LoadedAppSettings {
             settings: s,
             warnings,
@@ -636,7 +681,7 @@ impl<'a> SettingsService<'a> {
 }
 
 fn serialize_settings(settings: &AppSettings) -> Vec<(SettingKey, String)> {
-    vec![
+    let mut values = vec![
         (SettingKey::Theme, settings.theme.to_string()),
         (SettingKey::AccentColor, settings.accent_color.to_string()),
         (SettingKey::Density, settings.density.to_string()),
@@ -711,7 +756,14 @@ fn serialize_settings(settings: &AppSettings) -> Vec<(SettingKey, String)> {
             SettingKey::AutomationScopes,
             settings.automation.scopes.format(),
         ),
-    ]
+    ];
+    for id in ShortcutId::ALL {
+        values.push((
+            SettingKey::Shortcut(id),
+            settings.keymap.to_config_value(id),
+        ));
+    }
+    values
 }
 
 fn warning(key: SettingKey, value: String, message: &str) -> SettingWarning {
@@ -1496,6 +1548,14 @@ mod tests {
     fn all_settings_round_trip_in_canonical_form() {
         let store = MemoryConfig::default();
         let service = SettingsService::new(&store);
+        let mut keymap = Keymap::default();
+        keymap
+            .swap(ShortcutId::SplitRight, ShortcutId::SplitDown)
+            .unwrap();
+        keymap
+            .bind(ShortcutId::ZoomPane, "F11".parse().unwrap())
+            .unwrap();
+        keymap.unbind(ShortcutId::DetachPane).unwrap();
         let expected = AppSettings {
             theme: ThemeMode::Dark,
             accent_color: AccentColor::Purple,
@@ -1527,10 +1587,92 @@ mod tests {
                     execute: true,
                 },
             },
+            keymap,
         };
         service.save(&expected).unwrap();
-        assert_eq!(service.load().unwrap(), expected);
+        let loaded = service.load_with_warnings().unwrap();
+        assert!(
+            loaded.warnings.is_empty(),
+            "warnings: {:?}",
+            loaded.warnings
+        );
+        assert_eq!(loaded.settings, expected);
         assert_eq!(store.0.lock().unwrap()["automation-scopes"], "read,execute");
+        assert_eq!(
+            store.0.lock().unwrap()["shortcut-split-right"],
+            "Ctrl+Shift+-"
+        );
+        assert_eq!(
+            store.0.lock().unwrap()["shortcut-split-down"],
+            "Ctrl+Shift+\\"
+        );
+        assert_eq!(store.0.lock().unwrap()["shortcut-zoom-pane"], "F11");
+        assert_eq!(store.0.lock().unwrap()["shortcut-detach-pane"], "none");
+    }
+
+    #[test]
+    fn shortcuts_two_pass_swap_and_conflict_warnings_through_settings_service() {
+        let store = MemoryConfig::default();
+        store
+            .set_value("shortcut-split-right", "Ctrl+Shift+-")
+            .unwrap();
+        store
+            .set_value("shortcut-split-down", "Ctrl+Shift+\\")
+            .unwrap();
+        let loaded = SettingsService::new(&store).load_with_warnings().unwrap();
+        assert!(
+            loaded.warnings.is_empty(),
+            "warnings: {:?}",
+            loaded.warnings
+        );
+        assert_eq!(
+            loaded.settings.keymap.get(ShortcutId::SplitRight),
+            Some("Ctrl+Shift+-".parse().unwrap())
+        );
+        assert_eq!(
+            loaded.settings.keymap.get(ShortcutId::SplitDown),
+            Some("Ctrl+Shift+\\".parse().unwrap())
+        );
+
+        // Now introduce a conflict + blocked chord + illegal unbind.
+        store
+            .set_value("shortcut-zoom-pane", "Ctrl+Shift+-")
+            .unwrap();
+        store.set_value("shortcut-paste", "Ctrl+C").unwrap();
+        store.set_value("shortcut-command-palette", "none").unwrap();
+        let loaded = SettingsService::new(&store).load_with_warnings().unwrap();
+        assert_eq!(loaded.warnings.len(), 3);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.key == SettingKey::Shortcut(ShortcutId::ZoomPane)
+                    && w.message.contains("Split right"))
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.key == SettingKey::Shortcut(ShortcutId::Paste))
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.key == SettingKey::Shortcut(ShortcutId::CommandPalette))
+        );
+        assert_eq!(
+            loaded.settings.keymap.get(ShortcutId::CommandPalette),
+            Some(ShortcutId::CommandPalette.default_chord())
+        );
+        assert_eq!(
+            loaded.settings.keymap.get(ShortcutId::ZoomPane),
+            Some(ShortcutId::ZoomPane.default_chord())
+        );
+        assert_eq!(
+            loaded.settings.keymap.get(ShortcutId::Paste),
+            Some(ShortcutId::Paste.default_chord())
+        );
     }
 
     #[test]
@@ -1637,10 +1779,27 @@ mod tests {
 
     #[test]
     fn strict_validation_is_case_sensitive_and_checks_ranges() {
-        assert_eq!(ALL_SETTING_KEYS.len(), 24);
+        assert_eq!(ALL_SETTING_KEYS.len(), 48);
         for key in ALL_SETTING_KEYS {
             key.validate_value("").unwrap();
         }
+        assert!(
+            SettingKey::Shortcut(ShortcutId::CommandPalette)
+                .validate_value("none")
+                .is_err()
+        );
+        assert!(
+            SettingKey::Shortcut(ShortcutId::OpenSettings)
+                .validate_value("none")
+                .is_err()
+        );
+        SettingKey::Shortcut(ShortcutId::DetachPane)
+            .validate_value("none")
+            .unwrap();
+        assert_eq!(
+            "shortcut-split-right".parse(),
+            Ok(SettingKey::Shortcut(ShortcutId::SplitRight))
+        );
         SettingKey::ScrollbackLimit.validate_value("0").unwrap();
         SettingKey::ScrollbackLimit.validate_value("32768").unwrap();
         assert!(SettingKey::ScrollbackLimit.validate_value("32769").is_err());

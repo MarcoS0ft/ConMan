@@ -18,6 +18,7 @@ mod connection;
 mod credential;
 mod error;
 mod ids;
+mod keymap;
 mod kind;
 pub mod latest;
 pub mod pane;
@@ -51,6 +52,11 @@ pub use credential::{
 };
 pub use error::{AppConfigError, CredentialError, DomainError, LayoutError, RepositoryError};
 pub use ids::{ConnectionId, CredentialFolderId, CredentialId, GroupId};
+pub use keymap::{
+    KeyChord, KeyToken, Keymap, KeymapConflict, KeymapWarning, ModifierFlags, ShortcutId,
+    ShortcutScope, ShortcutValidationError, TokenParseError, UNBOUND_VALUE, format_config_conflict,
+    validate_safe_chord,
+};
 pub use kind::ConnectionKind;
 pub use pane::{
     FocusDir, MAX_PANES, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneDivider, PaneGroup, PaneGroupShape,

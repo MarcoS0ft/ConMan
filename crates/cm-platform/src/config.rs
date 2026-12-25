@@ -1020,4 +1020,42 @@ mod tests {
         assert_eq!(fs::read(displaced).unwrap(), b"original");
         assert_eq!(fs::read(lock_path).unwrap(), b"replacement");
     }
+
+    #[test]
+    fn shortcut_keys_round_trip_preserving_comments_and_unrelated_lines() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("conman.ini");
+        fs::write(
+            &path,
+            "# keep me\ntheme = dark\nshortcut-split-right = Ctrl+Shift+-\nshortcut-split-down = Ctrl+Shift+\\\n",
+        )
+        .unwrap();
+
+        let store = TextConfigStore::new(&path);
+        // Simulate a partial preference update (e.g. browser GatewayPreferences save).
+        store.set_values(&[("theme", "light")]).unwrap();
+
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# keep me\n"));
+        assert!(updated.contains("theme = light\n"));
+        assert!(updated.contains("shortcut-split-right = Ctrl+Shift+-\n"));
+        assert!(updated.contains("shortcut-split-down = Ctrl+Shift+\\\n"));
+
+        let loaded = cm_core::SettingsService::new(&store)
+            .load_with_warnings()
+            .unwrap();
+        assert!(
+            loaded.warnings.is_empty(),
+            "warnings: {:?}",
+            loaded.warnings
+        );
+        assert_eq!(
+            loaded.settings.keymap.get(cm_core::ShortcutId::SplitRight),
+            Some("Ctrl+Shift+-".parse().unwrap())
+        );
+        assert_eq!(
+            loaded.settings.keymap.get(cm_core::ShortcutId::SplitDown),
+            Some("Ctrl+Shift+\\".parse().unwrap())
+        );
+    }
 }
