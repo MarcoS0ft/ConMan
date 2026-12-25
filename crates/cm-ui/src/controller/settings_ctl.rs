@@ -504,11 +504,14 @@ fn wire_shortcut_recorder(ctx: &Ctx) {
                 & (input::MOD_CTRL | input::MOD_SHIFT | input::MOD_ALT | input::MOD_META);
 
             // Unmodified Escape cancels recording without mutating the binding
-            // and swallows the matching Esc release cleanly.
+            // and swallows the matching Esc release cleanly (only for Settings,
+            // since CommandPalette stays open outside `global-shortcuts`).
             if special == 4 {
                 if all_mods == 0 {
                     cancel_recording_inner(&state, &ui, true);
-                    state.borrow_mut().global_shortcut_latch.arm_escape();
+                    if matches!(target, ShortcutRecorderTarget::Settings(_)) {
+                        state.borrow_mut().global_shortcut_latch.arm_escape();
+                    }
                 } else {
                     set_recording_error(
                         &state,
@@ -528,12 +531,14 @@ fn wire_shortcut_recorder(ctx: &Ctx) {
                     Ok(()) => {
                         persist(store.as_ref(), SettingKey::Shortcut(id), UNBOUND_VALUE);
                         cancel_recording_inner(&state, &ui, true);
-                        state.borrow_mut().global_shortcut_latch.arm_chord(
-                            text.as_str(),
-                            special,
-                            mods,
-                            false,
-                        );
+                        if matches!(target, ShortcutRecorderTarget::Settings(_)) {
+                            state.borrow_mut().global_shortcut_latch.arm_chord(
+                                text.as_str(),
+                                special,
+                                mods,
+                                false,
+                            );
+                        }
                         apply_keymap_to_ui(&state, &ui);
                     }
                     Err(ShortcutValidationError::EssentialCannotBeUnbound { label, .. }) => {
@@ -583,12 +588,14 @@ fn wire_shortcut_recorder(ctx: &Ctx) {
                         &chord.to_string(),
                     );
                     cancel_recording_inner(&state, &ui, true);
-                    state.borrow_mut().global_shortcut_latch.arm_chord(
-                        text.as_str(),
-                        special,
-                        mods,
-                        false,
-                    );
+                    if matches!(target, ShortcutRecorderTarget::Settings(_)) {
+                        state.borrow_mut().global_shortcut_latch.arm_chord(
+                            text.as_str(),
+                            special,
+                            mods,
+                            false,
+                        );
+                    }
                     apply_keymap_to_ui(&state, &ui);
                 }
                 Err(err) => {

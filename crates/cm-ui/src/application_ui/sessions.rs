@@ -6856,6 +6856,12 @@ fn dispatch_browser_shortcut(
     }
 }
 
+fn release_held_browser_rdp_keys_if_needed(ui: &AppWindow, shared: &SharedUiState) {
+    if !shared.borrow().sessions.pressed_rdp_keys.is_empty() {
+        ui.invoke_rdp_release_keys();
+    }
+}
+
 fn wire_global_shortcuts(ui: &AppWindow, shared: &SharedUiState) {
     ui.on_global_shortcut_pressed({
         let weak = ui.as_weak();
@@ -6870,90 +6876,126 @@ fn wire_global_shortcuts(ui: &AppWindow, shared: &SharedUiState) {
                 .sessions
                 .global_shortcut_latch
                 .on_fresh_key_pressed(text.as_str(), special, mods);
-            if ui.get_close_confirm_open()
-                || ui.get_tab_rename_open()
-                || ui.get_blocking_modal_open()
-            {
-                return false;
-            }
-            let Some(chord) = crate::input::event_to_key_chord(text.as_str(), special, mods) else {
-                return shared
+
+            let consumed = (|| -> bool {
+                if ui.get_close_confirm_open()
+                    || ui.get_tab_rename_open()
+                    || ui.get_blocking_modal_open()
+                {
+                    return false;
+                }
+                let Some(chord) = crate::input::event_to_key_chord(text.as_str(), special, mods)
+                else {
+                    if shared
+                        .borrow()
+                        .sessions
+                        .global_shortcut_latch
+                        .is_tab_nav_latched()
+                    {
+                        release_held_browser_rdp_keys_if_needed(&ui, &shared);
+                        return true;
+                    }
+                    return false;
+                };
+
+                if let Some(digit_offset) = fixed_tab_index_digit(chord)
+                    && !ui.get_editable_focus_active()
+                {
+                    release_held_browser_rdp_keys_if_needed(&ui, &shared);
+                    shared
+                        .borrow_mut()
+                        .sessions
+                        .global_shortcut_latch
+                        .arm_chord(text.as_str(), special, mods, true);
+                    dispatch_browser_tab_navigation_index(&ui, digit_offset);
+                    return true;
+                }
+
+                let matched = shared.borrow().sessions.keymap.lookup(chord);
+                if let Some(id) = matched {
+                    match id {
+                        ShortcutId::CommandPalette => {
+                            release_held_browser_rdp_keys_if_needed(&ui, &shared);
+                            ui.invoke_dismiss_tab_list();
+                            ui.invoke_dismiss_session_actions();
+                            shared
+                                .borrow_mut()
+                                .sessions
+                                .global_shortcut_latch
+                                .arm_chord(text.as_str(), special, mods, false);
+                            ui.invoke_open_palette();
+                            return true;
+                        }
+                        ShortcutId::OpenSettings => {
+                            release_held_browser_rdp_keys_if_needed(&ui, &shared);
+                            ui.invoke_dismiss_tab_list();
+                            ui.invoke_dismiss_session_actions();
+                            shared
+                                .borrow_mut()
+                                .sessions
+                                .global_shortcut_latch
+                                .arm_chord(text.as_str(), special, mods, false);
+                            ui.invoke_toggle_settings_page();
+                            return true;
+                        }
+                        ShortcutId::NextTab | ShortcutId::PrevTab | ShortcutId::JumpToHome => {
+                            if ui.get_editable_focus_active() {
+                                return false;
+                            }
+                            release_held_browser_rdp_keys_if_needed(&ui, &shared);
+                            shared
+                                .borrow_mut()
+                                .sessions
+                                .global_shortcut_latch
+                                .arm_chord(text.as_str(), special, mods, true);
+                            return dispatch_browser_tab_navigation(&ui, id);
+                        }
+                        _ => {}
+                    }
+                }
+
+                if shared
                     .borrow()
                     .sessions
                     .global_shortcut_latch
-                    .is_tab_nav_latched();
-            };
-
-            if let Some(digit_offset) = fixed_tab_index_digit(chord)
-                && !ui.get_editable_focus_active()
-            {
-                shared
-                    .borrow_mut()
-                    .sessions
-                    .global_shortcut_latch
-                    .arm_chord(text.as_str(), special, mods, true);
-                dispatch_browser_tab_navigation_index(&ui, digit_offset);
-                return true;
-            }
-
-            let matched = shared.borrow().sessions.keymap.lookup(chord);
-            if let Some(id) = matched {
-                match id {
-                    ShortcutId::CommandPalette => {
-                        ui.invoke_dismiss_tab_list();
-                        ui.invoke_dismiss_session_actions();
-                        shared
-                            .borrow_mut()
-                            .sessions
-                            .global_shortcut_latch
-                            .arm_chord(text.as_str(), special, mods, false);
-                        ui.invoke_open_palette();
-                        return true;
-                    }
-                    ShortcutId::OpenSettings => {
-                        ui.invoke_dismiss_tab_list();
-                        ui.invoke_dismiss_session_actions();
-                        shared
-                            .borrow_mut()
-                            .sessions
-                            .global_shortcut_latch
-                            .arm_chord(text.as_str(), special, mods, false);
-                        ui.invoke_toggle_settings_page();
-                        return true;
-                    }
-                    ShortcutId::NextTab | ShortcutId::PrevTab | ShortcutId::JumpToHome => {
-                        if ui.get_editable_focus_active() {
-                            return false;
-                        }
-                        shared
-                            .borrow_mut()
-                            .sessions
-                            .global_shortcut_latch
-                            .arm_chord(text.as_str(), special, mods, true);
-                        return dispatch_browser_tab_navigation(&ui, id);
-                    }
-                    _ => {}
+                    .is_tab_nav_latched()
+                {
+                    release_held_browser_rdp_keys_if_needed(&ui, &shared);
+                    return true;
                 }
-            }
 
-            if shared
-                .borrow()
-                .sessions
-                .global_shortcut_latch
-                .is_tab_nav_latched()
-            {
-                return true;
-            }
-
-            if (ui.get_launchpad_open() || ui.get_settings_page_open())
-                && !ui.get_session_actions_open()
-                && !ui.get_tab_list_open()
-                && let Some(id) = matched
-                && is_browser_shortcut_enabled(&ui, id)
-            {
-                if ui.get_settings_page_open() {
+                if (ui.get_launchpad_open() || ui.get_settings_page_open())
+                    && !ui.get_session_actions_open()
+                    && !ui.get_tab_list_open()
+                    && let Some(id) = matched
+                    && is_browser_shortcut_enabled(&ui, id)
+                {
+                    if ui.get_settings_page_open() {
+                        return match id.scope() {
+                            ShortcutScope::ShellAndSession => {
+                                release_held_browser_rdp_keys_if_needed(&ui, &shared);
+                                shared
+                                    .borrow_mut()
+                                    .sessions
+                                    .global_shortcut_latch
+                                    .arm_chord(text.as_str(), special, mods, false);
+                                dispatch_browser_shortcut(&ui, &shared, id)
+                            }
+                            ShortcutScope::Session => {
+                                release_held_browser_rdp_keys_if_needed(&ui, &shared);
+                                shared
+                                    .borrow_mut()
+                                    .sessions
+                                    .global_shortcut_latch
+                                    .arm_chord(text.as_str(), special, mods, false);
+                                true
+                            }
+                            _ => false,
+                        };
+                    }
                     return match id.scope() {
-                        ShortcutScope::ShellAndSession => {
+                        ShortcutScope::ShellAndSession | ShortcutScope::Session => {
+                            release_held_browser_rdp_keys_if_needed(&ui, &shared);
                             shared
                                 .borrow_mut()
                                 .sessions
@@ -6961,31 +7003,21 @@ fn wire_global_shortcuts(ui: &AppWindow, shared: &SharedUiState) {
                                 .arm_chord(text.as_str(), special, mods, false);
                             dispatch_browser_shortcut(&ui, &shared, id)
                         }
-                        ShortcutScope::Session => {
-                            shared
-                                .borrow_mut()
-                                .sessions
-                                .global_shortcut_latch
-                                .arm_chord(text.as_str(), special, mods, false);
-                            true
-                        }
                         _ => false,
                     };
                 }
-                return match id.scope() {
-                    ShortcutScope::ShellAndSession | ShortcutScope::Session => {
-                        shared
-                            .borrow_mut()
-                            .sessions
-                            .global_shortcut_latch
-                            .arm_chord(text.as_str(), special, mods, false);
-                        dispatch_browser_shortcut(&ui, &shared, id)
-                    }
-                    _ => false,
-                };
-            }
 
-            false
+                false
+            })();
+
+            if !consumed {
+                shared
+                    .borrow_mut()
+                    .sessions
+                    .global_shortcut_latch
+                    .disarm_unconsumed_press(text.as_str(), special, mods);
+            }
+            consumed
         }
     });
 
@@ -7016,6 +7048,7 @@ fn wire_global_shortcuts(ui: &AppWindow, shared: &SharedUiState) {
             };
             match shared.borrow().sessions.keymap.lookup(chord) {
                 Some(ShortcutId::CommandPalette) => {
+                    release_held_browser_rdp_keys_if_needed(&ui, &shared);
                     ui.invoke_dismiss_tab_list();
                     ui.invoke_dismiss_session_actions();
                     shared
@@ -7027,6 +7060,7 @@ fn wire_global_shortcuts(ui: &AppWindow, shared: &SharedUiState) {
                     true
                 }
                 Some(ShortcutId::OpenSettings) => {
+                    release_held_browser_rdp_keys_if_needed(&ui, &shared);
                     ui.invoke_dismiss_tab_list();
                     ui.invoke_dismiss_session_actions();
                     shared

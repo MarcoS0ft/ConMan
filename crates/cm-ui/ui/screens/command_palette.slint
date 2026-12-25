@@ -272,6 +272,19 @@ export component CommandPalette inherits Rectangle {
                 for act[idx] in actions: palette-item := VerticalLayout {
                     width: parent.width;
                     property <bool> is-selected: idx == root.selected-index;
+                    property <bool> pill-hover: false;
+                    property <bool> rebind-hover: false;
+                    property <int> bound-shortcut-id: act.shortcut-id;
+                    property <bool> pill-visible: act.shortcut != "" || root.recording-shortcut-id == act.shortcut-id;
+                    changed bound-shortcut-id => {
+                        self.pill-hover = false;
+                        self.rebind-hover = false;
+                    }
+                    changed pill-visible => {
+                        if (!self.pill-visible) {
+                            self.pill-hover = false;
+                        }
+                    }
                     callback scroll-into-view();
                     // Selection changes and model reconstruction both use the
                     // row's actual geometry; group headers make an index-only
@@ -310,10 +323,10 @@ export component CommandPalette inherits Rectangle {
                     height: 38px;
                     border-radius: Theme.radius-sm;
                     // Keyboard-selected row uses the accent-subtle highlight;
-                    // falls back to hover wash. The `act.selected` flag from Rust is
-                    // now superseded by `idx == root.selected-index`.
+                    // falls back to hover wash (OR'd with nested pill/rebind
+                    // button hover so pointer entry never unmounts the button).
                     background: idx == root.selected-index ? Theme.color-accent-subtle
-                              : row-touch.has-hover ? Theme.color-hover : transparent;
+                              : (row-touch.has-hover || palette-item.pill-hover || palette-item.rebind-hover) ? Theme.color-hover : transparent;
                     // one result row = one list item; label combines the
                     // visible primary + secondary text (dynamic per action).
                     accessible-role: list-item;
@@ -406,19 +419,26 @@ export component CommandPalette inherits Rectangle {
                                     }
                                     pill-ta := TouchArea {
                                         mouse-cursor: pointer;
+                                        changed has-hover => { palette-item.pill-hover = self.has-hover; }
                                         clicked => {
                                             root.selected-index = idx;
                                             root.start-shortcut-recording(act.shortcut-id);
                                         }
                                     }
                                 }
-                                if idx == root.selected-index || row-touch.has-hover || root.recording-shortcut-id == act.shortcut-id : palette-rebind-btn := IconButton {
+                                if idx == root.selected-index
+                                    || row-touch.has-hover
+                                    || palette-item.pill-hover
+                                    || palette-item.rebind-hover
+                                    || root.recording-shortcut-id == act.shortcut-id
+                                : palette-rebind-btn := IconButton {
                                     size: 22px;
                                     glyph-size: 12px;
                                     glyph: "\u{F03EB}"; // Edit (pencil)
                                     tooltip: "Change shortcut for " + act.label;
                                     tooltip-below: true;
                                     tooltip-align-right: true;
+                                    hover-changed(h) => { palette-item.rebind-hover = h; }
                                     clicked => {
                                         root.selected-index = idx;
                                         root.start-shortcut-recording(act.shortcut-id);

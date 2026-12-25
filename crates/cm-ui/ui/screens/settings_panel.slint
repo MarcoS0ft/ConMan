@@ -77,6 +77,9 @@ export struct SettingsFilterMask {
     row-config-actions: bool,
     row-about: bool,
     row-shortcuts: bool,
+    row-shortcuts-app: bool,
+    row-shortcuts-global: bool,
+    row-shortcut-fixed-tabs: bool,
 }
 
 // ── SectionHeader ────────────────────────────────────────────────────────────
@@ -1644,7 +1647,7 @@ export component SettingsPanel inherits Rectangle {
                                 if !root.filtering || root.filter.row-shortcuts : VerticalLayout {
                                     spacing: 0px;
 
-                                    settings-app-shortcuts-header := Rectangle {
+                                    if !root.filtering || root.filter.row-shortcuts-app : settings-app-shortcuts-header := Rectangle {
                                         height: 24px;
                                         HorizontalLayout {
                                             padding-left: Theme.space-2;
@@ -1797,7 +1800,7 @@ export component SettingsPanel inherits Rectangle {
                                         reset-clicked(id) => { root.reset-shortcut(id); }
                                     }
 
-                                    settings-global-shortcuts-header := Rectangle {
+                                    if !root.filtering || root.filter.row-shortcuts-global : settings-global-shortcuts-header := Rectangle {
                                         height: 24px;
                                         HorizontalLayout {
                                             padding-left: Theme.space-2;
@@ -1842,7 +1845,7 @@ export component SettingsPanel inherits Rectangle {
                                         start-recording(id) => { root.start-shortcut-recording(id); }
                                         reset-clicked(id) => { root.reset-shortcut(id); }
                                     }
-                                    if !root.filtering || root.filter.row-shortcuts : ShortcutRow {
+                                    if !root.filtering || root.filter.row-shortcut-fixed-tabs : ShortcutRow {
                                         keys: "Ctrl+1-9"; action: "Jump to connection N"; narrow: root.narrow-layout;
                                         editable: false;
                                     }

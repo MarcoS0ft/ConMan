@@ -185,6 +185,8 @@ fn ctrl_k_is_global_across_settings_and_rdp_focus() {
     home_reserved_ctrl_shift_chords_dispatch_globally();
     configurable_shortcuts_rebind_projection_rdp_suppression_and_persistence();
     shortcut_recorder_validation_cancel_unbind_reset_and_latch_safety();
+    rdp_capture_pair_invariant_after_palette_and_palette_recording();
+    rdp_consumed_global_chords_release_held_modifiers();
 }
 
 /// P14.2 Item 8 + review fixes:
@@ -1185,7 +1187,20 @@ fn configurable_shortcuts_rebind_projection_rdp_suppression_and_persistence() {
             .expect("zoom row");
     assert_eq!(zoom_row.keys.as_str(), "F11");
     h.ui.invoke_settings_search_edited("f11".into());
-    assert!(h.ui.get_settings_filter().sec_shortcuts);
+    let f11_filter = h.ui.get_settings_filter();
+    assert!(f11_filter.sec_shortcuts);
+    assert!(
+        f11_filter.row_shortcuts_app,
+        "searching 'f11' (ZoomPane) must keep App shortcuts header visible"
+    );
+    assert!(
+        !f11_filter.row_shortcuts_global,
+        "searching 'f11' must hide Global shortcuts header"
+    );
+    assert!(
+        !f11_filter.row_shortcut_fixed_tabs,
+        "searching 'f11' must hide the read-only Ctrl+1-9 row"
+    );
     assert!(
         h.ui.get_shortcut_items()
             .row_data(ShortcutId::ZoomPane.index())
@@ -1459,4 +1474,267 @@ fn shortcut_recorder_validation_cancel_unbind_reset_and_latch_safety() {
         Some("F8")
     );
     h.ui.invoke_close_palette();
+}
+
+/// Audit Finding #1 regression:
+/// - Opening `CommandPalette` via `Ctrl+K` from a focused RDP session, then
+///   dismissing with `Esc` and letting the 1ms refocus timer restore RDP focus,
+///   must NOT leave `'k'` or `Ctrl` armed in `GlobalShortcutReleaseLatch`:
+///   subsequent `'k'` typing and `Key::Control` press/release on RDP must both
+///   emit balanced `[KeyDown, KeyUp]` pairs (zero stuck keys/modifiers).
+/// - Recording/cancelling a shortcut inside `CommandPalette` (which lives
+///   outside `global-shortcuts`) must also leave zero stale latch entries when
+///   focus returns to RDP.
+fn rdp_capture_pair_invariant_after_palette_and_palette_recording() {
+    use cm_core::ShortcutId;
+
+    let (h, _repo, provider) = harness();
+
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1); // RDP (session_id = 1)
+    h.ui.set_qc_host("rdp-latch-pair.example.invalid".into());
+    h.ui.set_qc_username("synthetic-user".into());
+    h.ui.set_qc_secret("synthetic-password".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(1);
+    focus_rdp_without_advancing_session_timer(&h.ui);
+
+    // 1. `Ctrl+K` -> `Esc` -> `pump_ticks(2)` (returns focus to RDP while
+    //    `global_shortcut_latch` missed the `'k'` and `Ctrl` releases that
+    //    fired while CommandPalette held focus).
+    dispatch_ctrl_k(&h.ui);
+    assert!(h.ui.get_palette_open());
+    dismiss_palette_with_escape(&h.ui);
+    pump_ticks(2);
+
+    // Typing `'k'` on RDP must emit balanced `[KeyDown(0x25), KeyUp(0x25)]`.
+    let before_k = provider.rdp_keyboard_events_for(1).len();
+    dispatch_text(&h.ui, "k");
+    let k_events = &provider.rdp_keyboard_events_for(1)[before_k..];
+    assert!(
+        matches!(
+            k_events,
+            [
+                RdpInputEvent::KeyDown {
+                    scancode: 0x25,
+                    extended: false,
+                },
+                RdpInputEvent::KeyUp {
+                    scancode: 0x25,
+                    extended: false,
+                },
+            ]
+        ),
+        "typing 'k' on RDP after Ctrl+K -> Esc must emit balanced KeyDown+KeyUp: {k_events:?}"
+    );
+
+    // Pressing and releasing `Key::Control` on RDP must emit balanced
+    // `[KeyDown(0x1D), KeyUp(0x1D)]`.
+    assert_modifier_round_trip(&h.ui, &provider, Key::Control, 0x1D, false, "left Ctrl");
+
+    // 2. Repeat after recording & cancelling a shortcut inside `CommandPalette`
+    //    (`ShortcutRecorderTarget::Palette`), verifying `Escape` never gets
+    //    left armed in `global_shortcut_latch`.
+    dispatch_ctrl_k(&h.ui);
+    assert!(h.ui.get_palette_open());
+    h.ui.invoke_start_palette_shortcut_recording(ShortcutId::SplitRight.index() as i32);
+    dispatch_key_pair(&h.ui, Key::Escape);
+    assert!(h.ui.get_palette_open());
+    dismiss_palette_with_escape(&h.ui);
+    pump_ticks(2);
+
+    let before_esc = provider.rdp_keyboard_events_for(1).len();
+    dispatch_key_pair(&h.ui, Key::Escape);
+    let esc_events = &provider.rdp_keyboard_events_for(1)[before_esc..];
+    assert!(
+        matches!(
+            esc_events,
+            [
+                RdpInputEvent::KeyDown {
+                    scancode: 0x01,
+                    extended: false,
+                },
+                RdpInputEvent::KeyUp {
+                    scancode: 0x01,
+                    extended: false,
+                },
+            ]
+        ),
+        "Escape on RDP after Palette recording cancel must emit balanced KeyDown+KeyUp: {esc_events:?}"
+    );
+}
+
+/// Audit Finding #2 regression:
+/// Consumed global chords dispatched via real `WindowEvent`s while an RDP
+/// session has focus (`Ctrl+9`, `Ctrl+Shift+Tab`, and `RDP-tab-1 -> Ctrl+Tab
+/// -> RDP-tab-2`) must release every modifier `KeyDown` sent to the RDP
+/// session before the chord is swallowed or switches tabs (zero stuck
+/// modifiers and zero leaked main keys).
+fn rdp_consumed_global_chords_release_held_modifiers() {
+    let (h, _repo, provider) = harness();
+
+    // Open two RDP tabs: session_id 1 (`RDP-tab-1`) and session_id 2 (`RDP-tab-2`).
+    for host in ["rdp-tab-1.example.invalid", "rdp-tab-2.example.invalid"] {
+        h.ui.invoke_quick_connect();
+        h.ui.set_qc_kind(1); // RDP
+        h.ui.set_qc_host(host.into());
+        h.ui.set_qc_username("synthetic-user".into());
+        h.ui.set_qc_secret("synthetic-password".into());
+        h.ui.invoke_qc_connect();
+        pump_ticks(1);
+    }
+    assert_eq!(provider.rdp_connect_count(), 2);
+
+    let rdp1_tab = 1i32;
+    let rdp2_tab = 2i32;
+    h.ui.invoke_select_tab(rdp1_tab);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), rdp1_tab);
+    focus_rdp_without_advancing_session_timer(&h.ui);
+
+    // 1. `Ctrl+9` on focused `RDP-tab-1` (out-of-range tab index, stays on RDP-tab-1):
+    //    must release held `Ctrl` (0x1D) and never forward `'9'` (0x0A).
+    let before_ctrl_9 = provider.rdp_keyboard_events_for(1).len();
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "9".into() });
+    h.ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: "9".into() });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    pump_ticks(1);
+    let ctrl_9_events = &provider.rdp_keyboard_events_for(1)[before_ctrl_9..];
+    assert_balanced_rdp_modifiers(ctrl_9_events, "Ctrl+9 on RDP-tab-1");
+    assert!(
+        !ctrl_9_events.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyDown { scancode: 0x0A, .. }
+                | RdpInputEvent::KeyUp { scancode: 0x0A, .. }
+        )),
+        "Ctrl+9 must never leak '9' (0x0A) to RDP: {ctrl_9_events:?}"
+    );
+
+    // 2. `Ctrl+Shift+Tab` on focused `RDP-tab-1` (switches away to tab 0):
+    //    every modifier KeyDown (`Ctrl` 0x1D + `Shift` 0x2A) sent to RDP-tab-1
+    //    must have a matching KeyUp, and `Tab` (0x0F) must never leak.
+    focus_rdp_without_advancing_session_timer(&h.ui);
+    let before_ctrl_shift_tab = provider.rdp_keyboard_events_for(1).len();
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Tab.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Tab.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    pump_ticks(2);
+    assert_eq!(
+        h.ui.get_active_tab(),
+        0,
+        "Ctrl+Shift+Tab from RDP-tab-1 must switch to tab 0"
+    );
+    let ctrl_shift_tab_events = &provider.rdp_keyboard_events_for(1)[before_ctrl_shift_tab..];
+    assert_balanced_rdp_modifiers(ctrl_shift_tab_events, "Ctrl+Shift+Tab on RDP-tab-1");
+    assert!(
+        !ctrl_shift_tab_events.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyDown { scancode: 0x0F, .. }
+                | RdpInputEvent::KeyUp { scancode: 0x0F, .. }
+        )),
+        "Ctrl+Shift+Tab must never leak Tab (0x0F) to RDP: {ctrl_shift_tab_events:?}"
+    );
+
+    // 3. `RDP-tab-1 -> Ctrl+Tab -> RDP-tab-2`:
+    //    `RDP-tab-1` must receive matching `KeyUp(0x1D)` for its `KeyDown(0x1D)`,
+    //    and `RDP-tab-2` must receive zero leaked events from the chord.
+    h.ui.invoke_select_tab(rdp1_tab);
+    pump_ticks(1);
+    assert_eq!(h.ui.get_active_tab(), rdp1_tab);
+    focus_rdp_without_advancing_session_timer(&h.ui);
+
+    let before_rdp1_switch = provider.rdp_keyboard_events_for(1).len();
+    let before_rdp2_switch = provider.rdp_keyboard_events_for(2).len();
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Tab.into(),
+    });
+    pump_ticks(2); // Active tab switches to RDP-tab-2 while Ctrl+Tab are still held.
+    let before_rdp2_post_switch_release = provider.rdp_keyboard_events_for(2).len();
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Tab.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    pump_ticks(1);
+
+    assert_eq!(
+        h.ui.get_active_tab(),
+        rdp2_tab,
+        "Ctrl+Tab from RDP-tab-1 must switch to RDP-tab-2"
+    );
+    let rdp1_switch_events = &provider.rdp_keyboard_events_for(1)[before_rdp1_switch..];
+    let rdp2_switch_events = &provider.rdp_keyboard_events_for(2)[before_rdp2_switch..];
+    let rdp2_post_switch_release =
+        &provider.rdp_keyboard_events_for(2)[before_rdp2_post_switch_release..];
+    assert_balanced_rdp_modifiers(rdp1_switch_events, "RDP-tab-1 -> Ctrl+Tab -> RDP-tab-2");
+    assert!(
+        !rdp1_switch_events.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyDown { scancode: 0x0F, .. }
+                | RdpInputEvent::KeyUp { scancode: 0x0F, .. }
+        )),
+        "Ctrl+Tab must never leak Tab (0x0F) to RDP-tab-1: {rdp1_switch_events:?}"
+    );
+    assert!(
+        !rdp2_switch_events.iter().any(|ev| matches!(
+            ev,
+            RdpInputEvent::KeyDown { .. } | RdpInputEvent::KeyUp { scancode: 0x0F, .. }
+        )),
+        "RDP-tab-2 must receive zero KeyDown or Tab events from Ctrl+Tab switch: {rdp2_switch_events:?}"
+    );
+    assert!(
+        rdp2_post_switch_release.is_empty(),
+        "releasing Tab/Control after switching to RDP-tab-2 must leak zero events to RDP-tab-2: {rdp2_post_switch_release:?}"
+    );
+}
+
+fn assert_balanced_rdp_modifiers(events: &[RdpInputEvent], context: &str) {
+    let mut held = std::collections::BTreeSet::new();
+    let mut saw_down = false;
+    for ev in events {
+        match *ev {
+            RdpInputEvent::KeyDown { scancode, extended } => {
+                saw_down = true;
+                held.insert((scancode, extended));
+            }
+            RdpInputEvent::KeyUp { scancode, extended } => {
+                held.remove(&(scancode, extended));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_down,
+        "{context}: expected at least one physical modifier KeyDown before chord completion: {events:?}"
+    );
+    assert!(
+        held.is_empty(),
+        "{context}: every modifier KeyDown must have a matching KeyUp, left stuck: {held:?} in {events:?}"
+    );
 }

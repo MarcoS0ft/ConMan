@@ -308,6 +308,26 @@ impl GlobalShortcutReleaseLatch {
         }
     }
 
+    /// Disarm any pending release-swallow entry for a `KeyPressed` that was
+    /// NOT consumed at the global capture layer (capture-pair invariant: if
+    /// `KeyPressed` propagates to a child surface, its matching `KeyReleased`
+    /// must also propagate to that surface rather than being swallowed).
+    pub(crate) fn disarm_unconsumed_press(&mut self, text: &str, special: i32, mods: i32) {
+        if special == 4 {
+            self.swallow_escape = false;
+            self.swallowed_scancodes.remove(&(0x01, false));
+        }
+        if input::is_modifier_special(special) {
+            let bit = input::modifier_bit_for_special(special);
+            self.swallowed_modifiers &= !bit;
+            self.tab_nav_modifier_mask &= !bit;
+            return;
+        }
+        if let Some(scancode) = input::rdp_scancode_for_event(text, special, mods) {
+            self.swallowed_scancodes.remove(&scancode);
+        }
+    }
+
     /// Returns `true` when `tab_nav_modifier_mask` is still actively held.
     #[must_use]
     pub(crate) const fn is_tab_nav_latched(&self) -> bool {
@@ -515,5 +535,16 @@ mod tests {
         latch.arm_chord("", 24, 0, false); // F10
         latch.on_fresh_key_pressed("a", 0, 0);
         assert!(!latch.on_key_released("", 24, 0));
+
+        // Capture-pair invariant: when an armed key/modifier press is NOT consumed
+        // (e.g. after Ctrl+K's releases were handled by CommandPalette outside
+        // global-shortcuts), disarming lets its matching KeyReleased propagate.
+        latch.arm_chord("k", 0, input::MOD_CTRL, false);
+        latch.on_fresh_key_pressed("k", 0, 0);
+        latch.disarm_unconsumed_press("k", 0, 0);
+        assert!(!latch.on_key_released("k", 0, 0));
+        latch.on_fresh_key_pressed("", 29, input::MOD_CTRL);
+        latch.disarm_unconsumed_press("", 29, input::MOD_CTRL);
+        assert!(!latch.on_key_released("", 29, 0));
     }
 }

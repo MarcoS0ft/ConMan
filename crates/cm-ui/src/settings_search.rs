@@ -245,14 +245,34 @@ pub fn compute_settings_filter_with_keymap(
 
     // Keyboard shortcuts: matches when any capability-available shortcut row
     // (including its live bound chord) or the fixed Ctrl+1-9 reference row matches.
-    let fixed_tabs_match = row_match(
+    let row_shortcut_fixed_tabs = row_match(
         true,
         "keyboard shortcuts keymap hotkeys global ctrl+1-9 ctrl 1-9 jump to connection n switch tab",
     );
-    let row_shortcuts = fixed_tabs_match
-        || ShortcutId::ALL.into_iter().any(|id| {
+    let row_shortcuts_app = ShortcutId::ALL
+        .into_iter()
+        .filter(|id| {
+            !matches!(
+                id.scope(),
+                ShortcutScope::Global | ShortcutScope::TabNavigation
+            )
+        })
+        .any(|id| {
             shortcut_row_matches_query(id, keymap, query, detach_available, broadcast_available)
         });
+    let row_shortcuts_global = row_shortcut_fixed_tabs
+        || ShortcutId::ALL
+            .into_iter()
+            .filter(|id| {
+                matches!(
+                    id.scope(),
+                    ShortcutScope::Global | ShortcutScope::TabNavigation
+                )
+            })
+            .any(|id| {
+                shortcut_row_matches_query(id, keymap, query, detach_available, broadcast_available)
+            });
+    let row_shortcuts = row_shortcuts_app || row_shortcuts_global;
 
     let sec_appearance = row_theme || row_accent || row_density;
     let sec_terminal = row_terminal_theme
@@ -332,6 +352,9 @@ pub fn compute_settings_filter_with_keymap(
         row_config_actions,
         row_about,
         row_shortcuts,
+        row_shortcuts_app,
+        row_shortcuts_global,
+        row_shortcut_fixed_tabs,
     }
 }
 
@@ -436,5 +459,34 @@ mod tests {
         assert!(agent_only_b.any_match);
         assert!(agent_only_b.row_agent_mode_scopes);
         assert!(!agent_only_b.row_shortcuts);
+    }
+
+    #[test]
+    fn shortcut_subheaders_and_fixed_tabs_filter_independently() {
+        let mut keymap = Keymap::default();
+        keymap
+            .bind(
+                ShortcutId::ZoomPane,
+                cm_core::KeyChord::new(cm_core::ModifierFlags::NONE, cm_core::KeyToken::F11),
+            )
+            .unwrap();
+
+        let f11 = compute_settings_filter_with_keymap("f11", true, false, true, true, &keymap);
+        assert!(f11.sec_shortcuts && f11.row_shortcuts);
+        assert!(f11.row_shortcuts_app);
+        assert!(!f11.row_shortcuts_global);
+        assert!(!f11.row_shortcut_fixed_tabs);
+
+        let split_right =
+            compute_settings_filter_with_keymap("split right", true, false, true, true, &keymap);
+        assert!(split_right.row_shortcuts_app);
+        assert!(!split_right.row_shortcuts_global);
+        assert!(!split_right.row_shortcut_fixed_tabs);
+
+        let fixed_tabs =
+            compute_settings_filter_with_keymap("ctrl+1-9", true, false, true, true, &keymap);
+        assert!(!fixed_tabs.row_shortcuts_app);
+        assert!(fixed_tabs.row_shortcuts_global);
+        assert!(fixed_tabs.row_shortcut_fixed_tabs);
     }
 }

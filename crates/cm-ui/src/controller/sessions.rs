@@ -313,6 +313,12 @@ fn dispatch_tab_navigation_shortcut(ui: &AppWindow, id: ShortcutId) -> bool {
     }
 }
 
+fn release_held_rdp_modifiers_if_needed(state: &Rc<RefCell<State>>, ui: &AppWindow) {
+    if state.borrow().rdp_modifiers_held {
+        ui.invoke_rdp_release_keys();
+    }
+}
+
 fn wire_global_shortcuts(ctx: &Ctx) {
     ctx.ui.on_global_shortcut_pressed({
         let state = ctx.state.clone();
@@ -326,86 +332,126 @@ fn wire_global_shortcuts(ctx: &Ctx) {
                 .borrow_mut()
                 .global_shortcut_latch
                 .on_fresh_key_pressed(text.as_str(), special, mods);
-            if close::guard_terminal_key(&state, &ui, special)
-                || ui.get_blocking_modal_open()
-                || ui.get_recording_shortcut()
-            {
-                return false;
-            }
 
-            let Some(chord) = input::event_to_key_chord(text.as_str(), special, mods) else {
-                return state.borrow().global_shortcut_latch.is_tab_nav_latched();
-            };
-
-            // Fixed indexed tab jumping (Ctrl+1..=9).
-            if let Some(digit_offset) = fixed_tab_index_digit(chord)
-                && !ui.get_editable_focus_active()
-            {
-                state.borrow_mut().global_shortcut_latch.arm_chord(
-                    text.as_str(),
-                    special,
-                    mods,
-                    true,
-                );
-                dispatch_tab_navigation_index(&ui, digit_offset);
-                return true;
-            }
-
-            let matched = state.borrow().keymap.lookup(chord);
-            if let Some(id) = matched {
-                match id {
-                    ShortcutId::CommandPalette => {
-                        ui.invoke_dismiss_tab_list();
-                        ui.invoke_dismiss_session_actions();
-                        state.borrow_mut().global_shortcut_latch.arm_chord(
-                            text.as_str(),
-                            special,
-                            mods,
-                            false,
-                        );
-                        ui.invoke_open_palette();
-                        return true;
-                    }
-                    ShortcutId::OpenSettings => {
-                        ui.invoke_dismiss_tab_list();
-                        ui.invoke_dismiss_session_actions();
-                        state.borrow_mut().global_shortcut_latch.arm_chord(
-                            text.as_str(),
-                            special,
-                            mods,
-                            false,
-                        );
-                        ui.invoke_toggle_settings_page();
-                        return true;
-                    }
-                    ShortcutId::NextTab | ShortcutId::PrevTab | ShortcutId::JumpToHome => {
-                        if ui.get_editable_focus_active() {
-                            return false;
-                        }
-                        state.borrow_mut().global_shortcut_latch.arm_chord(
-                            text.as_str(),
-                            special,
-                            mods,
-                            true,
-                        );
-                        return dispatch_tab_navigation_shortcut(&ui, id);
-                    }
-                    _ => {}
+            let consumed = (|| -> bool {
+                if close::guard_terminal_key(&state, &ui, special)
+                    || ui.get_blocking_modal_open()
+                    || ui.get_recording_shortcut()
+                {
+                    return false;
                 }
-            }
 
-            if state.borrow().global_shortcut_latch.is_tab_nav_latched() {
-                return true;
-            }
+                let Some(chord) = input::event_to_key_chord(text.as_str(), special, mods) else {
+                    if state.borrow().global_shortcut_latch.is_tab_nav_latched() {
+                        release_held_rdp_modifiers_if_needed(&state, &ui);
+                        return true;
+                    }
+                    return false;
+                };
 
-            if (ui.get_launchpad_open() || ui.get_settings_page_open())
-                && !ui.get_session_actions_open()
-                && !ui.get_tab_list_open()
-                && let Some(id) = matched
-            {
-                if ui.get_settings_page_open() {
+                // Fixed indexed tab jumping (Ctrl+1..=9).
+                if let Some(digit_offset) = fixed_tab_index_digit(chord)
+                    && !ui.get_editable_focus_active()
+                {
+                    release_held_rdp_modifiers_if_needed(&state, &ui);
+                    state.borrow_mut().global_shortcut_latch.arm_chord(
+                        text.as_str(),
+                        special,
+                        mods,
+                        true,
+                    );
+                    dispatch_tab_navigation_index(&ui, digit_offset);
+                    return true;
+                }
+
+                let matched = state.borrow().keymap.lookup(chord);
+                if let Some(id) = matched {
+                    match id {
+                        ShortcutId::CommandPalette => {
+                            release_held_rdp_modifiers_if_needed(&state, &ui);
+                            ui.invoke_dismiss_tab_list();
+                            ui.invoke_dismiss_session_actions();
+                            state.borrow_mut().global_shortcut_latch.arm_chord(
+                                text.as_str(),
+                                special,
+                                mods,
+                                false,
+                            );
+                            ui.invoke_open_palette();
+                            return true;
+                        }
+                        ShortcutId::OpenSettings => {
+                            release_held_rdp_modifiers_if_needed(&state, &ui);
+                            ui.invoke_dismiss_tab_list();
+                            ui.invoke_dismiss_session_actions();
+                            state.borrow_mut().global_shortcut_latch.arm_chord(
+                                text.as_str(),
+                                special,
+                                mods,
+                                false,
+                            );
+                            ui.invoke_toggle_settings_page();
+                            return true;
+                        }
+                        ShortcutId::NextTab | ShortcutId::PrevTab | ShortcutId::JumpToHome => {
+                            if ui.get_editable_focus_active() {
+                                return false;
+                            }
+                            release_held_rdp_modifiers_if_needed(&state, &ui);
+                            state.borrow_mut().global_shortcut_latch.arm_chord(
+                                text.as_str(),
+                                special,
+                                mods,
+                                true,
+                            );
+                            return dispatch_tab_navigation_shortcut(&ui, id);
+                        }
+                        _ => {}
+                    }
+                }
+
+                if state.borrow().global_shortcut_latch.is_tab_nav_latched() {
+                    release_held_rdp_modifiers_if_needed(&state, &ui);
+                    return true;
+                }
+
+                if (ui.get_launchpad_open() || ui.get_settings_page_open())
+                    && !ui.get_session_actions_open()
+                    && !ui.get_tab_list_open()
+                    && let Some(id) = matched
+                {
+                    if ui.get_settings_page_open() {
+                        return match id.scope() {
+                            ShortcutScope::ShellAndSession => {
+                                release_held_rdp_modifiers_if_needed(&state, &ui);
+                                state.borrow_mut().global_shortcut_latch.arm_chord(
+                                    text.as_str(),
+                                    special,
+                                    mods,
+                                    false,
+                                );
+                                dispatch_shortcut(&state, &tab_model, &ui, id)
+                            }
+                            ShortcutScope::Session => {
+                                release_held_rdp_modifiers_if_needed(&state, &ui);
+                                state.borrow_mut().global_shortcut_latch.arm_chord(
+                                    text.as_str(),
+                                    special,
+                                    mods,
+                                    false,
+                                );
+                                true
+                            }
+                            ShortcutScope::PaneSpatial | ShortcutScope::TerminalOnly => false,
+                            ShortcutScope::Global | ShortcutScope::TabNavigation => false,
+                        };
+                    }
+                    // Home / Launchpad: dispatch ShellAndSession and consume
+                    // Session chords as safe no-ops, letting PaneSpatial and
+                    // TerminalOnly pass through to Launchpad inputs.
                     return match id.scope() {
-                        ShortcutScope::ShellAndSession => {
+                        ShortcutScope::ShellAndSession | ShortcutScope::Session => {
+                            release_held_rdp_modifiers_if_needed(&state, &ui);
                             state.borrow_mut().global_shortcut_latch.arm_chord(
                                 text.as_str(),
                                 special,
@@ -414,40 +460,23 @@ fn wire_global_shortcuts(ctx: &Ctx) {
                             );
                             dispatch_shortcut(&state, &tab_model, &ui, id)
                         }
-                        ShortcutScope::Session => {
-                            state.borrow_mut().global_shortcut_latch.arm_chord(
-                                text.as_str(),
-                                special,
-                                mods,
-                                false,
-                            );
-                            true
-                        }
-                        ShortcutScope::PaneSpatial | ShortcutScope::TerminalOnly => false,
-                        ShortcutScope::Global | ShortcutScope::TabNavigation => false,
+                        ShortcutScope::PaneSpatial
+                        | ShortcutScope::TerminalOnly
+                        | ShortcutScope::Global
+                        | ShortcutScope::TabNavigation => false,
                     };
                 }
-                // Home / Launchpad: dispatch ShellAndSession and consume
-                // Session chords as safe no-ops, letting PaneSpatial and
-                // TerminalOnly pass through to Launchpad inputs.
-                return match id.scope() {
-                    ShortcutScope::ShellAndSession | ShortcutScope::Session => {
-                        state.borrow_mut().global_shortcut_latch.arm_chord(
-                            text.as_str(),
-                            special,
-                            mods,
-                            false,
-                        );
-                        dispatch_shortcut(&state, &tab_model, &ui, id)
-                    }
-                    ShortcutScope::PaneSpatial
-                    | ShortcutScope::TerminalOnly
-                    | ShortcutScope::Global
-                    | ShortcutScope::TabNavigation => false,
-                };
-            }
 
-            false
+                false
+            })();
+
+            if !consumed {
+                state
+                    .borrow_mut()
+                    .global_shortcut_latch
+                    .disarm_unconsumed_press(text.as_str(), special, mods);
+            }
+            consumed
         }
     });
 
@@ -476,6 +505,7 @@ fn wire_global_shortcuts(ctx: &Ctx) {
             };
             match state.borrow().keymap.lookup(chord) {
                 Some(ShortcutId::CommandPalette) => {
+                    release_held_rdp_modifiers_if_needed(&state, &ui);
                     ui.invoke_dismiss_tab_list();
                     ui.invoke_dismiss_session_actions();
                     state.borrow_mut().global_shortcut_latch.arm_chord(
@@ -488,6 +518,7 @@ fn wire_global_shortcuts(ctx: &Ctx) {
                     true
                 }
                 Some(ShortcutId::OpenSettings) => {
+                    release_held_rdp_modifiers_if_needed(&state, &ui);
                     ui.invoke_dismiss_tab_list();
                     ui.invoke_dismiss_session_actions();
                     state.borrow_mut().global_shortcut_latch.arm_chord(
