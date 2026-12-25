@@ -264,6 +264,11 @@ pub(super) fn set_theme_mode(store: &dyn AppConfigStore, ui: &AppWindow, mode: T
     persist(store, SettingKey::Theme, mode.as_str());
 }
 
+pub(super) fn set_density(store: &dyn AppConfigStore, ui: &AppWindow, density: Density) {
+    ui.set_density(density_index(density));
+    persist(store, SettingKey::Density, density.as_str());
+}
+
 pub(super) fn set_terminal_theme(
     store: &dyn AppConfigStore,
     state: &Rc<RefCell<State>>,
@@ -274,6 +279,97 @@ pub(super) fn set_terminal_theme(
     persist(store, SettingKey::TerminalTheme, theme.as_str());
     state.borrow_mut().terminal_theme = theme;
     sessions::apply_terminal_theme_to_all(state, ui);
+}
+
+pub(super) fn set_font_size(
+    store: &dyn AppConfigStore,
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    value: i32,
+) {
+    let clamped = value.clamp(cm_core::MIN_FONT_SIZE, cm_core::MAX_FONT_SIZE);
+    ui.set_settings_font_size(clamped);
+    persist(store, SettingKey::FontSize, &clamped.to_string());
+    {
+        let mut st = state.borrow_mut();
+        st.font_size_px = clamped as f32;
+        let scale = st.scale;
+        for tab in &mut st.tabs {
+            for pane in tab.panes_iter_mut() {
+                pane.renderer.set_scale(clamped as f32, scale);
+            }
+        }
+    }
+    tabs::apply_settled_resize(state, ui);
+}
+
+pub(super) fn set_always_show_scrollbar(store: &dyn AppConfigStore, ui: &AppWindow, value: bool) {
+    ui.set_settings_always_show_scrollbar(value);
+    persist(
+        store,
+        SettingKey::AlwaysShowScrollbar,
+        if value { "true" } else { "false" },
+    );
+}
+
+pub(super) fn set_plain_copy_paste(
+    store: &dyn AppConfigStore,
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    value: bool,
+) {
+    ui.set_settings_plain_copy_paste(value);
+    state.borrow_mut().plain_copy_paste_shortcuts = value;
+    persist(
+        store,
+        SettingKey::PlainCopyPasteShortcuts,
+        if value { "true" } else { "false" },
+    );
+}
+
+pub(super) fn set_copy_on_select(
+    store: &dyn AppConfigStore,
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    value: bool,
+) {
+    ui.set_settings_copy_on_select(value);
+    state.borrow_mut().copy_on_select = value;
+    persist(
+        store,
+        SettingKey::CopyOnSelect,
+        if value { "true" } else { "false" },
+    );
+}
+
+pub(super) fn set_confirm_close_active_tab(
+    store: &dyn AppConfigStore,
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    value: bool,
+) {
+    ui.set_settings_confirm_close_active_tab(value);
+    state.borrow_mut().confirm_close_active_tab = value;
+    persist(
+        store,
+        SettingKey::ConfirmCloseActiveTab,
+        if value { "true" } else { "false" },
+    );
+}
+
+pub(super) fn set_confirm_quit_active_connections(
+    store: &dyn AppConfigStore,
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    value: bool,
+) {
+    ui.set_settings_confirm_quit_active_connections(value);
+    state.borrow_mut().confirm_quit_active_connections = value;
+    persist(
+        store,
+        SettingKey::ConfirmQuitActiveConnections,
+        if value { "true" } else { "false" },
+    );
 }
 
 fn wire_theme_changed(ctx: &Ctx) {
@@ -378,19 +474,12 @@ fn wire_settings_font_size_changed(ctx: &Ctx) {
         let state = ctx.state.clone();
         let weak = ctx.ui.as_weak();
         move |value| {
-            persist(store.as_ref(), SettingKey::FontSize, &value.to_string());
-            {
-                let mut state = state.borrow_mut();
-                state.font_size_px = value as f32;
-                let scale = state.scale;
-                for tab in &mut state.tabs {
-                    for pane in tab.panes_iter_mut() {
-                        pane.renderer.set_scale(value as f32, scale);
-                    }
-                }
-            }
             if let Some(ui) = weak.upgrade() {
-                tabs::apply_settled_resize(&state, &ui);
+                set_font_size(store.as_ref(), &state, &ui, value);
+            } else {
+                let clamped = value.clamp(cm_core::MIN_FONT_SIZE, cm_core::MAX_FONT_SIZE);
+                persist(store.as_ref(), SettingKey::FontSize, &clamped.to_string());
+                state.borrow_mut().font_size_px = clamped as f32;
             }
         }
     });

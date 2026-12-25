@@ -6,24 +6,31 @@
 // be consumed by the browser `application_ui` palette as Part A/B land.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use cm_core::{
-    Connection, ConnectionId, ConnectionSettings, Group, GroupId, MAX_LAYOUT_DEPTH,
-    MAX_LAYOUT_PANES, NamedLayout, PaneTreeSnapshot, TerminalTheme, ThemeMode,
+    Connection, ConnectionId, ConnectionSettings, Density, Group, GroupId, MAX_FONT_SIZE,
+    MAX_LAYOUT_DEPTH, MAX_LAYOUT_PANES, MIN_FONT_SIZE, NamedLayout, PaneTreeSnapshot,
+    TerminalTheme, ThemeMode,
     pane::{MAX_PANES, PaneLayout},
 };
-use slint::SharedString;
+use slint::{Model, SharedString, VecModel};
 
-use crate::PaletteAction;
 use crate::settings_search::SettingsSection;
 use crate::shortcuts::{ShortcutId, shortcut_keys};
 use crate::tree::conn_host_kind;
+use crate::{AppWindow, PaletteAction};
 
 pub(crate) const DEFAULT_PALETTE_PLACEHOLDER: &str = "Type a host, action, or setting\u{2026}";
 pub(crate) const SAVED_CONNECTIONS_PALETTE_PLACEHOLDER: &str = "Open saved connection\u{2026}";
 pub(crate) const SPLIT_PALETTE_PLACEHOLDER: &str = "Open in split\u{2026}";
 pub(crate) const MOVE_PANE_PALETTE_PLACEHOLDER: &str = "Move pane to tab\u{2026}";
+pub(crate) const BROWSER_MIN_FONT_SIZE: i32 = 8;
+pub(crate) const PALETTE_CONTROL_TOGGLE: i32 = 1;
+pub(crate) const PALETTE_CONTROL_CYCLE: i32 = 2;
+pub(crate) const PALETTE_CONTROL_STEPPER: i32 = 3;
 const MAX_GROUP_PATH_DEPTH: usize = 64;
 
 /// Classification of the currently focused live session, used to show
@@ -97,6 +104,189 @@ pub(crate) enum PaletteCommand {
     ReleaseModifiers,
 }
 
+/// Inline live setting control surfaced directly in `Ctrl+K` without closing
+/// the palette on interaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaletteInlineControl {
+    AlwaysShowScrollbar,
+    PlainCopyPasteShortcuts,
+    CopyOnSelect,
+    ConfirmCloseActiveTab,
+    ConfirmQuitActiveConnections,
+    AutoCheckUpdates,
+    UiTheme,
+    TerminalTheme,
+    Density,
+    FontSize,
+}
+
+/// Live snapshot of user-configurable preferences displayed as inline controls
+/// in the command palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PaletteSettingsSnapshot {
+    pub(crate) theme_mode: ThemeMode,
+    pub(crate) terminal_theme: TerminalTheme,
+    pub(crate) density: Density,
+    pub(crate) font_size: i32,
+    pub(crate) min_font_size: i32,
+    pub(crate) max_font_size: i32,
+    pub(crate) always_show_scrollbar: bool,
+    pub(crate) plain_copy_paste: bool,
+    pub(crate) copy_on_select: bool,
+    pub(crate) confirm_close_active_tab: bool,
+    pub(crate) confirm_quit_active_connections: bool,
+    pub(crate) auto_check_updates: bool,
+}
+
+impl Default for PaletteSettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::System,
+            terminal_theme: TerminalTheme::Dark,
+            density: Density::Compact,
+            font_size: 14,
+            min_font_size: MIN_FONT_SIZE,
+            max_font_size: MAX_FONT_SIZE,
+            always_show_scrollbar: true,
+            plain_copy_paste: true,
+            copy_on_select: false,
+            confirm_close_active_tab: true,
+            confirm_quit_active_connections: true,
+            auto_check_updates: true,
+        }
+    }
+}
+
+#[must_use]
+pub(crate) fn snapshot_palette_settings(
+    ui: &AppWindow,
+    min_font_size: i32,
+) -> PaletteSettingsSnapshot {
+    PaletteSettingsSnapshot {
+        theme_mode: match ui.get_theme_mode() {
+            0 => ThemeMode::Dark,
+            1 => ThemeMode::Light,
+            _ => ThemeMode::System,
+        },
+        terminal_theme: if ui.get_settings_terminal_theme() == 1 {
+            TerminalTheme::Light
+        } else {
+            TerminalTheme::Dark
+        },
+        density: if ui.get_density() == 1 {
+            Density::Cosy
+        } else {
+            Density::Compact
+        },
+        font_size: ui
+            .get_settings_font_size()
+            .clamp(min_font_size, MAX_FONT_SIZE),
+        min_font_size,
+        max_font_size: MAX_FONT_SIZE,
+        always_show_scrollbar: ui.get_settings_always_show_scrollbar(),
+        plain_copy_paste: ui.get_settings_plain_copy_paste(),
+        copy_on_select: ui.get_settings_copy_on_select(),
+        confirm_close_active_tab: ui.get_settings_confirm_close_active_tab(),
+        confirm_quit_active_connections: ui.get_settings_confirm_quit_active_connections(),
+        auto_check_updates: ui.get_settings_auto_check_updates(),
+    }
+}
+
+#[must_use]
+pub(crate) fn step_theme_mode(current: ThemeMode, delta: i32) -> ThemeMode {
+    const ORDER: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System];
+    let idx = ORDER.iter().position(|&m| m == current).unwrap_or(0);
+    let next = if delta < 0 {
+        (idx + ORDER.len() - 1) % ORDER.len()
+    } else if delta > 0 {
+        (idx + 1) % ORDER.len()
+    } else {
+        idx
+    };
+    ORDER[next]
+}
+
+#[must_use]
+pub(crate) fn step_terminal_theme(current: TerminalTheme, delta: i32) -> TerminalTheme {
+    if delta == 0 {
+        return current;
+    }
+    match current {
+        TerminalTheme::Dark => TerminalTheme::Light,
+        TerminalTheme::Light => TerminalTheme::Dark,
+    }
+}
+
+#[must_use]
+pub(crate) fn step_density(current: Density, delta: i32) -> Density {
+    if delta == 0 {
+        return current;
+    }
+    match current {
+        Density::Compact => Density::Cosy,
+        Density::Cosy => Density::Compact,
+    }
+}
+
+#[must_use]
+pub(crate) fn step_font_size(current: i32, delta: i32, min: i32, max: i32) -> i32 {
+    current.saturating_add(delta.signum()).clamp(min, max)
+}
+
+fn theme_mode_label(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::Dark => "Dark",
+        ThemeMode::Light => "Light",
+        ThemeMode::System => "System",
+    }
+}
+
+fn terminal_theme_label(theme: TerminalTheme) -> &'static str {
+    match theme {
+        TerminalTheme::Dark => "Dark",
+        TerminalTheme::Light => "Light",
+    }
+}
+
+fn density_label(density: Density) -> &'static str {
+    match density {
+        Density::Compact => "Compact",
+        Density::Cosy => "Cosy",
+    }
+}
+
+/// Update `pal_model` and `pal_payloads`, updating rows in place whenever the
+/// filtered payload sequence is unchanged (e.g. live toggle/stepper edits) so
+/// Slint preserves scroll position and avoids repeater teardown.
+pub(crate) fn sync_palette_entries(
+    pal_model: &Rc<VecModel<PaletteAction>>,
+    pal_payloads: &Rc<RefCell<Vec<PalettePayload>>>,
+    filtered: Vec<(PaletteAction, PalettePayload)>,
+) {
+    let same_structure = {
+        let prev = pal_payloads.borrow();
+        prev.len() == filtered.len()
+            && pal_model.row_count() == filtered.len()
+            && prev.iter().zip(filtered.iter()).all(|(a, (_, b))| a == b)
+    };
+    if same_structure {
+        for (idx, (action, _)) in filtered.into_iter().enumerate() {
+            if pal_model.row_data(idx).as_ref() != Some(&action) {
+                pal_model.set_row_data(idx, action);
+            }
+        }
+        return;
+    }
+    let mut actions = Vec::with_capacity(filtered.len());
+    let mut payloads = Vec::with_capacity(filtered.len());
+    for (action, payload) in filtered {
+        actions.push(action);
+        payloads.push(payload);
+    }
+    pal_model.set_vec(actions);
+    *pal_payloads.borrow_mut() = payloads;
+}
+
 /// Typed Rust-side dispatch payload stored parallel to the filtered
 /// `VecModel<PaletteAction>`, eliminating fragile label-string matching and
 /// disambiguating tabs, saved connections, or detached sessions that share a
@@ -107,6 +297,7 @@ pub(crate) enum PalettePayload {
     OpenSettingsSection(SettingsSection),
     ApplyTheme(ThemeMode),
     ApplyTerminalTheme(TerminalTheme),
+    InlineControl(PaletteInlineControl),
     ConnectSaved(ConnectionId),
     ConnectInSplitSaved(ConnectionId),
     SelectTab(usize),
@@ -234,6 +425,7 @@ pub(crate) struct PaletteActiveTabContext {
     pub(crate) agent_mode_available: bool,
     pub(crate) settings_page_open: bool,
     pub(crate) capabilities: PaletteCapabilities,
+    pub(crate) settings: PaletteSettingsSnapshot,
 }
 
 impl PaletteActiveTabContext {
@@ -295,7 +487,9 @@ struct PaletteCandidate {
 
 pub(crate) fn initial_palette_entries() -> (Vec<PaletteAction>, Vec<PalettePayload>) {
     let caps = PaletteCapabilities::default();
+    let settings = PaletteSettingsSnapshot::default();
     let mut candidates = initial_palette_candidates(caps);
+    candidates.extend(inline_settings_palette_candidates(caps, settings));
     candidates.extend(settings_palette_candidates(
         caps.native_settings_available,
         false,
@@ -305,6 +499,172 @@ pub(crate) fn initial_palette_entries() -> (Vec<PaletteAction>, Vec<PalettePaylo
         .into_iter()
         .map(|candidate| (candidate.action, candidate.payload))
         .unzip()
+}
+
+fn inline_settings_palette_candidates(
+    caps: PaletteCapabilities,
+    settings: PaletteSettingsSnapshot,
+) -> Vec<PaletteCandidate> {
+    if !caps.workspace_writable {
+        return Vec::new();
+    }
+
+    let toggle = |first_in_group: bool,
+                  label: &'static str,
+                  checked: bool,
+                  control: PaletteInlineControl,
+                  keywords: &'static [&'static str]| PaletteCandidate {
+        action: PaletteAction {
+            category: SharedString::from("QUICK SETTINGS"),
+            first_in_group,
+            label: SharedString::from(label),
+            glyph: SharedString::from("\u{F0493}"), // md-cog
+            control_kind: PALETTE_CONTROL_TOGGLE,
+            toggle_checked: checked,
+            ..PaletteAction::default()
+        },
+        payload: PalettePayload::InlineControl(control),
+        keywords,
+        extra_search: Vec::new(),
+    };
+
+    let cycle = |first_in_group: bool,
+                 label: &'static str,
+                 value: &str,
+                 control: PaletteInlineControl,
+                 keywords: &'static [&'static str]| PaletteCandidate {
+        action: PaletteAction {
+            category: SharedString::from("QUICK SETTINGS"),
+            first_in_group,
+            label: SharedString::from(label),
+            glyph: SharedString::from("\u{F0493}"), // md-cog
+            control_kind: PALETTE_CONTROL_CYCLE,
+            control_value: SharedString::from(value),
+            can_decrement: true,
+            can_increment: true,
+            ..PaletteAction::default()
+        },
+        payload: PalettePayload::InlineControl(control),
+        keywords,
+        extra_search: Vec::new(),
+    };
+
+    let font_value = format!("{} pt", settings.font_size);
+    let mut out = vec![
+        cycle(
+            true,
+            "UI theme",
+            theme_mode_label(settings.theme_mode),
+            PaletteInlineControl::UiTheme,
+            &[
+                "appearance",
+                "dark",
+                "light",
+                "system",
+                "mode",
+                "color scheme",
+            ],
+        ),
+        cycle(
+            false,
+            "Terminal theme",
+            terminal_theme_label(settings.terminal_theme),
+            PaletteInlineControl::TerminalTheme,
+            &[
+                "terminal",
+                "color scheme",
+                "console",
+                "dark",
+                "light",
+                "background",
+            ],
+        ),
+        cycle(
+            false,
+            "Density",
+            density_label(settings.density),
+            PaletteInlineControl::Density,
+            &[
+                "appearance",
+                "compact",
+                "cosy",
+                "comfortable",
+                "padding",
+                "spacing",
+            ],
+        ),
+        PaletteCandidate {
+            action: PaletteAction {
+                category: SharedString::from("QUICK SETTINGS"),
+                first_in_group: false,
+                label: SharedString::from("Font size"),
+                glyph: SharedString::from("\u{F0493}"), // md-cog
+                control_kind: PALETTE_CONTROL_STEPPER,
+                control_value: SharedString::from(font_value.as_str()),
+                can_decrement: settings.font_size > settings.min_font_size,
+                can_increment: settings.font_size < settings.max_font_size,
+                ..PaletteAction::default()
+            },
+            payload: PalettePayload::InlineControl(PaletteInlineControl::FontSize),
+            keywords: &["terminal", "text", "zoom", "pt", "size", "monospace"],
+            extra_search: Vec::new(),
+        },
+        toggle(
+            false,
+            "Always show scrollbar",
+            settings.always_show_scrollbar,
+            PaletteInlineControl::AlwaysShowScrollbar,
+            &["terminal", "scroll", "bar", "fade", "hide"],
+        ),
+        toggle(
+            false,
+            "Ctrl+C / Ctrl+V copy & paste",
+            settings.plain_copy_paste,
+            PaletteInlineControl::PlainCopyPasteShortcuts,
+            &[
+                "terminal",
+                "clipboard",
+                "shortcuts",
+                "aliases",
+                "plain",
+                "copy",
+                "paste",
+            ],
+        ),
+        toggle(
+            false,
+            "Copy on select",
+            settings.copy_on_select,
+            PaletteInlineControl::CopyOnSelect,
+            &["terminal", "clipboard", "selection", "auto", "copy"],
+        ),
+        toggle(
+            false,
+            "Confirm closing active tab",
+            settings.confirm_close_active_tab,
+            PaletteInlineControl::ConfirmCloseActiveTab,
+            &["confirmations", "close", "session", "prompt", "warning"],
+        ),
+    ];
+
+    if caps.native_settings_available {
+        out.push(toggle(
+            false,
+            "Confirm quitting with active connections",
+            settings.confirm_quit_active_connections,
+            PaletteInlineControl::ConfirmQuitActiveConnections,
+            &["confirmations", "quit", "exit", "prompt", "warning"],
+        ));
+        out.push(toggle(
+            false,
+            "Auto-check for updates",
+            settings.auto_check_updates,
+            PaletteInlineControl::AutoCheckUpdates,
+            &["updates", "automatic", "check", "version", "upgrade"],
+        ));
+    }
+
+    out
 }
 
 fn initial_palette_candidates(caps: PaletteCapabilities) -> Vec<PaletteCandidate> {
@@ -326,6 +686,7 @@ fn initial_palette_candidates(caps: PaletteCapabilities) -> Vec<PaletteCandidate
             glyph: SharedString::from(glyph),
             status: SharedString::from(""),
             selected: false,
+            ..PaletteAction::default()
         },
         payload: PalettePayload::Command(cmd),
         keywords,
@@ -574,6 +935,7 @@ fn settings_palette_candidates(
             glyph: SharedString::from("\u{F0493}"), // md-cog
             status: SharedString::from(""),
             selected: false,
+            ..PaletteAction::default()
         },
         payload,
         keywords,
@@ -954,6 +1316,7 @@ pub(crate) fn filter_saved_connections_entries(
                 glyph: SharedString::from(conn.glyph),
                 status: SharedString::from(""),
                 selected: false,
+                ..PaletteAction::default()
             },
             payload: PalettePayload::ConnectSaved(conn.id),
             keywords: &[],
@@ -984,6 +1347,7 @@ pub(crate) fn filter_split_picker_entries(
                 glyph: SharedString::from("\u{EA60}"), // cod-add
                 status: SharedString::from(""),
                 selected: false,
+                ..PaletteAction::default()
             },
             payload: PalettePayload::SplitWithLocal(layout),
             keywords: &["shell", "terminal", "local"],
@@ -1002,6 +1366,7 @@ pub(crate) fn filter_split_picker_entries(
                 glyph: SharedString::from(conn.glyph),
                 status: SharedString::from(""),
                 selected: false,
+                ..PaletteAction::default()
             },
             payload: PalettePayload::SplitWithSaved {
                 conn_id: conn.id,
@@ -1052,6 +1417,7 @@ pub(crate) fn filter_move_pane_picker_entries(
                     glyph: SharedString::from(glyph),
                     status: SharedString::from(""),
                     selected: false,
+                    ..PaletteAction::default()
                 },
                 payload: PalettePayload::MovePaneToTab {
                     src_tab_id,
@@ -1090,6 +1456,7 @@ pub(crate) fn filter_palette_entries_for(
                 glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
                 status: SharedString::from(""),
                 selected: false,
+                ..PaletteAction::default()
             },
             payload: PalettePayload::Command(PaletteCommand::SplitPane),
             keywords: &["auto", "smart", "axis", "split pane"],
@@ -1106,6 +1473,10 @@ pub(crate) fn filter_palette_entries_for(
             all.push(candidate);
         }
     }
+    all.extend(inline_settings_palette_candidates(
+        active_ctx.capabilities,
+        active_ctx.settings,
+    ));
     all.extend(settings_palette_candidates(
         active_ctx.capabilities.native_settings_available,
         active_ctx.agent_mode_available,
@@ -1131,6 +1502,7 @@ pub(crate) fn filter_palette_entries_for(
                 glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
                 status: SharedString::from(""),
                 selected: false,
+                ..PaletteAction::default()
             },
             payload: PalettePayload::Command(PaletteCommand::ToggleZoomPane),
             keywords: &["zoom", "restore", "maximize", "unzoom", "focus"],
@@ -1147,6 +1519,7 @@ pub(crate) fn filter_palette_entries_for(
                 glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
                 status: SharedString::from(""),
                 selected: false,
+                ..PaletteAction::default()
             },
             payload: PalettePayload::Command(PaletteCommand::EqualizePanes),
             keywords: &["balance", "reset", "divider", "even", "size"],
@@ -1185,6 +1558,7 @@ pub(crate) fn filter_palette_entries_for(
                     glyph: SharedString::from("\u{EBCB}"), // cod-arrow_swap
                     status: SharedString::from(""),
                     selected: false,
+                    ..PaletteAction::default()
                 },
                 payload: PalettePayload::Command(cmd),
                 keywords: &["exchange", "reorder", "swap"],
@@ -1204,6 +1578,7 @@ pub(crate) fn filter_palette_entries_for(
                 glyph: SharedString::from("\u{EBCB}"), // cod-arrow_swap
                 status: SharedString::from(""),
                 selected: false,
+                ..PaletteAction::default()
             },
             payload: PalettePayload::Command(PaletteCommand::MovePaneToNewTab),
             keywords: &["separate", "extract", "split", "tab"],
@@ -1223,6 +1598,7 @@ pub(crate) fn filter_palette_entries_for(
                     glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
                     status: SharedString::from(""),
                     selected: false,
+                    ..PaletteAction::default()
                 },
                 payload: PalettePayload::Command(PaletteCommand::SaveLayoutAs),
                 keywords: &["layout", "save", "workspace", "preset"],
@@ -1247,6 +1623,7 @@ pub(crate) fn filter_palette_entries_for(
                     glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
                     status: SharedString::from(""),
                     selected: false,
+                    ..PaletteAction::default()
                 },
                 payload: PalettePayload::OpenLayout(layout.name.clone()),
                 keywords: &["layout", "open", "restore", "workspace"],
@@ -1263,6 +1640,7 @@ pub(crate) fn filter_palette_entries_for(
                     glyph: SharedString::from("\u{F03EB}"), // md-pencil
                     status: SharedString::from(""),
                     selected: false,
+                    ..PaletteAction::default()
                 },
                 payload: PalettePayload::RenameLayout(layout.name.clone()),
                 keywords: &["layout", "manage", "rename", "edit"],
@@ -1279,6 +1657,7 @@ pub(crate) fn filter_palette_entries_for(
                     glyph: SharedString::from("\u{EA81}"), // cod-trash
                     status: SharedString::from(""),
                     selected: false,
+                    ..PaletteAction::default()
                 },
                 payload: PalettePayload::DeleteLayout(layout.name.clone()),
                 keywords: &["layout", "manage", "delete", "remove"],
@@ -1307,6 +1686,7 @@ pub(crate) fn filter_palette_entries_for(
                 glyph: SharedString::from(conn.glyph),
                 status: SharedString::from(""),
                 selected: false,
+                ..PaletteAction::default()
             },
             payload: PalettePayload::ConnectSaved(conn.id),
             keywords: &[],
@@ -1332,6 +1712,7 @@ pub(crate) fn filter_palette_entries_for(
                     glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
                     status: SharedString::from(""),
                     selected: false,
+                    ..PaletteAction::default()
                 },
                 payload: PalettePayload::ConnectInSplitSaved(conn.id),
                 keywords: &["split", "pane"],
@@ -1353,6 +1734,7 @@ pub(crate) fn filter_palette_entries_for(
                 glyph: SharedString::from("\u{EBCB}"), // cod-arrow_swap
                 status: SharedString::from(""),
                 selected: false,
+                ..PaletteAction::default()
             },
             payload: PalettePayload::SelectTab(tab.tab_idx),
             keywords: &[],
@@ -1380,6 +1762,7 @@ pub(crate) fn filter_palette_entries_for(
                     glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
                     status: SharedString::from(""),
                     selected: false,
+                    ..PaletteAction::default()
                 },
                 payload: PalettePayload::JoinTab(tab.tab_id),
                 keywords: &["join", "split", "merge", "move"],
@@ -1402,6 +1785,7 @@ pub(crate) fn filter_palette_entries_for(
                 glyph: SharedString::from("\u{EB3A}"), // cod-remote
                 status: SharedString::from(""),
                 selected: false,
+                ..PaletteAction::default()
             },
             payload: PalettePayload::ReattachDetached(i),
             keywords: &[],
@@ -1420,6 +1804,7 @@ pub(crate) fn filter_palette_entries_for(
                     glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
                     status: SharedString::from(""),
                     selected: false,
+                    ..PaletteAction::default()
                 },
                 payload: PalettePayload::ReattachInSplit(i),
                 keywords: &["split", "pane"],
@@ -1451,6 +1836,7 @@ fn session_palette_candidates(
             glyph: SharedString::from("\u{EB6A}"),
             status: SharedString::from(""),
             selected: false,
+            ..PaletteAction::default()
         },
         payload: PalettePayload::Command(cmd),
         keywords: &[],

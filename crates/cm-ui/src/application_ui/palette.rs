@@ -9,11 +9,13 @@ use cm_core::pane::{FocusDir, MAX_PANES, PaneLayout, Side};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::palette::{
-    DEFAULT_PALETTE_PLACEHOLDER, FocusedSessionKind, MOVE_PANE_PALETTE_PLACEHOLDER,
-    PaletteActiveTabContext, PaletteCapabilities, PaletteCommand, PaletteMode, PalettePayload,
-    PaletteTabEntry, SAVED_CONNECTIONS_PALETTE_PLACEHOLDER, SPLIT_PALETTE_PLACEHOLDER,
-    SavedConnectionEntry, filter_move_pane_picker_entries, filter_palette_entries_for,
-    filter_saved_connections_entries, filter_split_picker_entries, ordered_palette_connections,
+    BROWSER_MIN_FONT_SIZE, DEFAULT_PALETTE_PLACEHOLDER, FocusedSessionKind,
+    MOVE_PANE_PALETTE_PLACEHOLDER, PaletteActiveTabContext, PaletteCapabilities, PaletteCommand,
+    PaletteInlineControl, PaletteMode, PalettePayload, PaletteTabEntry,
+    SAVED_CONNECTIONS_PALETTE_PLACEHOLDER, SPLIT_PALETTE_PLACEHOLDER, SavedConnectionEntry,
+    filter_move_pane_picker_entries, filter_palette_entries_for, filter_saved_connections_entries,
+    filter_split_picker_entries, ordered_palette_connections, snapshot_palette_settings,
+    step_density, step_font_size, step_terminal_theme, step_theme_mode, sync_palette_entries,
 };
 use crate::pane_split::SplitPickerReason;
 use crate::{AppWindow, PaletteAction};
@@ -29,6 +31,7 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
     wire_palette_closed(ui, shared);
     wire_palette_edited(ui, shared);
     wire_palette_activated(ui, shared);
+    wire_palette_stepped(ui, shared);
 }
 
 fn collect_saved_connections(state: &UiState) -> Vec<SavedConnectionEntry> {
@@ -69,6 +72,7 @@ fn collect_active_tab_context(ui: &AppWindow, state: &UiState) -> PaletteActiveT
             session_copy_all_available: ui.get_session_copy_all_available(),
             session_terminal_paste_available: ui.get_session_terminal_paste_available(),
         },
+        settings: snapshot_palette_settings(ui, BROWSER_MIN_FONT_SIZE),
     }
 }
 
@@ -77,14 +81,25 @@ fn apply_palette_entries(
     pal_payloads: &Rc<RefCell<Vec<PalettePayload>>>,
     filtered: Vec<(PaletteAction, PalettePayload)>,
 ) {
-    let mut actions = Vec::with_capacity(filtered.len());
-    let mut payloads = Vec::with_capacity(filtered.len());
-    for (action, payload) in filtered {
-        actions.push(action);
-        payloads.push(payload);
+    sync_palette_entries(pal_model, pal_payloads, filtered);
+}
+
+pub(super) fn refresh_open_normal_palette(ui: &AppWindow, shared: &SharedUiState) {
+    if !ui.get_palette_open() {
+        return;
     }
-    pal_model.set_vec(actions);
-    *pal_payloads.borrow_mut() = payloads;
+    if shared.borrow().palette_mode != PaletteMode::Normal {
+        return;
+    }
+    let query = ui.get_palette_query();
+    let selected = ui.get_palette_selected();
+    rebuild_normal_palette(ui, shared, query.as_str());
+    let count = shared.borrow().palette_model.row_count() as i32;
+    if count > 0 {
+        ui.set_palette_selected(selected.clamp(0, count - 1));
+    } else {
+        ui.set_palette_selected(0);
+    }
 }
 
 fn rebuild_normal_palette(ui: &AppWindow, shared: &SharedUiState, query: &str) {
@@ -419,6 +434,97 @@ fn wire_palette_activated(ui: &AppWindow, shared: &SharedUiState) {
     });
 }
 
+fn wire_palette_stepped(ui: &AppWindow, shared: &SharedUiState) {
+    let weak = ui.as_weak();
+    let shared = shared.clone();
+    ui.on_palette_stepped(move |idx, delta| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(idx) = usize::try_from(idx) else {
+            return;
+        };
+        let payload = {
+            let payloads = shared.borrow().palette_payloads.clone();
+            let borrowed = payloads.borrow();
+            borrowed.get(idx).cloned()
+        };
+        let Some(PalettePayload::InlineControl(control)) = payload else {
+            return;
+        };
+        if apply_inline_control(&ui, &shared, control, delta) {
+            refresh_open_normal_palette(&ui, &shared);
+        }
+    });
+}
+
+fn apply_inline_control(
+    ui: &AppWindow,
+    shared: &SharedUiState,
+    control: PaletteInlineControl,
+    delta: i32,
+) -> bool {
+    if !ui.get_workspace_writable() {
+        return false;
+    }
+    let snap = snapshot_palette_settings(ui, BROWSER_MIN_FONT_SIZE);
+    match control {
+        PaletteInlineControl::AlwaysShowScrollbar => {
+            super::preferences::apply_always_show_scrollbar(
+                ui,
+                shared,
+                !snap.always_show_scrollbar,
+            );
+            true
+        }
+        PaletteInlineControl::PlainCopyPasteShortcuts => {
+            super::preferences::apply_plain_copy_paste(ui, shared, !snap.plain_copy_paste);
+            true
+        }
+        PaletteInlineControl::CopyOnSelect => {
+            super::preferences::apply_copy_on_select(ui, shared, !snap.copy_on_select);
+            true
+        }
+        PaletteInlineControl::ConfirmCloseActiveTab => {
+            super::preferences::apply_confirm_close_active_tab(
+                ui,
+                shared,
+                !snap.confirm_close_active_tab,
+            );
+            true
+        }
+        // Native-only controls are never surfaced in browser and never mutate state.
+        PaletteInlineControl::ConfirmQuitActiveConnections
+        | PaletteInlineControl::AutoCheckUpdates => false,
+        PaletteInlineControl::UiTheme => {
+            let next = step_theme_mode(snap.theme_mode, delta);
+            super::preferences::apply_theme_mode(ui, shared, next);
+            true
+        }
+        PaletteInlineControl::TerminalTheme => {
+            let next = step_terminal_theme(snap.terminal_theme, delta);
+            super::preferences::apply_terminal_theme(ui, shared, next);
+            true
+        }
+        PaletteInlineControl::Density => {
+            let next = step_density(snap.density, delta);
+            super::preferences::apply_density(ui, shared, next);
+            true
+        }
+        PaletteInlineControl::FontSize => {
+            let next = step_font_size(
+                snap.font_size,
+                delta,
+                snap.min_font_size,
+                snap.max_font_size,
+            );
+            if next == snap.font_size {
+                return false;
+            }
+            super::preferences::apply_font_size(ui, shared, next);
+            true
+        }
+    }
+}
+
 fn dispatch_palette_payload(ui: &AppWindow, shared: &SharedUiState, payload: PalettePayload) {
     match payload {
         PalettePayload::Command(PaletteCommand::QuickConnect) => {
@@ -483,6 +589,9 @@ fn dispatch_palette_payload(ui: &AppWindow, shared: &SharedUiState, payload: Pal
             if !ui.get_settings_page_open() && !ui.get_launchpad_open() {
                 super::sessions::defer_focus_active_session(ui);
             }
+        }
+        PalettePayload::InlineControl(control) => {
+            apply_inline_control(ui, shared, control, 1);
         }
         PalettePayload::Command(PaletteCommand::ExportConnections) => {
             if ui.get_workspace_export_supported() {
@@ -1168,6 +1277,243 @@ mod tests {
         ui.set_launchpad_open(false);
         ui.invoke_new_tab();
         assert!(ui.get_launchpad_open());
+        assert!(app.0.borrow_mut().take_command().is_none());
+    }
+
+    #[test]
+    fn browser_palette_inline_live_controls_step_clamp_gate_native_and_block_readonly() {
+        let (app, ui, mut controller) = setup_bootstrapped_browser();
+        assert!(ui.get_workspace_writable());
+        assert!(!ui.get_native_settings_available());
+
+        ui.invoke_open_palette();
+        assert!(ui.get_palette_open());
+
+        let labels = |ui: &AppWindow| -> Vec<String> {
+            (0..ui.get_palette_actions().row_count())
+                .filter_map(|i| ui.get_palette_actions().row_data(i))
+                .map(|r| r.label.to_string())
+                .collect()
+        };
+
+        // Native-only toggles are absent in browser; browser-supported live controls are present.
+        let all_labels = labels(&ui);
+        for forbidden in [
+            "Confirm quitting with active connections",
+            "Auto-check for updates",
+        ] {
+            assert!(
+                !all_labels.iter().any(|l| l == forbidden),
+                "native-only toggle must stay hidden in browser: {forbidden}"
+            );
+        }
+        for required in [
+            "UI theme",
+            "Terminal theme",
+            "Density",
+            "Font size",
+            "Always show scrollbar",
+            "Ctrl+C / Ctrl+V copy & paste",
+            "Copy on select",
+            "Confirm closing active tab",
+        ] {
+            assert!(
+                all_labels.iter().any(|l| l == required),
+                "expected browser inline control {required:?}"
+            );
+        }
+
+        // Direct dispatch of native-only controls is a no-op in browser.
+        assert!(!apply_inline_control(
+            &ui,
+            &controller.state,
+            PaletteInlineControl::ConfirmQuitActiveConnections,
+            1,
+        ));
+        assert!(!apply_inline_control(
+            &ui,
+            &controller.state,
+            PaletteInlineControl::AutoCheckUpdates,
+            1,
+        ));
+        assert!(app.0.borrow_mut().take_command().is_none());
+
+        // Toggle Always show scrollbar live without closing palette; queues SetPreferences.
+        ui.invoke_palette_edited("scrollbar".into());
+        let sb_row = ui.get_palette_actions().row_data(0).unwrap();
+        assert_eq!(sb_row.label.as_str(), "Always show scrollbar");
+        assert!(!sb_row.toggle_checked);
+        ui.invoke_palette_stepped(0, 1);
+        assert!(
+            ui.get_palette_open(),
+            "inline toggle must keep palette open"
+        );
+        assert!(ui.get_settings_always_show_scrollbar());
+        assert!(ui.get_palette_actions().row_data(0).unwrap().toggle_checked);
+        let (req_id, cmd) = app.0.borrow_mut().take_command().expect("set prefs");
+        let saved_prefs = match cmd {
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::SetPreferences { value },
+                ..
+            } => {
+                assert!(value.always_show_scrollbar);
+                value
+            }
+            other => panic!("expected SetPreferences, got {other:?}"),
+        };
+        app.0
+            .borrow_mut()
+            .enqueue_completion(
+                req_id,
+                Ok(AppResult::MutationOutcome(
+                    cm_core::application::MutationOutcome::Committed {
+                        revision: WorkspaceRevision(2),
+                        result: cm_core::application::MutationResult::Preferences(saved_prefs),
+                    },
+                )),
+            )
+            .unwrap();
+        controller.poll();
+
+        // Step Density and Font size live without closing; verify browser min clamp (8 pt).
+        ui.invoke_palette_edited("density".into());
+        assert_eq!(
+            ui.get_palette_actions()
+                .row_data(0)
+                .unwrap()
+                .control_value
+                .as_str(),
+            "Compact"
+        );
+        ui.invoke_palette_stepped(0, 1);
+        assert!(ui.get_palette_open());
+        assert_eq!(ui.get_density(), 1);
+        assert_eq!(
+            ui.get_palette_actions()
+                .row_data(0)
+                .unwrap()
+                .control_value
+                .as_str(),
+            "Cosy"
+        );
+        let (req_id, cmd) = app.0.borrow_mut().take_command().expect("density prefs");
+        let saved_prefs = match cmd {
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::SetPreferences { value },
+                ..
+            } => {
+                assert_eq!(value.density, Density::Cosy);
+                value
+            }
+            other => panic!("expected SetPreferences, got {other:?}"),
+        };
+        app.0
+            .borrow_mut()
+            .enqueue_completion(
+                req_id,
+                Ok(AppResult::MutationOutcome(
+                    cm_core::application::MutationOutcome::Committed {
+                        revision: WorkspaceRevision(3),
+                        result: cm_core::application::MutationResult::Preferences(saved_prefs),
+                    },
+                )),
+            )
+            .unwrap();
+        controller.poll();
+
+        ui.set_settings_font_size(BROWSER_MIN_FONT_SIZE);
+        ui.invoke_palette_edited("font".into());
+        let font_row = ui.get_palette_actions().row_data(0).unwrap();
+        assert_eq!(font_row.label.as_str(), "Font size");
+        assert_eq!(font_row.control_value.as_str(), "8 pt");
+        assert!(!font_row.can_decrement);
+        assert!(font_row.can_increment);
+        // Stepping down at browser min (8) is a no-op emitting no command.
+        ui.invoke_palette_stepped(0, -1);
+        assert_eq!(ui.get_settings_font_size(), BROWSER_MIN_FONT_SIZE);
+        assert!(app.0.borrow_mut().take_command().is_none());
+        // Stepping up increments to 9 pt and submits SetPreferences.
+        ui.invoke_palette_stepped(0, 1);
+        assert!(ui.get_palette_open());
+        assert_eq!(ui.get_settings_font_size(), 9);
+        assert_eq!(
+            ui.get_palette_actions()
+                .row_data(0)
+                .unwrap()
+                .control_value
+                .as_str(),
+            "9 pt"
+        );
+        let (req_id, cmd) = app.0.borrow_mut().take_command().expect("font prefs");
+        let saved_prefs = match cmd {
+            AppCommand::Mutate {
+                operation: WorkspaceMutation::SetPreferences { value },
+                ..
+            } => {
+                assert_eq!(value.font_size, 9);
+                value
+            }
+            other => panic!("expected SetPreferences, got {other:?}"),
+        };
+        app.0
+            .borrow_mut()
+            .enqueue_completion(
+                req_id,
+                Ok(AppResult::MutationOutcome(
+                    cm_core::application::MutationOutcome::Committed {
+                        revision: WorkspaceRevision(4),
+                        result: cm_core::application::MutationResult::Preferences(saved_prefs),
+                    },
+                )),
+            )
+            .unwrap();
+        controller.poll();
+
+        // Transition to read-only: inline controls are hidden and direct stepping is blocked.
+        app.0
+            .borrow_mut()
+            .enqueue_notification(cm_core::application::AppNotification::ControlChanged {
+                control: ApplicationControl::ReadOnlyOtherApplication,
+            })
+            .unwrap();
+        controller.poll();
+        assert!(!ui.get_workspace_writable());
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        ui.invoke_open_palette();
+        let ro_labels = labels(&ui);
+        for hidden in [
+            "UI theme",
+            "Terminal theme",
+            "Density",
+            "Font size",
+            "Always show scrollbar",
+            "Ctrl+C / Ctrl+V copy & paste",
+            "Copy on select",
+            "Confirm closing active tab",
+        ] {
+            assert!(
+                !ro_labels.iter().any(|l| l == hidden),
+                "read-only browser palette must hide inline control {hidden:?}"
+            );
+        }
+        let font_before = ui.get_settings_font_size();
+        let sb_before = ui.get_settings_always_show_scrollbar();
+        assert!(!apply_inline_control(
+            &ui,
+            &controller.state,
+            PaletteInlineControl::FontSize,
+            1,
+        ));
+        assert!(!apply_inline_control(
+            &ui,
+            &controller.state,
+            PaletteInlineControl::AlwaysShowScrollbar,
+            1,
+        ));
+        assert_eq!(ui.get_settings_font_size(), font_before);
+        assert_eq!(ui.get_settings_always_show_scrollbar(), sb_before);
+        assert!(controller.state.borrow().desired_preferences.is_none());
         assert!(app.0.borrow_mut().take_command().is_none());
     }
 }

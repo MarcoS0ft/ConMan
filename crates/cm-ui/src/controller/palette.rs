@@ -11,10 +11,12 @@ use slint::{ComponentHandle, Model, SharedString, VecModel};
 use crate::palette::connection_group_path;
 pub(super) use crate::palette::{
     DEFAULT_PALETTE_PLACEHOLDER, MOVE_PANE_PALETTE_PLACEHOLDER, PaletteActiveTabContext,
-    PaletteCommand, PaletteMode, PalettePayload, PaletteTabEntry,
-    SAVED_CONNECTIONS_PALETTE_PLACEHOLDER, SPLIT_PALETTE_PLACEHOLDER, SavedConnectionEntry,
-    filter_move_pane_picker_entries, filter_palette_entries_for, filter_saved_connections_entries,
-    filter_split_picker_entries, initial_palette_entries, ordered_palette_connections,
+    PaletteCapabilities, PaletteCommand, PaletteInlineControl, PaletteMode, PalettePayload,
+    PaletteTabEntry, SAVED_CONNECTIONS_PALETTE_PLACEHOLDER, SPLIT_PALETTE_PLACEHOLDER,
+    SavedConnectionEntry, filter_move_pane_picker_entries, filter_palette_entries_for,
+    filter_saved_connections_entries, filter_split_picker_entries, initial_palette_entries,
+    ordered_palette_connections, snapshot_palette_settings, step_density, step_font_size,
+    step_terminal_theme, step_theme_mode, sync_palette_entries,
 };
 use crate::tree::cred_name_idx;
 use crate::{AppWindow, PaletteAction, TabItem};
@@ -29,6 +31,7 @@ pub(super) fn wire_palette(ctx: &Ctx) {
     wire_palette_closed(ctx);
     wire_palette_edited(ctx);
     wire_palette_activated(ctx);
+    wire_palette_stepped(ctx);
 }
 
 fn collect_palette_tabs(st: &State, tab_model: &Rc<VecModel<TabItem>>) -> Vec<PaletteTabEntry> {
@@ -55,6 +58,12 @@ fn collect_active_tab_context(st: &State, ui: &AppWindow) -> PaletteActiveTabCon
     let settings_page_open = ui.get_settings_page_open();
     let agent_mode_available = ui.get_agent_mode_available();
     let layouts_available = ui.get_layouts_available();
+    let capabilities = PaletteCapabilities {
+        workspace_writable: ui.get_workspace_writable(),
+        native_settings_available: ui.get_native_settings_available(),
+        ..PaletteCapabilities::default()
+    };
+    let settings = snapshot_palette_settings(ui, cm_core::MIN_FONT_SIZE);
     match st.tabs.get(st.active) {
         Some(tab) => PaletteActiveTabContext {
             active_tab: Some(st.active),
@@ -66,12 +75,15 @@ fn collect_active_tab_context(st: &State, ui: &AppWindow) -> PaletteActiveTabCon
             layouts_available,
             agent_mode_available,
             settings_page_open,
-            ..PaletteActiveTabContext::default()
+            capabilities,
+            settings,
         },
         None => PaletteActiveTabContext {
             layouts_available,
             agent_mode_available,
             settings_page_open,
+            capabilities,
+            settings,
             ..PaletteActiveTabContext::default()
         },
     }
@@ -480,20 +492,171 @@ fn wire_palette_activated(ctx: &Ctx) {
     });
 }
 
+fn wire_palette_stepped(ctx: &Ctx) {
+    ctx.ui.on_palette_stepped({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let pal_model = ctx.palette_model.clone();
+        let pal_payloads = ctx.palette_payloads.clone();
+        let config_store = ctx.config_store.clone();
+        let weak = ctx.ui.as_weak();
+        move |idx, delta| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Ok(idx) = usize::try_from(idx) else {
+                return;
+            };
+            let payload = pal_payloads.borrow().get(idx).cloned();
+            let Some(PalettePayload::InlineControl(control)) = payload else {
+                return;
+            };
+            if apply_inline_control(config_store.as_ref(), &state, &ui, control, delta) {
+                refresh_open_normal_palette(&state, &tab_model, &pal_model, &pal_payloads, &ui);
+            }
+        }
+    });
+}
+
+fn refresh_open_normal_palette(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    pal_model: &Rc<VecModel<PaletteAction>>,
+    pal_payloads: &Rc<RefCell<Vec<PalettePayload>>>,
+    ui: &AppWindow,
+) {
+    if !ui.get_palette_open() {
+        return;
+    }
+    let query = ui.get_palette_query();
+    let selected = ui.get_palette_selected();
+    let (labels, saved, saved_layouts, focused, tabs, active_ctx) = {
+        let st = state.borrow();
+        if st.palette_mode != PaletteMode::Normal {
+            return;
+        }
+        let labels: Vec<String> = st.detached.iter().map(|d| d.label.clone()).collect();
+        let saved = ordered_palette_connections(st.conn_tree.groups(), st.conn_tree.connections());
+        let saved_layouts = if ui.get_layouts_available() {
+            layouts::list_named_layouts_for_palette(&st)
+        } else {
+            Vec::new()
+        };
+        let focused = if ui.get_settings_page_open() {
+            sessions::FocusedSessionKind::None
+        } else {
+            sessions::focused_session_kind(&st)
+        };
+        let tabs = collect_palette_tabs(&st, tab_model);
+        let active_ctx = collect_active_tab_context(&st, ui);
+        (labels, saved, saved_layouts, focused, tabs, active_ctx)
+    };
+    rebuild_palette_model_for(
+        pal_model,
+        pal_payloads,
+        &query,
+        &labels,
+        &tabs,
+        &saved,
+        &saved_layouts,
+        focused,
+        active_ctx,
+    );
+    let count = pal_model.row_count() as i32;
+    if count > 0 {
+        ui.set_palette_selected(selected.clamp(0, count - 1));
+    } else {
+        ui.set_palette_selected(0);
+    }
+}
+
+fn apply_inline_control(
+    config_store: &dyn AppConfigStore,
+    state: &Rc<RefCell<State>>,
+    ui: &AppWindow,
+    control: PaletteInlineControl,
+    delta: i32,
+) -> bool {
+    if !ui.get_workspace_writable() {
+        return false;
+    }
+    let snap = snapshot_palette_settings(ui, cm_core::MIN_FONT_SIZE);
+    match control {
+        PaletteInlineControl::AlwaysShowScrollbar => {
+            settings_ctl::set_always_show_scrollbar(config_store, ui, !snap.always_show_scrollbar);
+            true
+        }
+        PaletteInlineControl::PlainCopyPasteShortcuts => {
+            settings_ctl::set_plain_copy_paste(config_store, state, ui, !snap.plain_copy_paste);
+            true
+        }
+        PaletteInlineControl::CopyOnSelect => {
+            settings_ctl::set_copy_on_select(config_store, state, ui, !snap.copy_on_select);
+            true
+        }
+        PaletteInlineControl::ConfirmCloseActiveTab => {
+            settings_ctl::set_confirm_close_active_tab(
+                config_store,
+                state,
+                ui,
+                !snap.confirm_close_active_tab,
+            );
+            true
+        }
+        PaletteInlineControl::ConfirmQuitActiveConnections => {
+            if !ui.get_native_settings_available() {
+                return false;
+            }
+            settings_ctl::set_confirm_quit_active_connections(
+                config_store,
+                state,
+                ui,
+                !snap.confirm_quit_active_connections,
+            );
+            true
+        }
+        PaletteInlineControl::AutoCheckUpdates => {
+            if !ui.get_native_settings_available() {
+                return false;
+            }
+            updates::set_auto_check_updates(config_store, state, ui, !snap.auto_check_updates);
+            true
+        }
+        PaletteInlineControl::UiTheme => {
+            let next = step_theme_mode(snap.theme_mode, delta);
+            settings_ctl::set_theme_mode(config_store, ui, next);
+            true
+        }
+        PaletteInlineControl::TerminalTheme => {
+            let next = step_terminal_theme(snap.terminal_theme, delta);
+            settings_ctl::set_terminal_theme(config_store, state, ui, next);
+            true
+        }
+        PaletteInlineControl::Density => {
+            let next = step_density(snap.density, delta);
+            settings_ctl::set_density(config_store, ui, next);
+            true
+        }
+        PaletteInlineControl::FontSize => {
+            let next = step_font_size(
+                snap.font_size,
+                delta,
+                snap.min_font_size,
+                snap.max_font_size,
+            );
+            if next == snap.font_size {
+                return false;
+            }
+            settings_ctl::set_font_size(config_store, state, ui, next);
+            true
+        }
+    }
+}
+
 fn apply_palette_entries(
     pal_model: &Rc<VecModel<PaletteAction>>,
     pal_payloads: &Rc<RefCell<Vec<PalettePayload>>>,
     filtered: Vec<(PaletteAction, PalettePayload)>,
 ) {
-    let mut payloads = Vec::with_capacity(filtered.len());
-    while pal_model.row_count() > 0 {
-        pal_model.remove(0);
-    }
-    for (action, payload) in filtered {
-        pal_model.push(action);
-        payloads.push(payload);
-    }
-    *pal_payloads.borrow_mut() = payloads;
+    sync_palette_entries(pal_model, pal_payloads, filtered);
 }
 
 #[cfg(test)]
@@ -717,6 +880,9 @@ pub(super) fn dispatch_palette_action(
             if !ui.get_settings_page_open() {
                 tabs::defer_focus_active_session(ui);
             }
+        }
+        PalettePayload::InlineControl(control) => {
+            apply_inline_control(config_store, state, ui, control, 1);
         }
         // ── DATA ──────────────────────────────────────────────────────────────
         // native save/open dialogs (`rfd`) wired to `cm_storage::json_io`.

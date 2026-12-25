@@ -839,3 +839,143 @@ fn layouts_home_and_dialogs_are_labeled_with_zero_allowlist_entries() {
         );
     }
 }
+
+#[test]
+fn command_palette_inline_controls_are_labeled_with_zero_allowlist_entries() {
+    use slint::{ComponentHandle, ModelRc, VecModel};
+    use std::rc::Rc;
+
+    i_slint_backend_testing::init_no_event_loop();
+
+    let app = cm_ui::AppWindow::new().expect("AppWindow::new() failed");
+    app.show().expect("AppWindow::show() failed");
+    app.set_palette_actions(ModelRc::from(Rc::new(VecModel::from(vec![
+        cm_ui::PaletteAction {
+            category: "QUICK SETTINGS".into(),
+            first_in_group: true,
+            label: "UI theme".into(),
+            glyph: "\u{F0493}".into(),
+            control_kind: 2,
+            control_value: "Dark".into(),
+            can_decrement: true,
+            can_increment: true,
+            ..Default::default()
+        },
+        cm_ui::PaletteAction {
+            category: "QUICK SETTINGS".into(),
+            first_in_group: false,
+            label: "Font size".into(),
+            glyph: "\u{F0493}".into(),
+            control_kind: 3,
+            control_value: "14 pt".into(),
+            can_decrement: true,
+            can_increment: true,
+            ..Default::default()
+        },
+        cm_ui::PaletteAction {
+            category: "QUICK SETTINGS".into(),
+            first_in_group: false,
+            label: "Always show scrollbar".into(),
+            glyph: "\u{F0493}".into(),
+            control_kind: 1,
+            toggle_checked: true,
+            ..Default::default()
+        },
+    ]))));
+    app.set_palette_open(true);
+
+    let must_label = roles_requiring_label();
+    let shared_interactive = known_shared_interactive_types();
+    let allowlist = allowlisted_ids();
+    assert!(
+        allowlist.is_empty(),
+        "CommandPalette inline controls must add zero a11y allowlist entries"
+    );
+
+    for (w, h, label) in [
+        (1280.0_f32, 760.0_f32, "palette-inline-1280x760"),
+        (520.0, 400.0, "palette-inline-520x400"),
+    ] {
+        app.window().set_size(slint::LogicalSize::new(w, h));
+        let _ = app.root_element().size();
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+
+        let mut violations: Vec<String> = Vec::new();
+        let mut saw_switch = false;
+        let mut saw_dec_btn = false;
+        let mut saw_inc_btn = false;
+
+        app.root_element().visit_descendants(|elem: ElementHandle| {
+            let id = elem.id().map(|s| s.to_string());
+            let id_str = id.as_deref().unwrap_or("<no id>");
+            if allowlist.contains(id_str) {
+                return ControlFlow::<()>::Continue(());
+            }
+
+            if id_str == "CommandPalette::palette-toggle-pill"
+                && elem.accessible_role() == Some(AccessibleRole::Switch)
+                && elem.accessible_label().as_deref() == Some("Always show scrollbar")
+            {
+                saw_switch = true;
+            }
+            if id_str == "CommandPalette::palette-step-dec"
+                && elem.accessible_role() == Some(AccessibleRole::Button)
+                && elem.accessible_label().as_deref() == Some("Decrease Font size")
+            {
+                saw_dec_btn = true;
+            }
+            if id_str == "CommandPalette::palette-step-inc"
+                && elem.accessible_role() == Some(AccessibleRole::Button)
+                && elem.accessible_label().as_deref() == Some("Increase Font size")
+            {
+                saw_inc_btn = true;
+            }
+
+            if let Some(role) = elem.accessible_role()
+                && must_label.contains(&role)
+            {
+                let label_empty = elem.accessible_label().is_none_or(|l| l.is_empty());
+                if label_empty {
+                    violations.push(format!(
+                        "[{label}] unlabeled element: id={id_str} role={role:?} type={:?}",
+                        elem.type_name().map(|t| t.to_string())
+                    ));
+                }
+            }
+
+            let type_name = elem.type_name().map(|t| t.to_string());
+            let inherits_shared = type_name
+                .as_deref()
+                .is_some_and(|t| shared_interactive.contains(t))
+                || elem
+                    .bases()
+                    .is_some_and(|mut bases| bases.any(|b| shared_interactive.contains(b.as_str())));
+            if inherits_shared && elem.accessible_role().is_none() {
+                violations.push(format!(
+                    "[{label}] shared interactive component with no accessible-role: id={id_str} type={type_name:?}"
+                ));
+            }
+
+            ControlFlow::Continue(())
+        });
+
+        assert!(
+            saw_switch,
+            "[{label}] must expose labeled Switch for Always show scrollbar"
+        );
+        assert!(
+            saw_dec_btn,
+            "[{label}] must expose labeled Decrease Font size button"
+        );
+        assert!(
+            saw_inc_btn,
+            "[{label}] must expose labeled Increase Font size button"
+        );
+        assert!(
+            violations.is_empty(),
+            "CommandPalette inline controls a11y audit found {} violation(s) in {label}:\n{}",
+            violations.len(),
+            violations.join("\n")
+        );
+    }
+}
