@@ -56,7 +56,7 @@ fn build_ghostty_vt() {
     let install_prefix = out_dir.join("ghostty-install");
     let cache_root = parse_cache_root(env::var_os("LIBGHOSTTY_VT_SYS_CACHE_ROOT"));
     let cache_dirs = zig_cache_dirs(&out_dir, cache_root.as_deref());
-    let optimize = zig_optimize_mode();
+    let optimize = zig_optimize_mode(&target);
 
     let mut build = Command::new("zig");
     build
@@ -292,13 +292,31 @@ fn emit_include_metadata(include_paths: &[PathBuf]) {
 
 /// Decide which Zig `OptimizeMode` to pass to `zig build`.
 ///
-/// `LIBGHOSTTY_VT_SYS_OPTIMIZE` overrides this unconditionally (`Debug`,
-/// `ReleaseSafe`, `ReleaseFast`, `ReleaseSmall`). Defaults to `Debug` when
-/// `DEBUG=true`, `ReleaseSmall` for `OPT_LEVEL=s|z`, and `ReleaseFast`
-/// otherwise.
-fn zig_optimize_mode() -> &'static str {
-    if let Ok(override_mode) = env::var("LIBGHOSTTY_VT_SYS_OPTIMIZE") {
-        return match override_mode.as_str() {
+/// `LIBGHOSTTY_VT_SYS_OPTIMIZE` overrides this (`Debug`, `ReleaseSafe`,
+/// `ReleaseFast`, `ReleaseSmall`), except on `aarch64-pc-windows-msvc` where
+/// Zig 0.17.1 requires `ReleaseSmall` (see `zig_optimize_mode_for_target`).
+/// Defaults to `Debug` when `DEBUG=true`, `ReleaseSmall` for `OPT_LEVEL=s|z`,
+/// and `ReleaseFast` otherwise.
+fn zig_optimize_mode(target: &str) -> &'static str {
+    let override_mode = env::var("LIBGHOSTTY_VT_SYS_OPTIMIZE").ok();
+    let debug = env::var("DEBUG").ok();
+    let opt_level = env::var("OPT_LEVEL").ok();
+    zig_optimize_mode_for_target(
+        target,
+        override_mode.as_deref(),
+        debug.as_deref(),
+        opt_level.as_deref(),
+    )
+}
+
+fn zig_optimize_mode_for_target(
+    target: &str,
+    override_mode: Option<&str>,
+    debug: Option<&str>,
+    opt_level: Option<&str>,
+) -> &'static str {
+    let mode = if let Some(override_mode) = override_mode {
+        match override_mode {
             "Debug" => "Debug",
             "ReleaseSafe" => "ReleaseSafe",
             "ReleaseFast" => "ReleaseFast",
@@ -306,17 +324,31 @@ fn zig_optimize_mode() -> &'static str {
             other => panic!(
                 "LIBGHOSTTY_VT_SYS_OPTIMIZE must be one of Debug, ReleaseSafe, ReleaseFast, ReleaseSmall (got '{other}')"
             ),
-        };
+        }
+    } else if debug == Some("true") {
+        "Debug"
+    } else {
+        match opt_level {
+            Some("s") | Some("z") => "ReleaseSmall",
+            _ => "ReleaseFast",
+        }
+    };
+
+    // Zig 0.17.1 fails to compile static libs (`highway`, `ghostty-vt-static`)
+    // for `aarch64-windows-msvc` whenever `std.options.allow_stack_tracing` is
+    // true, because `lib/std/debug/SelfInfo/Windows.zig:668` casts `*anyopaque`
+    // (align 1) to an AArch64 function pointer (align 4) without `@alignCast`.
+    // `Debug`, `ReleaseSafe`, and `ReleaseFast` all keep `strip_debug_info = false`
+    // (`allow_stack_tracing = true`), so any safety check (`highway`) or explicit
+    // `@panic` (`ghostty-vt-static`) hits that error. Only `ReleaseSmall` sets
+    // `strip_debug_info = true` (`allow_stack_tracing = false`), avoiding the bug
+    // without modifying `.cargo/config.toml` (frozen by `stamp.py` to
+    // `LIBGHOSTTY_VT_SYS_OPTIMIZE = "ReleaseSafe"`).
+    if target == "aarch64-pc-windows-msvc" && mode != "ReleaseSmall" {
+        return "ReleaseSmall";
     }
 
-    if env::var("DEBUG").as_deref() == Ok("true") {
-        return "Debug";
-    }
-
-    match env::var("OPT_LEVEL").as_deref() {
-        Ok("s") | Ok("z") => "ReleaseSmall",
-        _ => "ReleaseFast",
-    }
+    mode
 }
 
 /// ConMan patch: default Zig `-Dcpu` model for portable release builds.
@@ -564,6 +596,80 @@ mod tests {
             Some("baseline")
         );
         assert_eq!(default_zig_cpu_model("riscv64gc-unknown-linux-gnu"), None);
+    }
+
+    #[test]
+    fn zig_optimize_mode_uses_release_small_on_aarch64_windows_msvc() {
+        // Workaround for Zig 0.17.1 lib/std/debug/SelfInfo/Windows.zig:668.
+        for override_mode in [
+            None,
+            Some("Debug"),
+            Some("ReleaseSafe"),
+            Some("ReleaseFast"),
+            Some("ReleaseSmall"),
+        ] {
+            assert_eq!(
+                zig_optimize_mode_for_target(
+                    "aarch64-pc-windows-msvc",
+                    override_mode,
+                    Some("true"),
+                    Some("3")
+                ),
+                "ReleaseSmall"
+            );
+        }
+
+        // Other targets preserve the configured optimize mode unchanged.
+        assert_eq!(
+            zig_optimize_mode_for_target("x86_64-pc-windows-msvc", Some("ReleaseSafe"), None, None),
+            "ReleaseSafe"
+        );
+        assert_eq!(
+            zig_optimize_mode_for_target(
+                "x86_64-unknown-linux-gnu",
+                Some("ReleaseSafe"),
+                None,
+                None
+            ),
+            "ReleaseSafe"
+        );
+        assert_eq!(
+            zig_optimize_mode_for_target(
+                "aarch64-pc-windows-gnullvm",
+                Some("ReleaseSafe"),
+                None,
+                None
+            ),
+            "ReleaseSafe"
+        );
+        assert_eq!(
+            zig_optimize_mode_for_target("aarch64-apple-darwin", None, Some("true"), None),
+            "Debug"
+        );
+        assert_eq!(
+            zig_optimize_mode_for_target(
+                "x86_64-unknown-linux-gnu",
+                None,
+                Some("false"),
+                Some("3")
+            ),
+            "ReleaseFast"
+        );
+        assert_eq!(
+            zig_optimize_mode_for_target(
+                "x86_64-unknown-linux-gnu",
+                None,
+                Some("false"),
+                Some("z")
+            ),
+            "ReleaseSmall"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "LIBGHOSTTY_VT_SYS_OPTIMIZE must be one of")]
+    fn zig_optimize_mode_rejects_invalid_override_even_on_aarch64_windows_msvc() {
+        let _ = zig_optimize_mode_for_target("aarch64-pc-windows-msvc", Some("Fast"), None, None);
     }
 
     #[test]

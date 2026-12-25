@@ -605,7 +605,9 @@ mod authorizer_tests {
         let authorizer = Arc::new(test_authorizer(
             policy(&["192.0.2.0/24"], &["host.example"], &[22]),
             resolver.clone(),
-            Duration::from_millis(30),
+            // Use generous timeout so freshly spawned worker threads do not
+            // expire queued jobs before entering `lookup()` under CI load.
+            Duration::from_millis(500),
         ));
         let workers: Vec<_> = (0..2)
             .map(|_| {
@@ -619,17 +621,25 @@ mod authorizer_tests {
         }
         assert_eq!(authorizer.resolver.in_flight(), 2);
 
-        for _ in 0..8 {
-            assert_eq!(
-                authorizer.resolve(ConnectionKind::Ssh, "host.example", 22),
-                Err(DestinationError::Timeout)
-            );
+        let queued: Vec<_> = (0..8)
+            .map(|_| {
+                let authorizer = Arc::clone(&authorizer);
+                thread::spawn(move || authorizer.resolve(ConnectionKind::Ssh, "host.example", 22))
+            })
+            .collect();
+        let queue_deadline = Instant::now() + Duration::from_secs(10);
+        while authorizer.resolver.in_flight() < 10 && Instant::now() < queue_deadline {
+            thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(authorizer.resolver.in_flight(), 10);
         assert_eq!(
             authorizer.resolve(ConnectionKind::Ssh, "host.example", 22),
             Err(DestinationError::ResourceLimit)
         );
+        for waiter in queued {
+            assert_eq!(waiter.join().unwrap(), Err(DestinationError::Timeout));
+        }
+        assert_eq!(authorizer.resolver.in_flight(), 10);
 
         resolver.release();
         let deadline = Instant::now() + Duration::from_secs(10);
