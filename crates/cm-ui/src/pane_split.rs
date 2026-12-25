@@ -6,12 +6,40 @@
 
 use cm_core::{
     ConnectionId, ConnectionKind,
-    pane::{FocusDir, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneDivider, PaneGroup},
+    pane::{
+        FocusDir, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneDivider, PaneExtentLimits, PaneGroup,
+        PaneLayout, Side, SplitCheck,
+    },
 };
 
 /// Ratio step applied by `Ctrl+Shift+Alt+Arrows` keyboard divider resize (5%
 /// of the split container's axis).
 pub(crate) const KEY_RESIZE_STEP: f32 = 0.05;
+
+/// Warning toast emitted when splitting would drop an affected pane below the
+/// minimum content floor (`cm_core::pane::MIN_PANE_CONTENT_WIDTH` × `HEIGHT`).
+pub(crate) const PANE_TOO_SMALL_TOAST: &str = "Not enough space to split this pane.";
+
+/// Probe whether removing `source_pane` and re-splitting beside `target_pane`
+/// along `(layout, side)` keeps every affected leaf at or above `limits`'s
+/// minimum content floor.
+#[must_use]
+pub(crate) fn check_intra_tab_resplit(
+    group: &PaneGroup,
+    source_pane: usize,
+    target_pane: usize,
+    layout: PaneLayout,
+    side: Side,
+    limits: PaneExtentLimits,
+) -> SplitCheck {
+    let mut probe = group.clone();
+    if probe.close(source_pane).is_none() {
+        return SplitCheck::InvalidTarget;
+    }
+    let adjusted_dst =
+        crate::pane_drag::adjust_target_after_source_removal(source_pane, target_pane);
+    probe.check_split_at(adjusted_dst, layout, side, limits)
+}
 
 /// Pick the split divider adjacent to `group.focused()` that should move for a
 /// keyboard resize in `dir`, returning `(split_id, next_ratio)` clamped to

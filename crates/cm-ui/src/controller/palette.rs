@@ -202,6 +202,7 @@ pub(super) fn open_split_picker(
     enum PickerGuard {
         Unavailable,
         AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        TooSmall(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
         Ready {
             pal_model: Rc<VecModel<PaletteAction>>,
             pal_payloads: Rc<RefCell<Vec<PalettePayload>>>,
@@ -209,13 +210,32 @@ pub(super) fn open_split_picker(
         },
     }
 
+    let metrics = panes::split_pane_metrics(ui);
     let guard = {
         let mut st = state.borrow_mut();
+        let (area_w, area_h) = {
+            let g = st.viewport_geometry();
+            (g.area_w, g.area_h)
+        };
+        let limits = panes::extent_limits(area_w, area_h, metrics);
         match st.tabs.get(st.active) {
             None => PickerGuard::Unavailable,
             Some(tab) if tab.is_empty => PickerGuard::Unavailable,
             Some(tab) if tab.pane_group.count() >= cm_session::MAX_PANES => {
                 PickerGuard::AtLimit(st.io.toast_model.clone(), st.io.toast_next_id.clone())
+            }
+            Some(tab)
+                if matches!(
+                    tab.pane_group.check_split_at(
+                        tab.pane_group.focused(),
+                        layout,
+                        Side::After,
+                        limits,
+                    ),
+                    cm_core::pane::SplitCheck::TooSmall
+                ) =>
+            {
+                PickerGuard::TooSmall(st.io.toast_model.clone(), st.io.toast_next_id.clone())
             }
             Some(_) => {
                 st.palette_mode = PaletteMode::SplitPicker { layout };
@@ -234,6 +254,9 @@ pub(super) fn open_split_picker(
         PickerGuard::Unavailable => {}
         PickerGuard::AtLimit(toast_model, toast_next_id) => {
             panes::push_pane_limit_toast(&toast_model, &toast_next_id);
+        }
+        PickerGuard::TooSmall(toast_model, toast_next_id) => {
+            panes::push_pane_too_small_toast(&toast_model, &toast_next_id);
         }
         PickerGuard::Ready {
             pal_model,

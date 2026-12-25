@@ -953,6 +953,20 @@ fn settings_search_filters_rows_clears_and_section_anchors_jump() {
         "Security SSH host key checkbox must match 'host key'"
     );
 
+    // Native builds expose detach and broadcast shortcuts in search.
+    h.ui.invoke_settings_search_edited("detach".into());
+    pump_ticks(1);
+    assert!(
+        h.ui.get_settings_filter().row_shortcuts && h.ui.get_settings_filter().any_match,
+        "native settings search must match 'detach' in Shortcuts"
+    );
+    h.ui.invoke_settings_search_edited("broadcast".into());
+    pump_ticks(1);
+    assert!(
+        h.ui.get_settings_filter().row_shortcuts && h.ui.get_settings_filter().any_match,
+        "native settings search must match 'broadcast' in Shortcuts"
+    );
+
     // Unmatched query renders the EmptyState.
     search.set_accessible_value("zzzz-no-match");
     h.ui.invoke_settings_search_edited("zzzz-no-match".into());

@@ -21,7 +21,10 @@ use cm_core::{
         AppCommand, AppError, AppNotification, AppResult, ChallengeId, ChallengeKind,
         ChallengeResponse, RequestId, SessionId, SessionTarget, SubmitError,
     },
-    pane::{FocusDir, MAX_PANES, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneGroup, PaneLayout, Side},
+    pane::{
+        FocusDir, MAX_PANES, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneExtentLimits, PaneGroup,
+        PaneLayout, Side, SplitCheck,
+    },
     terminal::{GridSnapshot, TerminalSize},
 };
 use slint::{
@@ -525,6 +528,8 @@ pub(crate) struct SessionUiState {
     suppressed_rdp_shortcut_keys: HashSet<(u8, bool)>,
     terminal_search: TerminalSearchUiState,
     drop_overlay: BrowserDropOverlayCache,
+    session_area_w: f32,
+    session_area_h: f32,
     zoom_deferred_terminal: HashSet<SessionKey>,
     zoom_deferred_rdp: HashMap<SessionKey, Arc<FrameUpdate>>,
     pane_cells_model: Rc<VecModel<crate::PaneCell>>,
@@ -567,6 +572,8 @@ impl SessionUiState {
             suppressed_rdp_shortcut_keys: HashSet::new(),
             terminal_search: TerminalSearchUiState::default(),
             drop_overlay: BrowserDropOverlayCache::default(),
+            session_area_w: 0.0,
+            session_area_h: 0.0,
             zoom_deferred_terminal: HashSet::new(),
             zoom_deferred_rdp: HashMap::new(),
             pane_cells_model: Rc::new(VecModel::default()),
@@ -2249,8 +2256,14 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
             let Ok(index) = usize::try_from(ui.get_active_tab()) else {
                 return;
             };
+            let limits = pane_extent_limits(&ui, 0.0, 0.0);
             let changed = {
                 let mut state = shared.borrow_mut();
+                let limits = PaneExtentLimits {
+                    area_width: state.sessions.session_area_w,
+                    area_height: state.sessions.session_area_h,
+                    ..limits
+                };
                 let Some(group_id) = state.sessions.tab_order.get(index).copied() else {
                     return;
                 };
@@ -2260,7 +2273,12 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
                 if group.zoomed_pane.is_some() {
                     return;
                 }
-                group.pane_group.resize_split(split, ratio)
+                let Some(clamped_ratio) =
+                    group.pane_group.clamp_divider_ratio(split, ratio, limits)
+                else {
+                    return;
+                };
+                group.pane_group.resize_split(split, clamped_ratio)
             };
             if changed {
                 rebuild_browser_pane_cells(&ui, &shared);
@@ -2559,7 +2577,36 @@ pub(super) fn wire(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move |width, height| {
             let Some(ui) = weak.upgrade() else { return };
+            if width.is_finite() && height.is_finite() {
+                let pad = ui.global::<crate::Theme>().get_terminal_padding();
+                let inset = 2.0 * pad;
+                let mut state = shared.borrow_mut();
+                state.sessions.session_area_w = if width > 0.0 { width + inset } else { 0.0 };
+                state.sessions.session_area_h = if height > 0.0 { height + inset } else { 0.0 };
+            }
             resize_from_surface(&ui, &shared, width, height);
+        }
+    });
+
+    ui.on_rdp_surface_resized({
+        let shared = shared.clone();
+        move |width, height| {
+            if width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite() {
+                let mut state = shared.borrow_mut();
+                state.sessions.session_area_w = width;
+                state.sessions.session_area_h = height;
+            }
+        }
+    });
+
+    ui.on_split_area_resized({
+        let shared = shared.clone();
+        move |width, height| {
+            if width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite() {
+                let mut state = shared.borrow_mut();
+                state.sessions.session_area_w = width;
+                state.sessions.session_area_h = height;
+            }
         }
     });
 
@@ -4182,6 +4229,40 @@ fn focus_browser_pane(ui: &AppWindow, shared: &SharedUiState, pane: usize) -> bo
     final_key == Some(key)
 }
 
+fn pane_extent_limits(ui: &AppWindow, area_w: f32, area_h: f32) -> PaneExtentLimits {
+    let theme = ui.global::<crate::Theme>();
+    PaneExtentLimits::new(
+        area_w,
+        area_h,
+        theme.get_pane_chrome_height(),
+        theme.get_pane_split_gutter(),
+    )
+}
+
+pub(super) fn active_tab_split_check(
+    ui: &AppWindow,
+    state: &super::state::UiState,
+    layout: PaneLayout,
+) -> SplitCheck {
+    let Some(group_id) = active_session_group_id(ui, state) else {
+        return SplitCheck::InvalidTarget;
+    };
+    let Some(group) = state.sessions.pane_groups.get(&group_id) else {
+        return SplitCheck::InvalidTarget;
+    };
+    if group.panes.len() >= MAX_PANES {
+        return SplitCheck::AtLimit;
+    }
+    let limits = pane_extent_limits(
+        ui,
+        state.sessions.session_area_w,
+        state.sessions.session_area_h,
+    );
+    group
+        .pane_group
+        .check_split_at(group.focused(), layout, Side::After, limits)
+}
+
 fn build_active_split_placement_at(
     ui: &AppWindow,
     shared: &SharedUiState,
@@ -4189,6 +4270,7 @@ fn build_active_split_placement_at(
     layout: PaneLayout,
     side: Side,
 ) -> Option<OpenPlacement> {
+    let limits_template = pane_extent_limits(ui, 0.0, 0.0);
     let state = shared.borrow();
     if is_browser_session_launch_blocked(&state) {
         drop(state);
@@ -4214,6 +4296,21 @@ fn build_active_split_placement_at(
             shared,
             &format!("This tab already has the maximum of {MAX_PANES} panes."),
         );
+        return None;
+    }
+    let limits = PaneExtentLimits {
+        area_width: state.sessions.session_area_w,
+        area_height: state.sessions.session_area_h,
+        ..limits_template
+    };
+    if matches!(
+        group
+            .pane_group
+            .check_split_at(target, layout, side, limits),
+        SplitCheck::TooSmall
+    ) {
+        drop(state);
+        super::push_warning_toast(ui, shared, crate::pane_split::PANE_TOO_SMALL_TOAST);
         return None;
     }
     if state.sessions.pending.values().any(|action| {
@@ -4329,10 +4426,11 @@ pub(super) fn open_gateway_terminal_in_split(
 }
 
 pub(super) fn do_browser_split(ui: &AppWindow, shared: &SharedUiState, layout: PaneLayout) {
-    enum SplitCheck {
+    enum BrowserSplitCheck {
         ReadOnly,
         Unavailable,
         AtLimit,
+        TooSmall,
         PendingOpen,
         Ready {
             decision: crate::pane_split::SplitDecision,
@@ -4340,15 +4438,28 @@ pub(super) fn do_browser_split(ui: &AppWindow, shared: &SharedUiState, layout: P
         },
     }
 
+    let limits_template = pane_extent_limits(ui, 0.0, 0.0);
     let check = {
         let state = shared.borrow();
         if is_browser_session_launch_blocked(&state) {
-            SplitCheck::ReadOnly
+            BrowserSplitCheck::ReadOnly
         } else if let Some(group_id) = active_session_group_id(ui, &state)
             && let Some(group) = state.sessions.pane_groups.get(&group_id)
         {
+            let limits = PaneExtentLimits {
+                area_width: state.sessions.session_area_w,
+                area_height: state.sessions.session_area_h,
+                ..limits_template
+            };
             if group.panes.len() >= MAX_PANES {
-                SplitCheck::AtLimit
+                BrowserSplitCheck::AtLimit
+            } else if matches!(
+                group
+                    .pane_group
+                    .check_split_at(group.focused(), layout, Side::After, limits),
+                SplitCheck::TooSmall
+            ) {
+                BrowserSplitCheck::TooSmall
             } else if state.sessions.pending.values().any(|action| {
                 matches!(
                     action,
@@ -4361,7 +4472,7 @@ pub(super) fn do_browser_split(ui: &AppWindow, shared: &SharedUiState, layout: P
                     } if *pending_group == group_id
                 )
             }) {
-                SplitCheck::PendingOpen
+                BrowserSplitCheck::PendingOpen
             } else if let Some(view) = group.focused_key().and_then(|k| state.sessions.view(k)) {
                 let saved_connection_kind = view.saved_connection_id.and_then(|id| {
                     state
@@ -4378,50 +4489,53 @@ pub(super) fn do_browser_split(ui: &AppWindow, shared: &SharedUiState, layout: P
                     is_remote: view.kind != ConnectionKind::LocalTerminal,
                     is_rdp: view.kind == ConnectionKind::Rdp,
                 };
-                SplitCheck::Ready {
+                BrowserSplitCheck::Ready {
                     decision: crate::pane_split::classify_split_action(facts),
                     local_available: can_open_gateway_terminal(ui, &state),
                 }
             } else {
-                SplitCheck::Unavailable
+                BrowserSplitCheck::Unavailable
             }
         } else {
-            SplitCheck::Unavailable
+            BrowserSplitCheck::Unavailable
         }
     };
 
     match check {
-        SplitCheck::ReadOnly => {
+        BrowserSplitCheck::ReadOnly => {
             super::push_toast(
                 ui,
                 shared,
                 "This workspace is read-only in the current browser.",
             );
         }
-        SplitCheck::Unavailable => {}
-        SplitCheck::AtLimit => {
+        BrowserSplitCheck::Unavailable => {}
+        BrowserSplitCheck::AtLimit => {
             super::push_toast(
                 ui,
                 shared,
                 &format!("This tab already has the maximum of {MAX_PANES} panes."),
             );
         }
-        SplitCheck::PendingOpen => {
+        BrowserSplitCheck::TooSmall => {
+            super::push_warning_toast(ui, shared, crate::pane_split::PANE_TOO_SMALL_TOAST);
+        }
+        BrowserSplitCheck::PendingOpen => {
             super::push_toast(ui, shared, "A connection is already opening in this tab.");
         }
-        SplitCheck::Ready {
+        BrowserSplitCheck::Ready {
             decision: crate::pane_split::SplitDecision::SameConnection(conn_id),
             ..
         } => {
             open_saved_connection_in_split(ui, shared, conn_id, layout, Side::After);
         }
-        SplitCheck::Ready {
+        BrowserSplitCheck::Ready {
             decision: crate::pane_split::SplitDecision::LocalShell,
             local_available: true,
         } => {
             open_gateway_terminal_in_split(ui, shared, layout, Side::After);
         }
-        SplitCheck::Ready {
+        BrowserSplitCheck::Ready {
             decision: crate::pane_split::SplitDecision::LocalShell,
             local_available: false,
         } => {
@@ -4432,7 +4546,7 @@ pub(super) fn do_browser_split(ui: &AppWindow, shared: &SharedUiState, layout: P
                 crate::pane_split::SplitPickerReason::Explicit,
             );
         }
-        SplitCheck::Ready {
+        BrowserSplitCheck::Ready {
             decision: crate::pane_split::SplitDecision::Picker(reason),
             ..
         } => {
@@ -4700,8 +4814,14 @@ pub(super) fn swap_browser_pane_dir(ui: &AppWindow, shared: &SharedUiState, dir:
 }
 
 fn keyboard_resize_browser_pane(ui: &AppWindow, shared: &SharedUiState, dir: FocusDir) -> bool {
+    let limits_template = pane_extent_limits(ui, 0.0, 0.0);
     let changed = {
         let mut state = shared.borrow_mut();
+        let limits = PaneExtentLimits {
+            area_width: state.sessions.session_area_w,
+            area_height: state.sessions.session_area_h,
+            ..limits_template
+        };
         let Some(group_id) = active_session_group_id(ui, &state) else {
             return false;
         };
@@ -4716,7 +4836,22 @@ fn keyboard_resize_browser_pane(ui: &AppWindow, shared: &SharedUiState, dir: Foc
         else {
             return false;
         };
-        group.pane_group.resize_split(split, next_ratio)
+        let Some(clamped_ratio) = group
+            .pane_group
+            .clamp_divider_ratio(split, next_ratio, limits)
+        else {
+            return false;
+        };
+        let current_ratio = group
+            .pane_group
+            .dividers()
+            .into_iter()
+            .find(|d| d.split == split)
+            .map(|d| d.ratio);
+        if current_ratio.is_some_and(|r| (clamped_ratio - r).abs() <= 1e-5) {
+            return false;
+        }
+        group.pane_group.resize_split(split, clamped_ratio)
     };
     if changed {
         rebuild_browser_pane_cells(ui, shared);
@@ -4877,11 +5012,18 @@ fn move_browser_pane_to_tab(
             old_current: Option<(SessionKey, ConnectionKind)>,
         },
         AtLimit,
+        TooSmall,
         Invalid,
     }
 
+    let limits_template = pane_extent_limits(ui, 0.0, 0.0);
     let check = {
         let state = shared.borrow();
+        let limits = PaneExtentLimits {
+            area_width: state.sessions.session_area_w,
+            area_height: state.sessions.session_area_h,
+            ..limits_template
+        };
         if src_tab == dst_tab {
             MoveCheck::Invalid
         } else if let (Some(&src_group_id), Some(&dst_group_id)) = (
@@ -4895,6 +5037,13 @@ fn move_browser_pane_to_tab(
         {
             if dst_group.panes.len() >= MAX_PANES {
                 MoveCheck::AtLimit
+            } else if matches!(
+                dst_group
+                    .pane_group
+                    .check_split_at(dst_pane, layout, side, limits),
+                SplitCheck::TooSmall
+            ) {
+                MoveCheck::TooSmall
             } else if state.sessions.pending.values().any(
                 |action| matches!(action, SessionAction::Close(pending) if *pending == src_key),
             ) || is_reconnect_replace_pending_for(&state.sessions, src_key)
@@ -4931,6 +5080,10 @@ fn move_browser_pane_to_tab(
                 shared,
                 &format!("This tab already has the maximum of {MAX_PANES} panes."),
             );
+            return false;
+        }
+        MoveCheck::TooSmall => {
+            super::push_warning_toast(ui, shared, crate::pane_split::PANE_TOO_SMALL_TOAST);
             return false;
         }
         MoveCheck::Invalid => return false,
@@ -5488,6 +5641,31 @@ fn evaluate_browser_tab_dock_hit(
             if let Some((target_pane, zone)) = hit
                 && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
             {
+                if let Some((layout, side)) = zone.to_split() {
+                    let (area_w, area_h) = if geom.area_w > 0.0 && geom.area_h > 0.0 {
+                        (geom.area_w, geom.area_h)
+                    } else {
+                        (state.sessions.session_area_w, state.sessions.session_area_h)
+                    };
+                    let limits = pane_extent_limits(ui, area_w, area_h);
+                    if !dst
+                        .pane_group
+                        .can_split_at_within(target_pane, layout, side, limits)
+                    {
+                        return (
+                            BrowserDropOverlayCache {
+                                active: true,
+                                visible: false,
+                                x: 0.0,
+                                y: 0.0,
+                                w: 0.0,
+                                h: 0.0,
+                                hint: crate::pane_split::PANE_TOO_SMALL_TOAST.to_owned(),
+                            },
+                            None,
+                        );
+                    }
+                }
                 let (rx, ry, rw, rh) = crate::pane_drag::drop_zone_preview_rect(pane_rect, zone);
                 (
                     BrowserDropOverlayCache {
@@ -5560,6 +5738,38 @@ fn evaluate_browser_pane_drag_hit(
     if let Some((target_pane, zone)) = hit
         && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
     {
+        if let Some((layout, side)) = zone.to_split() {
+            let (area_w, area_h) = if geom.area_w > 0.0 && geom.area_h > 0.0 {
+                (geom.area_w, geom.area_h)
+            } else {
+                (state.sessions.session_area_w, state.sessions.session_area_h)
+            };
+            let limits = pane_extent_limits(ui, area_w, area_h);
+            if !matches!(
+                crate::pane_split::check_intra_tab_resplit(
+                    &group.pane_group,
+                    source_pane,
+                    target_pane,
+                    layout,
+                    side,
+                    limits,
+                ),
+                SplitCheck::Allowed
+            ) {
+                return (
+                    BrowserDropOverlayCache {
+                        active: true,
+                        visible: false,
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.0,
+                        h: 0.0,
+                        hint: crate::pane_split::PANE_TOO_SMALL_TOAST.to_owned(),
+                    },
+                    None,
+                );
+            }
+        }
         let (rx, ry, rw, rh) = crate::pane_drag::drop_zone_preview_rect(pane_rect, zone);
         (
             BrowserDropOverlayCache {
@@ -5656,6 +5866,31 @@ fn evaluate_browser_tree_session_hit(
             if let Some((target_pane, zone)) = hit
                 && let Some(pane_rect) = rects.iter().find(|r| r.id == target_pane)
             {
+                if let Some((layout, side)) = zone.to_split() {
+                    let (area_w, area_h) = if geom.area_w > 0.0 && geom.area_h > 0.0 {
+                        (geom.area_w, geom.area_h)
+                    } else {
+                        (state.sessions.session_area_w, state.sessions.session_area_h)
+                    };
+                    let limits = pane_extent_limits(ui, area_w, area_h);
+                    if !dst
+                        .pane_group
+                        .can_split_at_within(target_pane, layout, side, limits)
+                    {
+                        return (
+                            BrowserDropOverlayCache {
+                                active: true,
+                                visible: false,
+                                x: 0.0,
+                                y: 0.0,
+                                w: 0.0,
+                                h: 0.0,
+                                hint: crate::pane_split::PANE_TOO_SMALL_TOAST.to_owned(),
+                            },
+                            None,
+                        );
+                    }
+                }
                 let (rx, ry, rw, rh) = crate::pane_drag::drop_zone_preview_rect(pane_rect, zone);
                 (
                     BrowserDropOverlayCache {
@@ -5736,8 +5971,19 @@ fn resplit_browser_pane_within_active_tab(
     layout: PaneLayout,
     side: Side,
 ) -> bool {
-    let new_pane = {
+    let limits_template = pane_extent_limits(ui, 0.0, 0.0);
+    enum ResplitResult {
+        Moved(usize),
+        TooSmall,
+        Invalid,
+    }
+    let result = {
         let mut state = shared.borrow_mut();
+        let limits = PaneExtentLimits {
+            area_width: state.sessions.session_area_w,
+            area_height: state.sessions.session_area_h,
+            ..limits_template
+        };
         let Some(gid) = active_session_group_id(ui, &state) else {
             return false;
         };
@@ -5761,21 +6007,43 @@ fn resplit_browser_pane_within_active_tab(
         {
             return false;
         }
-        let Some(key) = group.remove_pane(source_pane) else {
-            return false;
-        };
-        let adjusted_dst =
-            crate::pane_drag::adjust_target_after_source_removal(source_pane, target_pane);
-        let Some(new_id) = group.split_at(adjusted_dst, layout, side, key) else {
-            return false;
-        };
-        sync_terminal_search_target_location(&mut state.sessions);
-        new_id
+        match crate::pane_split::check_intra_tab_resplit(
+            &group.pane_group,
+            source_pane,
+            target_pane,
+            layout,
+            side,
+            limits,
+        ) {
+            SplitCheck::TooSmall => ResplitResult::TooSmall,
+            SplitCheck::AtLimit | SplitCheck::InvalidTarget => ResplitResult::Invalid,
+            SplitCheck::Allowed => {
+                let Some(key) = group.remove_pane(source_pane) else {
+                    return false;
+                };
+                let adjusted_dst =
+                    crate::pane_drag::adjust_target_after_source_removal(source_pane, target_pane);
+                let Some(new_id) = group.split_at(adjusted_dst, layout, side, key) else {
+                    return false;
+                };
+                sync_terminal_search_target_location(&mut state.sessions);
+                ResplitResult::Moved(new_id)
+            }
+        }
     };
-    let _ = focus_browser_pane(ui, shared, new_pane);
-    rebuild_browser_pane_cells(ui, shared);
-    defer_focus_active_session(ui);
-    true
+    match result {
+        ResplitResult::Moved(new_pane) => {
+            let _ = focus_browser_pane(ui, shared, new_pane);
+            rebuild_browser_pane_cells(ui, shared);
+            defer_focus_active_session(ui);
+            true
+        }
+        ResplitResult::TooSmall => {
+            super::push_warning_toast(ui, shared, crate::pane_split::PANE_TOO_SMALL_TOAST);
+            false
+        }
+        ResplitResult::Invalid => false,
+    }
 }
 
 fn wire_session_drag(ui: &AppWindow, shared: &SharedUiState) {
@@ -16772,6 +17040,315 @@ mod tests {
                 .as_str(),
             "This tab already has the maximum of 6 panes."
         );
+    }
+
+    #[test]
+    fn browser_split_floor_guard_refuses_sliver_and_clamps_dividers() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        crate::application_ui::palette::wire(&ui, &shared);
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap.workspace.connections = vec![test_ssh_conn(2201, "Prod SSH")];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+
+        open_saved_connection(&ui, &shared, ConnectionId::new(2201), OpenPlacement::NewTab);
+        let (req1, _) = app.0.borrow_mut().take_command().expect("open root ssh");
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req1,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(2201),
+                generation: 1,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(2201)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+
+        // Simulate a 1024x720 browser split area.
+        ui.invoke_split_area_resized(1024.0, 720.0);
+
+        let mut next_id = 2202u64;
+        let mut refused = false;
+        let toasts_before = shared.borrow().toast_model.row_count();
+        for step in 0..(MAX_PANES - 1) {
+            if step % 2 == 0 {
+                ui.invoke_split_pane_h();
+            } else {
+                ui.invoke_split_pane_v();
+            }
+            let pending = app.0.borrow_mut().take_command();
+            if let Some((req, _)) = pending {
+                assert!(handle_completion(
+                    &ui,
+                    &shared,
+                    req,
+                    &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                        id: SessionId(next_id),
+                        generation: 1,
+                        kind: ConnectionKind::Ssh,
+                        status: cm_core::application::ApplicationSessionStatus::Connected,
+                        saved_connection_id: Some(ConnectionId::new(2201)),
+                        rdp_resize_ready: false,
+                    }))
+                ));
+                let _ = app.0.borrow_mut().take_command();
+                next_id += 1;
+            } else {
+                refused = true;
+                break;
+            }
+        }
+        assert!(
+            refused,
+            "alternating browser splits at 1024x720 must refuse sliver"
+        );
+        assert_eq!(shared.borrow().toast_model.row_count(), toasts_before + 1);
+        let toast = shared.borrow().toast_model.row_data(toasts_before).unwrap();
+        assert_eq!(toast.kind, 2, "refusal toast must be warning kind");
+        assert_eq!(
+            toast.message.as_str(),
+            crate::pane_split::PANE_TOO_SMALL_TOAST
+        );
+
+        // Split-with picker must also refuse immediately when too small.
+        let toasts_before_picker = shared.borrow().toast_model.row_count();
+        ui.invoke_split_pane_h_with();
+        assert!(!ui.get_palette_open());
+        assert_eq!(
+            shared.borrow().toast_model.row_count(),
+            toasts_before_picker + 1
+        );
+
+        // Divider clamping on a 644x404 split area prevents squashing below 160x96.
+        ui.invoke_split_area_resized(644.0, 404.0);
+        let (gid, root_min) = {
+            let mut state = shared.borrow_mut();
+            let gid = state.sessions.tab_order[0];
+            let group = state.sessions.pane_groups.get_mut(&gid).unwrap();
+            while group.panes.len() > 2 {
+                let last = group.panes.len() - 1;
+                let _ = group.remove_pane(last);
+            }
+            let limits = pane_extent_limits(&ui, 644.0, 404.0);
+            let (min_r, _) = group.pane_group.divider_ratio_bounds(0, limits).unwrap();
+            (gid, min_r)
+        };
+        let _ = gid;
+        ui.invoke_pane_divider_moved(0, 0.15);
+        assert!(
+            (ui.get_pane_cells().row_data(0).unwrap().w - root_min).abs() < 1e-4,
+            "divider drag must clamp HSplit to min floor ratio"
+        );
+    }
+
+    #[test]
+    fn browser_floor_guard_refuses_move_resplit_zoomed_and_drag_preview() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+        crate::application_ui::palette::wire(&ui, &shared);
+
+        let mut bootstrap = test_bootstrap_limits(8, 2);
+        bootstrap.workspace.connections = vec![test_ssh_conn(2301, "Prod SSH")];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+
+        // Open Tab 0 with 2 HSplit panes and Tab 1 with 1 pane at a wide area.
+        ui.invoke_split_area_resized(1200.0, 800.0);
+        let open_conn = |id: u64, placement: OpenPlacement| {
+            open_saved_connection(&ui, &shared, ConnectionId::new(2301), placement);
+            let req = app.0.borrow_mut().take_command().expect("open cmd").0;
+            assert!(handle_completion(
+                &ui,
+                &shared,
+                req,
+                &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                    id: SessionId(id),
+                    generation: 1,
+                    kind: ConnectionKind::Ssh,
+                    status: cm_core::application::ApplicationSessionStatus::Connected,
+                    saved_connection_id: Some(ConnectionId::new(2301)),
+                    rdp_resize_ready: false,
+                }))
+            ));
+            let _ = app.0.borrow_mut().take_command();
+        };
+        open_conn(2301, OpenPlacement::NewTab);
+        ui.invoke_split_pane_h();
+        let req2 = app.0.borrow_mut().take_command().expect("split cmd").0;
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req2,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(2302),
+                generation: 1,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(2301)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        let _ = app.0.borrow_mut().take_command();
+        open_conn(2303, OpenPlacement::NewTab);
+        // Select Tab 0 (2 panes).
+        ui.set_active_tab(0);
+        ui.invoke_split_area_resized(400.0, 400.0);
+
+        let toast_count = || shared.borrow().toast_model.row_count();
+        let last_toast = || {
+            shared
+                .borrow()
+                .toast_model
+                .row_data(toast_count() - 1)
+                .unwrap()
+        };
+
+        // 1) move_browser_pane_to_tab (Tab 1 -> Tab 0 HSplit = 3 panes in 400px) refused.
+        let before = toast_count();
+        assert!(!move_browser_pane_to_tab(
+            &ui,
+            &shared,
+            BrowserPaneMoveSpec {
+                src_tab: 1,
+                src_pane: 0,
+                dst_tab: 0,
+                dst_pane: 0,
+                layout: PaneLayout::HSplit,
+                side: Side::After,
+            },
+        ));
+        assert_eq!(toast_count(), before + 1);
+        assert_eq!(last_toast().kind, 2);
+        assert_eq!(
+            last_toast().message.as_str(),
+            crate::pane_split::PANE_TOO_SMALL_TOAST
+        );
+        assert_eq!(shared.borrow().sessions.tab_order.len(), 2);
+
+        // 2) Zoomed tab refuses sub-floor split without clearing zoomed_pane.
+        let gid0 = shared.borrow().sessions.tab_order[0];
+        shared
+            .borrow_mut()
+            .sessions
+            .pane_groups
+            .get_mut(&gid0)
+            .unwrap()
+            .zoomed_pane = Some(0);
+        assert_eq!(
+            active_tab_split_check(&ui, &shared.borrow(), PaneLayout::HSplit),
+            SplitCheck::TooSmall
+        );
+        let before = toast_count();
+        ui.invoke_split_pane_h();
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert_eq!(toast_count(), before + 1);
+        assert_eq!(last_toast().kind, 2);
+        assert_eq!(
+            last_toast().message.as_str(),
+            crate::pane_split::PANE_TOO_SMALL_TOAST
+        );
+        assert_eq!(
+            shared.borrow().sessions.pane_groups[&gid0].zoomed_pane,
+            Some(0)
+        );
+        let before = toast_count();
+        ui.invoke_split_pane_h_with();
+        assert!(!ui.get_palette_open());
+        assert_eq!(toast_count(), before + 1);
+        assert_eq!(
+            shared.borrow().sessions.pane_groups[&gid0].zoomed_pane,
+            Some(0)
+        );
+        let before = toast_count();
+        assert!(
+            build_active_split_placement_at(&ui, &shared, None, PaneLayout::HSplit, Side::After)
+                .is_none()
+        );
+        assert_eq!(toast_count(), before + 1);
+        shared
+            .borrow_mut()
+            .sessions
+            .pane_groups
+            .get_mut(&gid0)
+            .unwrap()
+            .zoomed_pane = None;
+
+        // 3) Drag hover previews reject sub-floor edge zones (tab dock & tree-to-session).
+        let gutter = ui.global::<crate::Theme>().get_pane_split_gutter();
+        {
+            let state = shared.borrow();
+            let geom = DropPointerGeometry {
+                pointer_x: 10.0,
+                pointer_y: 200.0,
+                area_w: 400.0,
+                area_h: 400.0,
+                split_gutter: gutter,
+            };
+            let (dock_ov, dock_hit) = evaluate_browser_tab_dock_hit(&ui, &state, 1, geom);
+            assert!(dock_hit.is_none());
+            assert!(!dock_ov.visible);
+            assert_eq!(dock_ov.hint, crate::pane_split::PANE_TOO_SMALL_TOAST);
+
+            let (tree_ov, tree_hit) = evaluate_browser_tree_session_hit(&ui, &state, geom);
+            assert!(tree_hit.is_none());
+            assert!(!tree_ov.visible);
+            assert_eq!(tree_ov.hint, crate::pane_split::PANE_TOO_SMALL_TOAST);
+        }
+
+        // 4) Intra-tab resplit_browser_pane_within_active_tab & evaluate_browser_pane_drag_hit
+        //    refuse sub-floor edge re-split while keeping Center swap allowed.
+        ui.invoke_split_area_resized(300.0, 400.0);
+        let before = toast_count();
+        assert!(!resplit_browser_pane_within_active_tab(
+            &ui,
+            &shared,
+            1,
+            0,
+            PaneLayout::HSplit,
+            Side::Before,
+        ));
+        assert_eq!(toast_count(), before + 1);
+        assert_eq!(last_toast().kind, 2);
+        assert_eq!(
+            last_toast().message.as_str(),
+            crate::pane_split::PANE_TOO_SMALL_TOAST
+        );
+        {
+            let state = shared.borrow();
+            let edge_geom = DropPointerGeometry {
+                pointer_x: 6.0,
+                pointer_y: 200.0,
+                area_w: 300.0,
+                area_h: 400.0,
+                split_gutter: gutter,
+            };
+            let (edge_ov, edge_hit) = evaluate_browser_pane_drag_hit(&ui, &state, 1, edge_geom);
+            assert!(edge_hit.is_none());
+            assert!(!edge_ov.visible);
+            assert_eq!(edge_ov.hint, crate::pane_split::PANE_TOO_SMALL_TOAST);
+
+            let center_geom = DropPointerGeometry {
+                pointer_x: 75.0,
+                pointer_y: 200.0,
+                area_w: 300.0,
+                area_h: 400.0,
+                split_gutter: gutter,
+            };
+            let (center_ov, center_hit) =
+                evaluate_browser_pane_drag_hit(&ui, &state, 1, center_geom);
+            assert!(center_ov.visible, "Center swap must remain allowed");
+            assert_eq!(center_hit, Some((0, crate::pane_drag::DropZone::Center)));
+        }
     }
 
     #[test]

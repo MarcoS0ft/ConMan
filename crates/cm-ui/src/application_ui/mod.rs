@@ -350,15 +350,17 @@ pub fn attach_application_ui(
         state.borrow().launchpad_recents_model.clone(),
     ));
     window.set_new_tab_recents(ModelRc::from(state.borrow().new_tab_recents_model.clone()));
+    browser_clipboard::initialize(window, &state, config.browser_clipboard.as_ref());
+    import_export::initialize(window, &state, config.browser_import_export.as_ref());
+    sessions::wire(window, &state);
+    // Build the launchpad shortcuts snapshot after `sessions::wire` so pane
+    // capability flags are guaranteed finalized first.
     window.set_launchpad_shortcuts(ModelRc::from(Rc::new(VecModel::from(
         crate::shortcuts::home_shortcut_items_for_capabilities(
             window.get_pane_detach_available(),
             window.get_pane_broadcast_available(),
         ),
     ))));
-    browser_clipboard::initialize(window, &state, config.browser_clipboard.as_ref());
-    import_export::initialize(window, &state, config.browser_import_export.as_ref());
-    sessions::wire(window, &state);
     palette::wire(window, &state);
     workspace::wire_refresh(window, &state);
     workspace::wire_workspace(window, &state);
@@ -469,6 +471,14 @@ pub(super) fn set_editor_error(ui: &AppWindow, kind: state::EditorKind, message:
 }
 
 pub(super) fn push_toast(ui: &AppWindow, state: &SharedUiState, message: &str) {
+    push_toast_with_kind(ui, state, message, 3);
+}
+
+pub(super) fn push_warning_toast(ui: &AppWindow, state: &SharedUiState, message: &str) {
+    push_toast_with_kind(ui, state, message, 2);
+}
+
+fn push_toast_with_kind(ui: &AppWindow, state: &SharedUiState, message: &str, kind: i32) {
     let (model, id) = {
         let mut state = state.borrow_mut();
         let id = state.toast_next_id;
@@ -478,7 +488,7 @@ pub(super) fn push_toast(ui: &AppWindow, state: &SharedUiState, message: &str) {
     model.push(ToastEntry {
         id,
         message: message.into(),
-        kind: 3,
+        kind,
     });
     ui.set_toasts(ModelRc::from(model));
 }
@@ -715,6 +725,10 @@ mod tests {
         assert!(window.get_settings_filter().row_density);
         assert!(window.get_settings_filter().any_match);
         window.invoke_settings_search_edited("host key".into());
+        assert!(!window.get_settings_filter().any_match);
+        window.invoke_settings_search_edited("detach".into());
+        assert!(!window.get_settings_filter().any_match);
+        window.invoke_settings_search_edited("broadcast".into());
         assert!(!window.get_settings_filter().any_match);
 
         window.invoke_toggle_settings_page();
