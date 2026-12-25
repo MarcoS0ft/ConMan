@@ -4425,6 +4425,67 @@ pub(super) fn open_gateway_terminal_in_split(
     );
 }
 
+pub(super) fn do_browser_split_auto(ui: &AppWindow, shared: &SharedUiState) {
+    enum AutoAxisOutcome {
+        ReadOnly,
+        Unavailable,
+        AtLimit,
+        TooSmall,
+        Split(PaneLayout),
+    }
+
+    let limits_template = pane_extent_limits(ui, 0.0, 0.0);
+    let outcome = {
+        let state = shared.borrow();
+        if is_browser_session_launch_blocked(&state) {
+            AutoAxisOutcome::ReadOnly
+        } else if let Some(group_id) = active_session_group_id(ui, &state)
+            && let Some(group) = state.sessions.pane_groups.get(&group_id)
+        {
+            let limits = PaneExtentLimits {
+                area_width: state.sessions.session_area_w,
+                area_height: state.sessions.session_area_h,
+                ..limits_template
+            };
+            match crate::pane_split::choose_auto_split_axis(
+                &group.pane_group,
+                group.focused(),
+                limits,
+            ) {
+                Ok(layout) => AutoAxisOutcome::Split(layout),
+                Err(SplitCheck::AtLimit) => AutoAxisOutcome::AtLimit,
+                Err(SplitCheck::TooSmall) => AutoAxisOutcome::TooSmall,
+                Err(SplitCheck::InvalidTarget) => AutoAxisOutcome::Unavailable,
+                Err(SplitCheck::Allowed) => AutoAxisOutcome::Unavailable,
+            }
+        } else {
+            AutoAxisOutcome::Unavailable
+        }
+    };
+
+    match outcome {
+        AutoAxisOutcome::ReadOnly => {
+            super::push_toast(
+                ui,
+                shared,
+                "This workspace is read-only in the current browser.",
+            );
+        }
+        AutoAxisOutcome::Unavailable => {}
+        AutoAxisOutcome::AtLimit => {
+            super::push_toast(
+                ui,
+                shared,
+                &format!("This tab already has the maximum of {MAX_PANES} panes."),
+            );
+        }
+        AutoAxisOutcome::TooSmall => {
+            super::push_warning_toast(ui, shared, crate::pane_split::PANE_TOO_SMALL_TOAST);
+        }
+        AutoAxisOutcome::Split(layout) => do_browser_split(ui, shared, layout),
+    }
+}
+
 pub(super) fn do_browser_split(ui: &AppWindow, shared: &SharedUiState, layout: PaneLayout) {
     enum BrowserSplitCheck {
         ReadOnly,
@@ -6496,6 +6557,14 @@ fn focus_browser_pane_dir(ui: &AppWindow, shared: &SharedUiState, dir: FocusDir)
 }
 
 fn wire_split_actions(ui: &AppWindow, shared: &SharedUiState) {
+    ui.on_split_pane({
+        let weak = ui.as_weak();
+        let shared = shared.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            do_browser_split_auto(&ui, &shared);
+        }
+    });
     ui.on_split_pane_h({
         let weak = ui.as_weak();
         let shared = shared.clone();
@@ -19946,5 +20015,147 @@ mod tests {
         // reconcile_bootstrap_roster clears any stale last_failed_open_target.
         reconcile_bootstrap_roster(&ui, &shared, &[]);
         assert!(shared.borrow().sessions.last_failed_open_target.is_none());
+    }
+
+    #[test]
+    fn browser_split_pane_auto_axis_selects_and_falls_back() {
+        let observer = Rc::new(RecordingRdpPresentationObserver::default());
+        let (ui, app, shared) = rdp_test_ui(observer);
+
+        let mut bootstrap = test_bootstrap_limits(6, 6);
+        bootstrap.workspace.connections = vec![test_ssh_conn(4101, "Prod SSH")];
+        shared.borrow_mut().workspace = Some(bootstrap.workspace.clone());
+        shared.borrow_mut().bootstrap = Some(bootstrap);
+        shared.borrow_mut().control =
+            Some(cm_core::application::ApplicationControl::ControlledByThisApplication);
+        ui.set_pane_split_available(true);
+
+        open_saved_connection(&ui, &shared, ConnectionId::new(4101), OpenPlacement::NewTab);
+        let (req1, _) = app.0.borrow_mut().take_command().expect("open saved ssh");
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req1,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(4101),
+                generation: 1,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(4101)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        // 1. Wide area (1024x720) -> HSplit.
+        {
+            let mut state = shared.borrow_mut();
+            state.sessions.session_area_w = 1024.0;
+            state.sessions.session_area_h = 720.0;
+        }
+        ui.invoke_split_pane();
+        let (req2, _) = app.0.borrow_mut().take_command().expect("auto HSplit");
+        let placement2 = match shared.borrow().sessions.pending.get(&req2) {
+            Some(SessionAction::Open {
+                placement: OpenPlacement::Split { layout, .. },
+                ..
+            }) => *layout,
+            other => panic!("expected Split pending action, got {other:?}"),
+        };
+        assert_eq!(placement2, PaneLayout::HSplit);
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req2,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(4102),
+                generation: 1,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(4101)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        // 2. Focused right pane is 506x684 (tall) -> VSplit.
+        ui.invoke_split_pane();
+        let (req3, _) = app.0.borrow_mut().take_command().expect("auto VSplit");
+        let placement3 = match shared.borrow().sessions.pending.get(&req3) {
+            Some(SessionAction::Open {
+                placement: OpenPlacement::Split { layout, .. },
+                ..
+            }) => *layout,
+            other => panic!("expected Split pending action, got {other:?}"),
+        };
+        assert_eq!(placement3, PaneLayout::VSplit);
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req3,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(4103),
+                generation: 1,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(4101)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+
+        // 3. Primary HSplit fails width floor (320 wide -> 154 < 160), but
+        //    height (600) fits VSplit -> falls back to VSplit on pane 2.
+        //    Using a single-pane group in a fresh tab makes the geometry exact.
+        open_saved_connection(&ui, &shared, ConnectionId::new(4101), OpenPlacement::NewTab);
+        let (req4, _) = app.0.borrow_mut().take_command().expect("open tab 2");
+        assert!(handle_completion(
+            &ui,
+            &shared,
+            req4,
+            &Ok(AppResult::SessionOpened(cm_core::application::SessionDto {
+                id: SessionId(4104),
+                generation: 1,
+                kind: ConnectionKind::Ssh,
+                status: cm_core::application::ApplicationSessionStatus::Connected,
+                saved_connection_id: Some(ConnectionId::new(4101)),
+                rdp_resize_ready: false,
+            }))
+        ));
+        while app.0.borrow_mut().take_command().is_some() {}
+        {
+            let mut state = shared.borrow_mut();
+            state.sessions.session_area_w = 320.0;
+            state.sessions.session_area_h = 260.0;
+        }
+        ui.invoke_split_pane();
+        let (req5, _) = app.0.borrow_mut().take_command().expect("fallback VSplit");
+        let placement5 = match shared.borrow().sessions.pending.get(&req5) {
+            Some(SessionAction::Open {
+                placement: OpenPlacement::Split { layout, .. },
+                ..
+            }) => *layout,
+            other => panic!("expected Split pending action, got {other:?}"),
+        };
+        assert_eq!(placement5, PaneLayout::VSplit);
+
+        // 4. Both axes TooSmall (300x200) -> warning toast and no command.
+        let toasts_before = ui.get_toasts().row_count();
+        {
+            let mut state = shared.borrow_mut();
+            state.sessions.session_area_w = 300.0;
+            state.sessions.session_area_h = 200.0;
+        }
+        ui.invoke_split_pane();
+        assert!(app.0.borrow_mut().take_command().is_none());
+        assert_eq!(ui.get_toasts().row_count(), toasts_before + 1);
+        assert_eq!(
+            ui.get_toasts()
+                .row_data(toasts_before)
+                .unwrap()
+                .message
+                .as_str(),
+            crate::pane_split::PANE_TOO_SMALL_TOAST
+        );
     }
 }

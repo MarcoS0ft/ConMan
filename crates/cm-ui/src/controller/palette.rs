@@ -731,6 +731,9 @@ pub(super) fn dispatch_palette_action(
             import_export::import_via_dialog(&io, state, ui);
         }
         // ── PANES ─────────────────────────────────────────────────────────────
+        PalettePayload::Command(PaletteCommand::SplitPane) => {
+            panes::do_split_auto(state, tab_model, ui)
+        }
         PalettePayload::Command(PaletteCommand::SplitRight) => {
             panes::do_split(state, tab_model, ui, PaneLayout::HSplit)
         }

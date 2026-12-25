@@ -543,6 +543,11 @@ fn dispatch_palette_payload(ui: &AppWindow, shared: &SharedUiState, payload: Pal
                 );
             }
         }
+        PalettePayload::Command(PaletteCommand::SplitPane) => {
+            if ui.get_pane_split_available() {
+                super::sessions::do_browser_split_auto(ui, shared);
+            }
+        }
         PalettePayload::Command(PaletteCommand::SplitRight) => {
             if ui.get_pane_split_available() {
                 super::sessions::do_browser_split(ui, shared, PaneLayout::HSplit);
@@ -890,6 +895,7 @@ mod tests {
             .map(|row| row.label.to_string())
             .collect();
         for required in [
+            "Split pane",
             "Split right",
             "Split down",
             "Split right with\u{2026}",

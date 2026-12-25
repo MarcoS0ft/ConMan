@@ -38,6 +38,7 @@ pub(super) fn wire_panes(ctx: &Ctx) {
     ctx.ui.set_min_split_ratio(cm_session::MIN_SPLIT_RATIO);
     ctx.ui.set_max_split_ratio(cm_session::MAX_SPLIT_RATIO);
     wire_toggle_broadcast(ctx);
+    wire_split_pane(ctx);
     wire_split_pane_h(ctx);
     wire_split_pane_v(ctx);
     wire_split_pane_h_with(ctx);
@@ -887,6 +888,19 @@ fn build_pane_cells(
         ));
     }
     out
+}
+
+fn wire_split_pane(ctx: &Ctx) {
+    ctx.ui.on_split_pane({
+        let state = ctx.state.clone();
+        let tab_model = ctx.tab_model.clone();
+        let weak = ctx.ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                do_split_auto(&state, &tab_model, &ui);
+            }
+        }
+    });
 }
 
 fn wire_split_pane_h(ctx: &Ctx) {
@@ -2377,6 +2391,65 @@ fn focused_pane_facts(st: &State) -> Option<FocusedPaneFacts> {
         is_remote,
         is_rdp,
     })
+}
+
+/// Split the active tab's focused pane along the automatically chosen axis
+/// (`HSplit` when logical content width >= height, else `VSplit`, falling back
+/// to the orthogonal axis if the primary axis hits the `160×96` extent floor).
+///
+/// Uses the unzoomed `PaneGroup` leaf rect even when the tab is zoomed, then
+/// delegates to [`do_split`] to preserve `MAX_PANES`, Decision 2 host-affinity,
+/// and `agent-mode` execute-scope checks.
+pub(super) fn do_split_auto(
+    state: &Rc<RefCell<State>>,
+    tab_model: &Rc<VecModel<TabItem>>,
+    ui: &AppWindow,
+) {
+    enum AutoAxisOutcome {
+        Split(PaneLayout),
+        AtLimit(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        TooSmall(Rc<VecModel<ToastEntry>>, Rc<RefCell<i32>>),
+        Unavailable,
+    }
+
+    let metrics = split_pane_metrics(ui);
+    let outcome = {
+        let st = state.borrow();
+        let (area_w, area_h) = st.effective_session_area();
+        let limits = extent_limits(area_w, area_h, metrics);
+        let toast_model = st.io.toast_model.clone();
+        let toast_next_id = st.io.toast_next_id.clone();
+        match st.tabs.get(st.active) {
+            None => AutoAxisOutcome::Unavailable,
+            Some(tab) if tab.is_empty => AutoAxisOutcome::Unavailable,
+            Some(tab) => match crate::pane_split::choose_auto_split_axis(
+                &tab.pane_group,
+                tab.pane_group.focused(),
+                limits,
+            ) {
+                Ok(layout) => AutoAxisOutcome::Split(layout),
+                Err(cm_core::pane::SplitCheck::AtLimit) => {
+                    AutoAxisOutcome::AtLimit(toast_model, toast_next_id)
+                }
+                Err(cm_core::pane::SplitCheck::TooSmall) => {
+                    AutoAxisOutcome::TooSmall(toast_model, toast_next_id)
+                }
+                Err(cm_core::pane::SplitCheck::InvalidTarget) => AutoAxisOutcome::Unavailable,
+                Err(cm_core::pane::SplitCheck::Allowed) => AutoAxisOutcome::Unavailable,
+            },
+        }
+    };
+
+    match outcome {
+        AutoAxisOutcome::Split(layout) => do_split(state, tab_model, ui, layout),
+        AutoAxisOutcome::AtLimit(toast_model, toast_next_id) => {
+            push_pane_limit_toast(&toast_model, &toast_next_id);
+        }
+        AutoAxisOutcome::TooSmall(toast_model, toast_next_id) => {
+            push_pane_too_small_toast(&toast_model, &toast_next_id);
+        }
+        AutoAxisOutcome::Unavailable => {}
+    }
 }
 
 /// Split the active tab's focused pane according to [`classify_split_action`]:

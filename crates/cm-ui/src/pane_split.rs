@@ -20,6 +20,50 @@ pub(crate) const KEY_RESIZE_STEP: f32 = 0.05;
 /// minimum content floor (`cm_core::pane::MIN_PANE_CONTENT_WIDTH` × `HEIGHT`).
 pub(crate) const PANE_TOO_SMALL_TOAST: &str = "Not enough space to split this pane.";
 
+/// Choose the split axis automatically for `focused_pane` inside `group`.
+///
+/// Picks [`PaneLayout::HSplit`] when the focused pane's logical content
+/// `width >= height` and [`PaneLayout::VSplit`] otherwise (defaulting to
+/// [`PaneLayout::HSplit`] when `limits.has_valid_area()` is `false`). If the
+/// primary axis returns [`SplitCheck::TooSmall`], falls back to the orthogonal
+/// axis when it fits `limits`.
+///
+/// Always evaluates the unzoomed `PaneGroup` leaf rects, matching P0.2's floor
+/// enforcement.
+pub(crate) fn choose_auto_split_axis(
+    group: &PaneGroup,
+    focused_pane: usize,
+    limits: PaneExtentLimits,
+) -> Result<PaneLayout, SplitCheck> {
+    let primary = if !limits.has_valid_area() {
+        PaneLayout::HSplit
+    } else {
+        let Some(rect) = group.rects().into_iter().find(|r| r.pane == focused_pane) else {
+            return Err(SplitCheck::InvalidTarget);
+        };
+        let (w, h) = limits.leaf_content_dims(rect);
+        if w >= h {
+            PaneLayout::HSplit
+        } else {
+            PaneLayout::VSplit
+        }
+    };
+    match group.check_split_at(focused_pane, primary, Side::After, limits) {
+        SplitCheck::Allowed => Ok(primary),
+        SplitCheck::TooSmall => {
+            let fallback = match primary {
+                PaneLayout::HSplit => PaneLayout::VSplit,
+                PaneLayout::VSplit | PaneLayout::Single => PaneLayout::HSplit,
+            };
+            match group.check_split_at(focused_pane, fallback, Side::After, limits) {
+                SplitCheck::Allowed => Ok(fallback),
+                err => Err(err),
+            }
+        }
+        err => Err(err),
+    }
+}
+
 /// Probe whether removing `source_pane` and re-splitting beside `target_pane`
 /// along `(layout, side)` keeps every affected leaf at or above `limits`'s
 /// minimum content floor.
@@ -286,5 +330,134 @@ mod tests {
             }),
             SplitDecision::Picker(SplitPickerReason::DeletedConnection)
         );
+    }
+
+    #[test]
+    fn choose_auto_split_axis_covers_aspect_fallback_and_limits() {
+        use cm_core::pane::MAX_PANES;
+
+        let chrome = 28.0;
+        let gutter = 4.0;
+
+        // Wide pane -> HSplit.
+        let wide = PaneGroup::single();
+        assert_eq!(
+            choose_auto_split_axis(
+                &wide,
+                0,
+                PaneExtentLimits::new(1024.0, 720.0, chrome, gutter)
+            ),
+            Ok(PaneLayout::HSplit)
+        );
+
+        // Tall pane -> VSplit.
+        let tall = PaneGroup::single();
+        assert_eq!(
+            choose_auto_split_axis(
+                &tall,
+                0,
+                PaneExtentLimits::new(600.0, 900.0, chrome, gutter)
+            ),
+            Ok(PaneLayout::VSplit)
+        );
+
+        // Square content area (area_w = 500, area_h = 500 + chrome) -> HSplit (w >= h).
+        let square = PaneGroup::single();
+        assert_eq!(
+            choose_auto_split_axis(
+                &square,
+                0,
+                PaneExtentLimits::new(500.0, 500.0 + chrome, chrome, gutter)
+            ),
+            Ok(PaneLayout::HSplit)
+        );
+
+        // Wide pane whose HSplit would drop below MIN_PANE_CONTENT_WIDTH (160px)
+        // falls back to VSplit when height allows.
+        // For area_w = 320, gutter = 4: cards_w = 316, half = 158, content = 154 < 160.
+        // For area_h = 260, chrome = 28, gutter = 4: cards_h = 256, half = 128, content = 96 >= 96.
+        let fallback_v = PaneGroup::single();
+        assert_eq!(
+            choose_auto_split_axis(
+                &fallback_v,
+                0,
+                PaneExtentLimits::new(320.0, 260.0, chrome, gutter)
+            ),
+            Ok(PaneLayout::VSplit)
+        );
+
+        // Tall pane whose VSplit would drop below MIN_PANE_CONTENT_HEIGHT (96px)
+        // falls back to HSplit when width allows.
+        // For area_w = 332, gutter = 4: cards_w = 328, half = 164, content = 160 >= 160.
+        // For area_h = 200 (wait: make content h > w!):
+        // Actually use an HSplit tree with a tall leaf where content_h > content_w
+        // yet content_h < 2*(96+32)+4 = 260 — impossible for single leaf since 160*2+4=324,
+        // so construct a VSplit with 2 leaves? Let's use custom min_content_height!
+        let mut fallback_h_limits = PaneExtentLimits::new(400.0, 460.0, chrome, gutter);
+        fallback_h_limits.min_content_width = 160.0;
+        fallback_h_limits.min_content_height = 200.0;
+        // Single leaf content: (392, 424) -> tall -> primary VSplit (424 -> 196 < 200),
+        // fallback HSplit (392 -> 194 >= 160) -> Ok(HSplit).
+        let fallback_h = PaneGroup::single();
+        assert_eq!(
+            choose_auto_split_axis(&fallback_h, 0, fallback_h_limits),
+            Ok(PaneLayout::HSplit)
+        );
+
+        // Both axes TooSmall -> Err(SplitCheck::TooSmall).
+        let tiny = PaneGroup::single();
+        assert_eq!(
+            choose_auto_split_axis(
+                &tiny,
+                0,
+                PaneExtentLimits::new(300.0, 200.0, chrome, gutter)
+            ),
+            Err(SplitCheck::TooSmall)
+        );
+
+        // At MAX_PANES -> Err(SplitCheck::AtLimit).
+        let mut full = PaneGroup::single();
+        for _ in 1..MAX_PANES {
+            assert!(full.split_at(0, PaneLayout::HSplit, Side::After).is_some());
+        }
+        assert_eq!(full.count(), MAX_PANES);
+        assert_eq!(
+            choose_auto_split_axis(
+                &full,
+                0,
+                PaneExtentLimits::new(4000.0, 3000.0, chrome, gutter)
+            ),
+            Err(SplitCheck::AtLimit)
+        );
+
+        // Out-of-range focused pane -> Err(SplitCheck::InvalidTarget).
+        let one = PaneGroup::single();
+        assert_eq!(
+            choose_auto_split_axis(
+                &one,
+                9,
+                PaneExtentLimits::new(1024.0, 720.0, chrome, gutter)
+            ),
+            Err(SplitCheck::InvalidTarget)
+        );
+
+        // Invalid / non-positive / NaN area -> defaults to HSplit (and still enforces AtLimit).
+        for (w, h) in [
+            (0.0, 720.0),
+            (1024.0, 0.0),
+            (-10.0, 500.0),
+            (f32::NAN, 720.0),
+        ] {
+            assert_eq!(
+                choose_auto_split_axis(&one, 0, PaneExtentLimits::new(w, h, chrome, gutter)),
+                Ok(PaneLayout::HSplit),
+                "invalid area ({w}, {h}) must default to HSplit"
+            );
+            assert_eq!(
+                choose_auto_split_axis(&full, 0, PaneExtentLimits::new(w, h, chrome, gutter)),
+                Err(SplitCheck::AtLimit),
+                "invalid area ({w}, {h}) must still enforce MAX_PANES"
+            );
+        }
     }
 }

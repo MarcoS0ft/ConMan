@@ -125,8 +125,15 @@ fn split_keywords_multi_token_and_duplicate_tab_payload_dispatch() {
             "Split down",
             "Split right with\u{2026}",
             "Split down with\u{2026}",
+            "Split pane",
         ]
     );
+    for query in ["auto", "smart", "axis", "split pane"] {
+        assert!(
+            labels_for(query).iter().any(|l| l == "Split pane"),
+            "query {query:?} must include Split pane"
+        );
+    }
     assert_eq!(labels_for("horizontal"), vec!["Split right"]);
     assert_eq!(labels_for("vertical"), vec!["Split down"]);
     assert_eq!(labels_for("split horiz"), vec!["Split right"]);

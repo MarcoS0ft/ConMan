@@ -69,6 +69,7 @@ pub(crate) enum PaletteCommand {
     OpenSettings,
     ExportConnections,
     ImportConnections,
+    SplitPane,
     SplitRight,
     SplitDown,
     SplitRightWith,
@@ -137,7 +138,8 @@ impl PalettePayload {
         matches!(
             self,
             Self::Command(
-                PaletteCommand::SplitRight
+                PaletteCommand::SplitPane
+                    | PaletteCommand::SplitRight
                     | PaletteCommand::SplitDown
                     | PaletteCommand::SplitRightWith
                     | PaletteCommand::SplitDownWith
@@ -1076,6 +1078,34 @@ pub(crate) fn filter_palette_entries_for(
     active_ctx: PaletteActiveTabContext,
 ) -> Vec<(PaletteAction, PalettePayload)> {
     let mut all = initial_palette_candidates(active_ctx.capabilities);
+    if active_ctx.capabilities.pane_split_commands_available && active_ctx.can_split_active() {
+        let candidate = PaletteCandidate {
+            action: PaletteAction {
+                category: SharedString::from("PANES"),
+                first_in_group: false,
+                label: SharedString::from("Split pane"),
+                detail: SharedString::from("Auto-split right or down by pane shape"),
+                kind: SharedString::from(""),
+                shortcut: SharedString::from(""),
+                glyph: SharedString::from("\u{EB56}"), // cod-split_horizontal
+                status: SharedString::from(""),
+                selected: false,
+            },
+            payload: PalettePayload::Command(PaletteCommand::SplitPane),
+            keywords: &["auto", "smart", "axis", "split pane"],
+            extra_search: Vec::new(),
+        };
+        if let Some(pos) = all.iter().position(|c| {
+            matches!(
+                c.payload,
+                PalettePayload::Command(PaletteCommand::SplitDownWith)
+            )
+        }) {
+            all.insert(pos + 1, candidate);
+        } else {
+            all.push(candidate);
+        }
+    }
     all.extend(settings_palette_candidates(
         active_ctx.capabilities.native_settings_available,
         active_ctx.agent_mode_available,

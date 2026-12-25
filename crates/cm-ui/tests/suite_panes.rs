@@ -86,6 +86,7 @@ fn panes_suite() {
     broadcast_tab_transitions_refresh_label_dismiss_popup_and_clear_draft();
     split_pane_colours_sync_on_focus_live_edit_broadcast_compact_and_reattach();
     split_extent_floor_refuses_sliver_and_clamps_dividers();
+    split_pane_auto_axis_balanced_grid_and_entry_points();
 }
 
 fn active_tab_pane_count(h: &cm_ui::TestHarness) -> i32 {
@@ -7714,4 +7715,180 @@ fn split_extent_floor_refuses_sliver_and_clamps_dividers() {
         (v_div.ui.get_pane_cells().row_data(0).unwrap().h - expected_v_max).abs() < 1e-4,
         "VSplit divider must clamp to minimum height floor"
     );
+}
+
+fn split_pane_auto_axis_balanced_grid_and_entry_points() {
+    let (h, _repo, _provider) = harness();
+    let theme = h.ui.global::<cm_ui::Theme>();
+    let chrome_h = theme.get_pane_chrome_height();
+    let gutter = theme.get_pane_split_gutter();
+    let limits = cm_core::pane::PaneExtentLimits::new(1024.0, 720.0, chrome_h, gutter);
+
+    // 1. 5 consecutive `Split pane` invocations across focused panes in 1024x720
+    //    produce a balanced 6-pane grid where every pane exceeds 160x96 px (~20x5 cells).
+    h.ui.invoke_split_area_resized(1024.0, 720.0);
+    h.ui.invoke_split_pane();
+    pump_ticks(2);
+    // Pin split area after `pane-area` mounts so init timer doesn't overwrite 1024x720.
+    h.ui.invoke_split_area_resized(1024.0, 720.0);
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), 2);
+
+    for focus in [0, 1, 0, 1] {
+        h.ui.invoke_pane_focused(focus);
+        h.ui.invoke_split_pane();
+        pump_ticks(1);
+    }
+    assert_eq!(
+        active_tab_pane_count(&h),
+        cm_core::pane::MAX_PANES as i32,
+        "5 auto-axis splits must fill all MAX_PANES = 6 slots"
+    );
+    for i in 0..h.ui.get_pane_cells().row_count() {
+        let cell = h.ui.get_pane_cells().row_data(i).unwrap();
+        let (cw, ch) = limits.leaf_content_dims(cm_core::pane::PaneRect {
+            pane: cell.pane as usize,
+            x: cell.x,
+            y: cell.y,
+            w: cell.w,
+            h: cell.h,
+        });
+        assert!(
+            cw >= cm_core::pane::MIN_PANE_CONTENT_WIDTH
+                && ch >= cm_core::pane::MIN_PANE_CONTENT_HEIGHT,
+            "balanced grid pane {} ({cw:.1}x{ch:.1}) must exceed 160x96 floor",
+            cell.pane
+        );
+    }
+    let toasts_before = h.ui.get_toasts().row_count();
+    h.ui.invoke_split_pane();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h), cm_core::pane::MAX_PANES as i32);
+    assert_eq!(h.ui.get_toasts().row_count(), toasts_before + 1);
+    assert_eq!(
+        h.ui.get_toasts()
+            .row_data(toasts_before)
+            .unwrap()
+            .message
+            .as_str(),
+        format!(
+            "This tab already has the maximum of {} panes.",
+            cm_core::pane::MAX_PANES
+        )
+    );
+
+    // 2. Repeatedly calling `Split pane` on the newly focused pane refuses the
+    //    5th split in 1024x720 when leaf p4 (251x147) fails both axes under 160x96.
+    let (h_seq, _repo2, _provider2) = harness();
+    h_seq.ui.invoke_split_area_resized(1024.0, 720.0);
+    h_seq.ui.invoke_split_pane();
+    pump_ticks(2);
+    h_seq.ui.invoke_split_area_resized(1024.0, 720.0);
+    pump_ticks(1);
+    for _ in 0..3 {
+        h_seq.ui.invoke_split_pane();
+        pump_ticks(1);
+    }
+    assert_eq!(active_tab_pane_count(&h_seq), 5);
+    let seq_toasts_before = h_seq.ui.get_toasts().row_count();
+    h_seq.ui.invoke_split_pane();
+    pump_ticks(1);
+    assert_eq!(active_tab_pane_count(&h_seq), 5);
+    assert_eq!(h_seq.ui.get_toasts().row_count(), seq_toasts_before + 1);
+    assert_eq!(
+        h_seq
+            .ui
+            .get_toasts()
+            .row_data(seq_toasts_before)
+            .unwrap()
+            .message
+            .as_str(),
+        "Not enough space to split this pane."
+    );
+
+    // 3. SessionActionsMenu and Ctrl+K command palette both expose & trigger `Split pane`.
+    let (h_ui, _repo3, _provider3) = harness();
+    h_ui.ui.invoke_split_area_resized(1024.0, 720.0);
+    h_ui.ui.invoke_open_session_actions();
+    pump_ticks(1);
+    let menu = find_singleton(&h_ui.ui, "SessionActionsMenu");
+    find_descendant_by_label(&menu, "Split pane").invoke_accessible_default_action();
+    pump_ticks(2);
+    assert!(!h_ui.ui.get_session_actions_open());
+    assert_eq!(active_tab_pane_count(&h_ui), 2);
+
+    // Palette triggers `Split pane` on focused tall pane (506x684 -> VSplit).
+    h_ui.ui.invoke_split_area_resized(1024.0, 720.0);
+    pump_ticks(1);
+    for query in ["auto", "smart", "axis", "split pane"] {
+        h_ui.ui.invoke_open_palette();
+        h_ui.ui.invoke_palette_edited(query.into());
+        let actions = h_ui.ui.get_palette_actions();
+        let has_split_pane = (0..actions.row_count())
+            .filter_map(|i| actions.row_data(i))
+            .any(|row| row.label.as_str() == "Split pane");
+        assert!(
+            has_split_pane,
+            "Ctrl+K query {query:?} must surface 'Split pane'"
+        );
+        h_ui.ui.invoke_close_palette();
+    }
+    // Zoom pane 0 (unzoomed 506x684 is tall; zoomed viewport 1024x720 is wide).
+    // Invoking `Split pane` via Ctrl+K must evaluate the unzoomed leaf rect -> VSplit!
+    h_ui.ui.invoke_pane_focused(0);
+    h_ui.ui.invoke_toggle_pane_zoom();
+    pump_ticks(1);
+    assert!(h_ui.ui.get_pane_zoomed());
+    h_ui.ui.invoke_open_palette();
+    h_ui.ui.invoke_palette_edited("split pane".into());
+    let actions = h_ui.ui.get_palette_actions();
+    let idx = (0..actions.row_count())
+        .find(|&i| actions.row_data(i).unwrap().label.as_str() == "Split pane")
+        .expect("Split pane entry in Ctrl+K");
+    h_ui.ui.invoke_palette_activated(idx as i32);
+    pump_ticks(2);
+    assert!(!h_ui.ui.get_pane_zoomed(), "auto-split must restore zoom");
+    assert_eq!(active_tab_pane_count(&h_ui), 3);
+    let cells = h_ui.ui.get_pane_cells();
+    let p0 = (0..cells.row_count())
+        .map(|i| cells.row_data(i).unwrap())
+        .find(|c| c.pane == 0)
+        .expect("pane 0");
+    let p2 = (0..cells.row_count())
+        .map(|i| cells.row_data(i).unwrap())
+        .find(|c| c.pane == 2)
+        .expect("pane 2");
+    assert!(
+        (p0.w - p2.w).abs() < 1e-4 && p2.y > p0.y,
+        "zoomed unzoomed-tall pane must auto-split vertically (VSplit), got p0={p0:?} p2={p2:?}"
+    );
+
+    // Home tab and `!pane-split-available` must hide `Split pane` in Ctrl+K.
+    h_ui.ui.invoke_open_home_tab();
+    pump_ticks(1);
+    assert_eq!(h_ui.ui.get_active_tab(), 0, "Home tab pins at index 0");
+    h_ui.ui.invoke_open_palette();
+    h_ui.ui.invoke_palette_edited("split pane".into());
+    let home_actions = h_ui.ui.get_palette_actions();
+    assert!(
+        !(0..home_actions.row_count())
+            .filter_map(|i| home_actions.row_data(i))
+            .any(|row| row.label.as_str() == "Split pane"),
+        "Home tab must hide 'Split pane' in Ctrl+K"
+    );
+    h_ui.ui.invoke_close_palette();
+
+    h_ui.ui.invoke_request_tab_select(1);
+    h_ui.ui.set_pane_split_available(false);
+    pump_ticks(1);
+    h_ui.ui.invoke_open_palette();
+    h_ui.ui.invoke_palette_edited("split pane".into());
+    let disabled_actions = h_ui.ui.get_palette_actions();
+    assert!(
+        !(0..disabled_actions.row_count())
+            .filter_map(|i| disabled_actions.row_data(i))
+            .any(|row| row.label.as_str() == "Split pane"),
+        "!pane-split-available must hide 'Split pane' in Ctrl+K"
+    );
+    h_ui.ui.invoke_close_palette();
 }

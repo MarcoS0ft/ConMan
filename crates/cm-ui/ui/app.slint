@@ -1354,6 +1354,7 @@ component SessionActionsMenu inherits Rectangle {
     callback rdp-release-modifiers();
     callback rdp-clipboard-paste();
     callback rdp-clipboard-copy();
+    callback split-pane();
     callback split-right();
     callback split-down();
     callback split-right-with();
@@ -1374,7 +1375,7 @@ component SessionActionsMenu inherits Rectangle {
             + (root.terminal-paste-available ? 1 : 0)
         : 0) + (root.rdp ? 6 : 0)
         + ((root.terminal || root.rdp) && root.rdp-clipboard-status != "" ? 1 : 0);
-    property <int> pane-action-count: (root.pane-split-available ? 4 : 0)
+    property <int> pane-action-count: (root.pane-split-available ? 5 : 0)
         + (root.pane-manip-available && root.has-multiple-panes ? 3 : 0)
         + (root.pane-move-available && root.has-multiple-panes ? 1 : 0)
         + (root.pane-move-available && root.has-multiple-panes && root.has-move-target-tabs ? 1 : 0)
@@ -1490,6 +1491,11 @@ component SessionActionsMenu inherits Rectangle {
                     height: 1px;
                     background: Theme.color-stroke;
                 }
+            }
+            if root.pane-split-available : SessionActionItem {
+                label: "Split pane";
+                enabled: root.can-split;
+                activated => { root.split-pane(); }
             }
             if root.pane-split-available : SessionActionItem {
                 label: "Split right";
@@ -3506,6 +3512,7 @@ export component AppWindow inherits Window {
     // Number of detached (background) sessions — shown in palette.
     in property <int> detached-count: 0;
     // Callbacks: split/close/focus/resize.
+    callback split-pane();
     callback split-pane-h();
     callback split-pane-v();
     callback split-pane-h-with();
@@ -6799,6 +6806,7 @@ export component AppWindow inherits Window {
             rdp-clipboard-copy => {
                 root.session-actions-open = false; root.session-rdp-clipboard-copy();
             }
+            split-pane => { root.session-actions-open = false; root.split-pane(); }
             split-right => { root.session-actions-open = false; root.split-pane-h(); }
             split-down => { root.session-actions-open = false; root.split-pane-v(); }
             split-right-with => { root.session-actions-open = false; root.split-pane-h-with(); }

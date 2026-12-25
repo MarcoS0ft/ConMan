@@ -53,7 +53,7 @@ fn terminal_menu_and_split_targeting() {
     h.ui.window()
         .set_size(slint::LogicalSize::new(520.0, 400.0));
     pump_ticks(1);
-    assert_compact_anchored_menu(&h.ui, &menu, "Broadcast input");
+    assert_clamped_anchored_menu(&h.ui, &menu, "Copy Selection", "Broadcast input");
     provider.reply_to_next_terminal_buffer_export(cm_core::TerminalBufferExportReply::Complete {
         owner_content_revision: owner_revision(1),
         text: "captured primary scrollback".to_owned(),
@@ -343,6 +343,7 @@ fn pane_section_gating_and_actionless_session_tab() {
     // Split down with…, Detach session, Broadcast input are present; Close pane
     // is absent until split.
     let menu = open_menu(&h.ui);
+    assert!(find_descendant_by_label_opt(&menu, "Split pane").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Split right").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Split down").is_some());
     assert!(find_descendant_by_label_opt(&menu, "Split right with\u{2026}").is_some());
@@ -395,6 +396,7 @@ fn pane_section_gating_and_actionless_session_tab() {
     h.ui.set_pane_move_available(false);
     h.ui.set_pane_detach_available(false);
     pump_ticks(1);
+    assert!(find_descendant_by_label_opt(&menu, "Split pane").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Split right").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Split down").is_none());
     assert!(find_descendant_by_label_opt(&menu, "Split right with\u{2026}").is_none());
@@ -467,12 +469,12 @@ fn compact_viewport_clamps_split_menu_without_overlapping_tab_strip() {
     assert!(!h.ui.get_session_actions_open());
     assert!(h.ui.get_broadcast_active());
 
-    // 2) Split RDP tab + second target tab (18 actions visible, focused on RDP pane):
-    //    - At 900x568, exact natural height (511px <= 512px available) with no scrolling.
+    // 2) Split RDP tab + second target tab (19 actions visible, focused on RDP pane):
+    //    - At 900x600, exact natural height (538px <= 544px available) with no scrolling.
     //    - At 520x400, clamped cleanly below tab strip (y >= 40px, y + height <= 400px).
     let (h, _repo, provider) = harness();
     h.ui.window()
-        .set_size(slint::LogicalSize::new(900.0, 568.0));
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
     h.ui.invoke_quick_connect();
     h.ui.set_qc_kind(1);
     h.ui.set_qc_host("rdp-compact.example.invalid".into());
