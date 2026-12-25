@@ -3315,6 +3315,7 @@ pub(super) fn do_close_pane(
     sessions::render_active_structural(&mut st, ui);
     st.wake_if_live();
     refresh_pane_move_targets_for_state(&st, tab_model, ui);
+    sessions::resync_open_session_actions(&st, ui);
     drop(st);
     // The pane model and root image have now been replaced or cleared.
     drop(retired_frame);
@@ -3670,6 +3671,9 @@ pub(super) fn refresh_pane_move_targets_for_state(
             };
             tab_model.set_row_data(src_idx, row);
         }
+    }
+    if ui.get_tab_list_open() {
+        crate::overlay_search::refresh_tab_list(ui);
     }
 }
 

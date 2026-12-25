@@ -125,6 +125,8 @@ fn show_confirmation(
     // owning keyboard input; subsequent modal-time presses are swallowed by
     // the paired guards below.
     ui.invoke_rdp_release_keys();
+    ui.invoke_dismiss_tab_list();
+    ui.invoke_dismiss_session_actions();
     // Cancel is the safe initial action. Reset through a sentinel so opening
     // consecutive dialogs still runs the Slint focus transfer.
     ui.set_close_confirm_focus_index(-1);

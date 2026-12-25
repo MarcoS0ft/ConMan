@@ -6817,7 +6817,10 @@ fn wire_session_actions(ui: &AppWindow, shared: &SharedUiState) {
         let weak = ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_settings_page_open() || ui.get_launchpad_open() {
+            if ui.get_blocking_modal_open()
+                || ui.get_settings_page_open()
+                || ui.get_launchpad_open()
+            {
                 ui.invoke_dismiss_session_actions();
                 return;
             }

@@ -62,6 +62,7 @@ fn shell_suite() {
     tab_strip_overflow_scrolls_by_chevrons_and_wheel_without_switching();
     tab_strip_all_tabs_popup_and_palette_select_duplicate_titles_by_index();
     all_tabs_search_filter_keyboard_and_bounds();
+    all_tabs_live_exit_refresh_close_confirm_and_direct_close_focus();
     tab_strip_new_tab_button_gating_and_context_menu_actions();
 }
 
@@ -2148,4 +2149,114 @@ fn terminal_snapshot_shell() -> cm_core::GridSnapshot {
         scroll_offset: 0,
         mouse_tracking: false,
     }
+}
+
+fn all_tabs_live_exit_refresh_close_confirm_and_direct_close_focus() {
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 600.0));
+    provider.publish_terminal_grid(0, terminal_snapshot_shell());
+
+    // Script tab 1 (earlier index) so we can exit it asynchronously while All tabs is open.
+    let exiting_status = Arc::new(Mutex::new(SessionStatus::Connected));
+    provider.script_next_local(exiting_status.clone());
+    while h.ui.get_tabs().row_count() < 12 {
+        h.ui.invoke_new_tab();
+    }
+    pump_ticks(1);
+
+    h.ui.invoke_open_tab_rename(1);
+    h.ui.invoke_commit_tab_rename("cluster-alpha".into());
+    h.ui.invoke_open_tab_rename(5);
+    h.ui.invoke_commit_tab_rename("cluster-target".into());
+    h.ui.invoke_request_tab_select(0);
+    pump_ticks(1);
+
+    // 1. Live background tab exit at idx < target while All tabs is open & filtered:
+    //    ghost row disappears and Enter selects the surviving tab ("cluster-target").
+    let all_tabs_btn = find_by_id(&h.ui, "AppWindow::tab-list-btn");
+    all_tabs_btn.invoke_accessible_default_action();
+    pump_ticks(2);
+    assert!(h.ui.get_tab_list_open());
+    for ch in "cluster".chars() {
+        let s: slint::SharedString = ch.to_string().into();
+        h.ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: s.clone() });
+        h.ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: s });
+    }
+    pump_ticks(1);
+    let before = h.ui.get_tab_list_entries();
+    assert_eq!(before.row_count(), 2);
+    assert_eq!(before.row_data(0).unwrap().title.as_str(), "cluster-alpha");
+    assert_eq!(before.row_data(1).unwrap().title.as_str(), "cluster-target");
+    assert_eq!(before.row_data(1).unwrap().tab_idx, 5);
+
+    *exiting_status.lock().unwrap() = SessionStatus::Exited(cm_core::ExitStatus {
+        success: true,
+        code: 0,
+    });
+    pump_ticks(3);
+
+    let after = h.ui.get_tab_list_entries();
+    assert_eq!(
+        after.row_count(),
+        1,
+        "exited background tab must disappear immediately from filtered All tabs"
+    );
+    assert_eq!(after.row_data(0).unwrap().title.as_str(), "cluster-target");
+    assert_eq!(after.row_data(0).unwrap().tab_idx, 4);
+
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Return.into(),
+    });
+    pump_ticks(2);
+    assert!(!h.ui.get_tab_list_open());
+    assert_eq!(h.ui.get_active_tab(), 4);
+    assert_eq!(
+        h.ui.get_tabs().row_data(4).unwrap().title.as_str(),
+        "cluster-target",
+        "Enter after earlier tab exit must select the surviving target tab"
+    );
+
+    // 2. Direct set_tab_list_open(false) while search has focus must NOT strand EditableFocus.
+    all_tabs_btn.invoke_accessible_default_action();
+    pump_ticks(2);
+    assert!(h.ui.get_editable_focus_active());
+    h.ui.set_tab_list_open(false);
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_editable_focus_active(),
+        "direct set_tab_list_open(false) must release EditableFocus"
+    );
+
+    // 3. CloseRequested while TabListMenu has search focus dismisses popup cleanly
+    //    and routes Escape to CloseConfirmationDialog without stealing focus.
+    all_tabs_btn.invoke_accessible_default_action();
+    pump_ticks(2);
+    assert!(h.ui.get_tab_list_open());
+    assert!(h.ui.get_editable_focus_active());
+    h.ui.window().dispatch_event(WindowEvent::CloseRequested);
+    pump_ticks(2);
+    assert!(
+        !h.ui.get_tab_list_open(),
+        "blocking modal must dismiss TabListMenu"
+    );
+    assert!(h.ui.get_close_confirm_open());
+    assert!(!h.ui.get_editable_focus_active());
+
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    pump_ticks(2);
+    assert!(
+        !h.ui.get_close_confirm_open(),
+        "Escape must dismiss CloseConfirmationDialog cleanly"
+    );
 }

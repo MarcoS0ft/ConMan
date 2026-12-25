@@ -522,6 +522,34 @@ pub(super) fn focused_session_kind(st: &State) -> FocusedSessionKind {
     }
 }
 
+fn sync_session_actions_from_state(st: &State, ui: &AppWindow) -> bool {
+    let kind = focused_session_kind(st);
+    let is_session_tab = st.tabs.get(st.active).is_some_and(|tab| !tab.is_empty)
+        && !ui.get_launchpad_open()
+        && !ui.get_settings_page_open();
+    panes::refresh_has_move_target_tabs(st, ui);
+    ui.set_session_actions_terminal(matches!(kind, FocusedSessionKind::Terminal { .. }));
+    ui.set_session_actions_rdp(kind == FocusedSessionKind::Rdp);
+    ui.set_session_actions_has_selection(matches!(
+        kind,
+        FocusedSessionKind::Terminal {
+            has_selection: true
+        }
+    ));
+    is_session_tab
+}
+
+pub(super) fn resync_open_session_actions(st: &State, ui: &AppWindow) {
+    if !ui.get_session_actions_open() {
+        return;
+    }
+    if sync_session_actions_from_state(st, ui) {
+        crate::overlay_search::refresh_session_actions(ui);
+    } else {
+        ui.invoke_dismiss_session_actions();
+    }
+}
+
 fn wire_session_actions(ctx: &Ctx) {
     crate::overlay_search::wire_searchable_overlays(&ctx.ui);
     ctx.ui.on_open_session_actions({
@@ -529,23 +557,14 @@ fn wire_session_actions(ctx: &Ctx) {
         let weak = ctx.ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            let (kind, is_session_tab) = {
+            if ui.get_blocking_modal_open() {
+                ui.invoke_dismiss_session_actions();
+                return;
+            }
+            let is_session_tab = {
                 let st = state.borrow();
-                let kind = focused_session_kind(&st);
-                let is_session_tab = st.tabs.get(st.active).is_some_and(|tab| !tab.is_empty)
-                    && !ui.get_launchpad_open()
-                    && !ui.get_settings_page_open();
-                panes::refresh_has_move_target_tabs(&st, &ui);
-                (kind, is_session_tab)
+                sync_session_actions_from_state(&st, &ui)
             };
-            ui.set_session_actions_terminal(matches!(kind, FocusedSessionKind::Terminal { .. }));
-            ui.set_session_actions_rdp(kind == FocusedSessionKind::Rdp);
-            ui.set_session_actions_has_selection(matches!(
-                kind,
-                FocusedSessionKind::Terminal {
-                    has_selection: true
-                }
-            ));
             if is_session_tab {
                 ui.set_session_actions_query(SharedString::default());
                 ui.set_session_actions_selected(0);
@@ -3710,6 +3729,9 @@ fn fail_reconnect_in_place(
     if let Some(mut item) = tab_model.row_data(tab_idx) {
         item.status = SharedString::from("error");
         tab_model.set_row_data(tab_idx, item);
+        if ui.get_tab_list_open() {
+            crate::overlay_search::refresh_tab_list(ui);
+        }
     }
     set_error_overlay(ui, &reason);
 }
@@ -4181,6 +4203,9 @@ pub(super) fn reconnect_rdp_tab(
                 }
                 item.status = SharedString::from("connecting");
                 tab_model.set_row_data(tab_idx, item);
+                if ui.get_tab_list_open() {
+                    crate::overlay_search::refresh_tab_list(ui);
+                }
             }
             ui.set_session_identity(SharedString::from(display_label));
             ui.set_overlay_connecting(true);
@@ -4295,6 +4320,9 @@ pub(super) fn reconnect_ssh_tab(
                 }
                 item.status = SharedString::from("connecting");
                 tab_model.set_row_data(tab_idx, item);
+                if ui.get_tab_list_open() {
+                    crate::overlay_search::refresh_tab_list(ui);
+                }
             }
             ui.set_session_identity(SharedString::from(display_label));
             ui.set_overlay_connecting(true);
@@ -4376,6 +4404,9 @@ pub(super) fn reconnect_telnet_tab(
                 }
                 item.status = SharedString::from("connecting");
                 tab_model.set_row_data(tab_idx, item);
+                if ui.get_tab_list_open() {
+                    crate::overlay_search::refresh_tab_list(ui);
+                }
             }
             ui.set_session_identity(SharedString::from(display_label));
             ui.set_overlay_connecting(true);
@@ -4718,6 +4749,7 @@ fn tick_tab(
                 ui.set_terminal_search_open(false);
                 search::refresh_search_ui_from(ui, st);
             }
+            resync_open_session_actions(st, ui);
         }
         panes::refresh_pane_move_targets_for_state(st, tab_model, ui);
     }
@@ -4785,6 +4817,9 @@ fn tick_tab(
         }
         item.status = SharedString::from(dot);
         tab_model.set_row_data(i, item);
+        if ui.get_tab_list_open() {
+            crate::overlay_search::refresh_tab_list(ui);
+        }
         had_activity = true;
 
         // #4: refresh the connection tree's live-status overlay right
@@ -5601,6 +5636,7 @@ fn tick(
         let status = st.tabs[active].primary_pane().session.status();
         overlays::update_overlays_from_status(ui, &st.tabs[active], &status);
         render_active_structural(&mut st, ui);
+        resync_open_session_actions(&st, ui);
     }
 
     let (has_connecting, can_hibernate) = st.redraw_idle_eligibility();

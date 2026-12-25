@@ -22,6 +22,7 @@ fn contextual_session_actions_suite() {
     pane_section_gating_and_actionless_session_tab();
     compact_viewport_clamps_split_menu_without_overlapping_tab_strip();
     searchable_session_actions_filter_focus_and_rdp_safety();
+    session_actions_review_regressions();
 }
 
 fn open_menu(ui: &cm_ui::AppWindow) -> i_slint_backend_testing::ElementHandle {
@@ -854,4 +855,96 @@ fn searchable_session_actions_filter_focus_and_rdp_safety() {
         vec![(true, 0x01, false), (false, 0x01, false)],
         "normal Escape after close must forward KeyDown+KeyUp to RDP"
     );
+}
+
+fn session_actions_review_regressions() {
+    // 1. Direct set_session_actions_open(false) releases EditableFocus cleanly.
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 680.0));
+    provider.publish_terminal_grid(0, terminal_snapshot());
+    pump_ticks(1);
+
+    let _menu = open_menu(&h.ui);
+    pump_ticks(2);
+    assert!(h.ui.get_editable_focus_active());
+    h.ui.set_session_actions_open(false);
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_editable_focus_active(),
+        "direct set_session_actions_open(false) must release EditableFocus"
+    );
+
+    // 2. CloseRequested while SessionActionsMenu has search focus dismisses the
+    //    menu cleanly, ignores open-session-actions while modal is open, and
+    //    routes Enter to CloseConfirmationDialog's safe Cancel button.
+    let _menu = open_menu(&h.ui);
+    pump_ticks(2);
+    assert!(h.ui.get_session_actions_open());
+    assert!(h.ui.get_editable_focus_active());
+    h.ui.window().dispatch_event(WindowEvent::CloseRequested);
+    pump_ticks(2);
+    assert!(
+        !h.ui.get_session_actions_open(),
+        "blocking modal must dismiss SessionActionsMenu"
+    );
+    assert!(h.ui.get_close_confirm_open());
+    assert!(!h.ui.get_editable_focus_active());
+
+    h.ui.invoke_open_session_actions();
+    pump_ticks(1);
+    assert!(
+        !h.ui.get_session_actions_open(),
+        "open_session_actions must be ignored while blocking modal is open"
+    );
+
+    assert_eq!(h.ui.get_close_confirm_focus_index(), 1);
+    dispatch_key_pair(&h.ui, Key::Return);
+    pump_ticks(2);
+    assert!(
+        !h.ui.get_close_confirm_open(),
+        "Return must activate Cancel on CloseConfirmationDialog"
+    );
+
+    // 3. Async pane exit while SessionActionsMenu is open resyncs terminal/rdp flags
+    //    and refreshes visible entries from Terminal to the surviving RDP pane.
+    let (h, _repo, provider) = harness();
+    h.ui.window()
+        .set_size(slint::LogicalSize::new(900.0, 680.0));
+    h.ui.invoke_quick_connect();
+    h.ui.set_qc_kind(1);
+    h.ui.set_qc_host("rdp-resync.example.invalid".into());
+    h.ui.set_qc_username("synthetic-user".into());
+    h.ui.set_qc_secret("synthetic-password".into());
+    h.ui.invoke_qc_connect();
+    pump_ticks(2);
+    assert_eq!(provider.rdp_connect_count(), 1);
+
+    let term_status = std::sync::Arc::new(std::sync::Mutex::new(cm_core::SessionStatus::Connected));
+    provider.script_next_local(term_status.clone());
+    h.ui.invoke_split_pane_h();
+    assert!(h.ui.get_palette_open());
+    h.ui.invoke_palette_activated(0); // Local shell in pane 1
+    pump_ticks(2);
+    assert_eq!(h.ui.get_active_pane(), 1);
+
+    let menu = open_menu(&h.ui);
+    pump_ticks(2);
+    assert!(h.ui.get_session_actions_terminal());
+    assert!(!h.ui.get_session_actions_rdp());
+    assert!(find_descendant_by_label_opt(&menu, "Copy Visible Screen").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Send Alt+Tab").is_none());
+
+    *term_status.lock().unwrap() = cm_core::SessionStatus::Exited(cm_core::ExitStatus {
+        success: true,
+        code: 0,
+    });
+    pump_ticks(3);
+    assert!(h.ui.get_session_actions_open());
+    assert!(
+        !h.ui.get_session_actions_terminal() && h.ui.get_session_actions_rdp(),
+        "async exit of focused Terminal pane must resync SessionActionsMenu to surviving RDP pane"
+    );
+    assert!(find_descendant_by_label_opt(&menu, "Send Alt+Tab").is_some());
+    assert!(find_descendant_by_label_opt(&menu, "Copy Visible Screen").is_none());
 }

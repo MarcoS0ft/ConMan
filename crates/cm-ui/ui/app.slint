@@ -1261,6 +1261,12 @@ component TabListMenu inherits Rectangle {
         }
     }
 
+    changed open => {
+        if (!root.open) {
+            open-focus-timer.running = false;
+        }
+    }
+
     changed open-revision => {
         if (root.open) {
             root.selected-index = 0;
@@ -1611,6 +1617,12 @@ component SessionActionsMenu inherits Rectangle {
     init => {
         if (root.open) {
             open-focus-timer.running = true;
+        }
+    }
+
+    changed open => {
+        if (!root.open) {
+            open-focus-timer.running = false;
         }
     }
 
@@ -3568,6 +3580,11 @@ export component AppWindow inherits Window {
 
     // ── Session / tabs ──────────────────────
     in property <[TabItem]> tabs;
+    changed tabs => {
+        if (root.tab-list-open) {
+            root.tab-list-refresh();
+        }
+    }
     in property <int>       active-tab;
     in property <bool>      new-tab-available: false;
     in property <bool>      tab-management-available: false;
@@ -3584,6 +3601,14 @@ export component AppWindow inherits Window {
             root.tab-list-open-revision += 1;
             root.tab-list-refresh();
         } else {
+            if (root.tab-list-search-focused) {
+                if (!root.blocking-modal-open) {
+                    global-shortcuts.focus();
+                }
+                if (root.tab-list-search-focused) {
+                    EditableFocus.report(false);
+                }
+            }
             root.tab-list-search-focused = false;
             root.tab-list-query = "";
             root.tab-list-selected = 0;
@@ -3602,7 +3627,12 @@ export component AppWindow inherits Window {
     dismiss-tab-list => {
         if (root.tab-list-open) {
             if (root.tab-list-search-focused) {
-                global-shortcuts.focus();
+                if (!root.blocking-modal-open) {
+                    global-shortcuts.focus();
+                }
+                if (root.tab-list-search-focused) {
+                    EditableFocus.report(false);
+                }
             }
             root.tab-list-search-focused = false;
             root.tab-list-open = false;
@@ -3660,6 +3690,9 @@ export component AppWindow inherits Window {
         root.divider-drag-active = false;
         root.cancel-active-drags();
         root.scroll-tab-into-view(root.active-tab);
+        if (root.tab-list-open) {
+            root.tab-list-refresh();
+        }
     }
     changed tab-scroll-reveal-rev => {
         root.scroll-tab-into-view(root.active-tab);
@@ -3893,6 +3926,14 @@ export component AppWindow inherits Window {
             root.session-actions-open-revision += 1;
             root.session-actions-refresh();
         } else {
+            if (root.session-actions-search-focused) {
+                if (!root.blocking-modal-open) {
+                    global-shortcuts.focus();
+                }
+                if (root.session-actions-search-focused) {
+                    EditableFocus.report(false);
+                }
+            }
             root.session-actions-search-focused = false;
             root.session-actions-query = "";
             root.session-actions-selected = 0;
@@ -3914,7 +3955,12 @@ export component AppWindow inherits Window {
     dismiss-session-actions => {
         if (root.session-actions-open) {
             if (root.session-actions-search-focused) {
-                global-shortcuts.focus();
+                if (!root.blocking-modal-open) {
+                    global-shortcuts.focus();
+                }
+                if (root.session-actions-search-focused) {
+                    EditableFocus.report(false);
+                }
             }
             root.session-actions-search-focused = false;
             root.session-actions-open = false;
@@ -4278,6 +4324,12 @@ export component AppWindow inherits Window {
         || root.tab-rename-open
         || root.layout-name-open
         || root.group-grid-confirm-open;
+    changed blocking-modal-open => {
+        if (self.blocking-modal-open) {
+            root.dismiss-tab-list();
+            root.dismiss-session-actions();
+        }
+    }
 
     // ── Settings page overlay (Decision C3) ──────────────────────────
     in-out property <bool> settings-page-open: false;
@@ -6831,6 +6883,9 @@ export component AppWindow inherits Window {
                     tooltip-below: true;
                     tooltip-align-right: true;
                     clicked => {
+                        if (root.blocking-modal-open) {
+                            return;
+                        }
                         root.dismiss-session-actions();
                         if (root.tab-list-open) {
                             root.dismiss-tab-list();
@@ -7197,7 +7252,7 @@ export component AppWindow inherits Window {
     // Focused-pane actions live in one pinned tab-strip menu rather than
     // permanent pane chrome. The full-window click catcher gives predictable
     // click-out dismissal while the menu is open.
-    if root.tab-list-open : tab-list-layer := Rectangle {
+    if root.tab-list-open && !root.blocking-modal-open : tab-list-layer := Rectangle {
         x: 0px; y: 0px;
         width: root.width; height: root.height;
         background: transparent;
@@ -7205,7 +7260,7 @@ export component AppWindow inherits Window {
             clicked => { root.dismiss-tab-list(); }
         }
         tab-list-menu := TabListMenu {
-            open: root.tab-list-open;
+            open: root.tab-list-open && !root.blocking-modal-open;
             open-revision: root.tab-list-open-revision;
             width: min(280px, max(0px, root.resolved-window-width * 1px - Theme.space-3 * 2));
             max-height: min(360px, max(120px, root.resolved-window-height * 1px - (40px + Theme.space-1) - Theme.space-3));
@@ -7246,7 +7301,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    if root.session-actions-open : session-actions-layer := Rectangle {
+    if root.session-actions-open && !root.blocking-modal-open : session-actions-layer := Rectangle {
         x: 0px; y: 0px;
         width: root.width; height: root.height;
         background: transparent;
@@ -7254,7 +7309,7 @@ export component AppWindow inherits Window {
             clicked => { root.dismiss-session-actions(); }
         }
         session-actions-menu := SessionActionsMenu {
-            open: root.session-actions-open;
+            open: root.session-actions-open && !root.blocking-modal-open;
             open-revision: root.session-actions-open-revision;
             width: min(270px, max(0px, root.resolved-window-width * 1px - Theme.space-3 * 2));
             max-height: max(120px, root.resolved-window-height * 1px - (40px + Theme.space-1) - Theme.space-3);
