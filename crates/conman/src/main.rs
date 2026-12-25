@@ -216,11 +216,10 @@ fn main() -> ExitCode {
         }
     };
 
-    // Open storage *before* the renderer probe so the legacy SQLite
-    // renderer-probe cache can be consulted (read-only fallback for prior
-    // installs; new probed verdicts write only to the machine-local cache
-    // file). Path preparation and `SqliteRepository::open` do not add any
-    // further background work. The
+    // Open storage *before* the renderer probe so any stale legacy SQLite
+    // `render.probe-cache` pin can be detected and self-cleared after an
+    // automatic probe run (never honored for resolution). Path preparation and
+    // `SqliteRepository::open` do not add any further background work. The
     // only live worker is the deliberately environment-blind single-instance
     // responder; see `render_backend::force_software_backend`'s invariant.
     let db_path = match prepare_app_db_path(startup_paths.database_path.clone()) {
@@ -250,8 +249,8 @@ fn main() -> ExitCode {
     // environment. See `render_backend::force_software_backend`'s full
     // invariant. Precedence: explicit `SLINT_BACKEND` env > explicit
     // text-config preference > machine-local probe cache (keyed by build +
-    // primary DXGI adapter ID, falling back to legacy SQLite software-only
-    // cache) > fresh probe (reusing the single DXGI preflight snapshot).
+    // primary DXGI adapter ID) > fresh probe (reusing the single DXGI
+    // preflight snapshot).
     let renderer_resolve_started = std::time::Instant::now();
     let needs_auto_probe = std::env::var_os("SLINT_BACKEND").is_none()
         && loaded_settings.settings.renderer_backend == cm_core::RendererBackend::Auto;
@@ -266,8 +265,7 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let cached_renderer =
-        render_backend::effective_cached_renderer(local_cached_renderer, db_cached_renderer);
+    let cached_renderer = render_backend::effective_cached_renderer(local_cached_renderer);
     let renderer_decision = render_backend::resolve_with_preflight(
         loaded_settings.settings.renderer_backend,
         cached_renderer,
@@ -365,10 +363,10 @@ fn main() -> ExitCode {
 
     // Persist fresh auto-probe verdicts only in the machine-local cache file
     // (`renderer-probe-v1.txt`, schema v3 with build + DXGI adapter ID).
-    // `persist_decision` never writes newly probed `Software` verdicts into
-    // portable SQLite `app_state`; it only clears a stale legacy pin after a
-    // successful `CONMAN_RENDER_REPROBE`. Explicit user `Software` preferences
-    // live in `conman.ini` and are unaffected.
+    // `persist_decision` never writes probed verdicts into portable SQLite
+    // `app_state`; it clears any stale legacy `render.probe-cache` pin back to
+    // `Auto` on any automatic run without needing `CONMAN_RENDER_REPROBE`.
+    // Explicit user `Software` preferences live in `conman.ini`.
     if let Some(new_local) =
         render_backend::persist_local_cache_decision(&renderer_decision, local_cached_renderer)
         && let Err(error) = render_backend::save_local_cache(&probe_fingerprint, new_local)

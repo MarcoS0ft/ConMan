@@ -100,7 +100,7 @@ const UNAVAILABLE_DXGI_ADAPTER: &str = "n/a";
 
 /// Deterministic `dxgi_adapter` fingerprint value on Windows when DXGI
 /// enumerates cleanly and reports zero adapters.
-#[cfg(target_os = "windows")]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const NO_DXGI_ADAPTER: &str = "none";
 
 /// Formats a DXGI adapter identity as `0x<vendor_id>:0x<device_id>` using
@@ -233,6 +233,64 @@ impl HardwareGpuPreflight {
     }
 }
 
+/// Pure descriptor summary passed to [`classify_dxgi_adapters`].
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct DxgiAdapterInfo {
+    name: String,
+    vendor_id: u32,
+    device_id: u32,
+    flags: u32,
+}
+
+/// Pure cross-platform classification outcome matching
+/// [`HardwareGpuPreflight`]'s adapter-ordering contract.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum DxgiPreflightClassification {
+    HardwarePresent { adapter_id: String },
+    SoftwareOnly { reason: String, adapter_id: String },
+}
+
+/// Classifies an ordered DXGI adapter list.
+///
+/// Always fingerprints the **primary** desktop adapter (index `0`, or
+/// [`NO_DXGI_ADAPTER`] when empty) before checking whether any adapter is
+/// genuine hardware, so a secondary hardware GPU behind a software primary
+/// adapter (`0x1414`) never binds its verdict to the secondary adapter's ID.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn classify_dxgi_adapters(adapters: &[DxgiAdapterInfo]) -> DxgiPreflightClassification {
+    let primary_adapter_id = adapters
+        .first()
+        .map(|a| format_dxgi_adapter_id(a.vendor_id, a.device_id))
+        .unwrap_or_else(|| NO_DXGI_ADAPTER.to_owned());
+
+    let mut software_adapters = Vec::new();
+    for adapter in adapters {
+        if is_hardware_dxgi_adapter(adapter.vendor_id, adapter.flags) {
+            return DxgiPreflightClassification::HardwarePresent {
+                adapter_id: primary_adapter_id,
+            };
+        }
+        software_adapters.push(format!(
+            "{} (vendor=0x{:04x}, device=0x{:04x}, flags=0x{:x})",
+            adapter.name, adapter.vendor_id, adapter.device_id, adapter.flags
+        ));
+    }
+
+    let reason = if software_adapters.is_empty() {
+        "DXGI preflight found no graphics adapters".to_owned()
+    } else {
+        format!(
+            "DXGI preflight found only software adapters: {}",
+            software_adapters.join(", ")
+        )
+    };
+    DxgiPreflightClassification::SoftwareOnly {
+        reason,
+        adapter_id: primary_adapter_id,
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows_dxgi {
     use std::ffi::c_void;
@@ -244,7 +302,8 @@ mod windows_dxgi {
     use windows_sys::core::{BOOL, GUID, HRESULT, IUnknown_Vtbl};
 
     use super::{
-        HardwareGpuPreflight, NO_DXGI_ADAPTER, format_dxgi_adapter_id, is_hardware_dxgi_adapter,
+        DxgiAdapterInfo, DxgiPreflightClassification, HardwareGpuPreflight, classify_dxgi_adapters,
+        is_hardware_dxgi_adapter,
     };
 
     /// Upper bound on DXGI adapter enumeration so a misbehaving driver cannot
@@ -436,8 +495,7 @@ mod windows_dxgi {
         }
         let factory = ComPtr(factory_ptr);
 
-        let mut first_adapter_id: Option<String> = None;
-        let mut software_adapters: Vec<String> = Vec::new();
+        let mut adapters: Vec<DxgiAdapterInfo> = Vec::new();
         for index in 0..MAX_DXGI_ADAPTERS {
             let mut adapter_ptr: *mut c_void = std::ptr::null_mut();
             #[allow(unsafe_code)]
@@ -476,36 +534,26 @@ mod windows_dxgi {
                 return HardwareGpuPreflight::Unavailable;
             }
 
-            let adapter_id = format_dxgi_adapter_id(desc.vendor_id, desc.device_id);
-            if is_hardware_dxgi_adapter(desc.vendor_id, desc.flags) {
-                return HardwareGpuPreflight::HardwarePresent { adapter_id };
+            let is_hardware = is_hardware_dxgi_adapter(desc.vendor_id, desc.flags);
+            adapters.push(DxgiAdapterInfo {
+                name: decode_utf16_nul(&desc.description),
+                vendor_id: desc.vendor_id,
+                device_id: desc.device_id,
+                flags: desc.flags,
+            });
+            if is_hardware {
+                break;
             }
-            if first_adapter_id.is_none() {
-                first_adapter_id = Some(adapter_id);
-            }
-
-            let name = decode_utf16_nul(&desc.description);
-            software_adapters.push(format!(
-                "{name} (vendor=0x{:04x}, device=0x{:04x}, flags=0x{:x})",
-                desc.vendor_id, desc.device_id, desc.flags
-            ));
         }
 
-        let (reason, adapter_id) = if software_adapters.is_empty() {
-            (
-                "DXGI preflight found no graphics adapters".to_owned(),
-                NO_DXGI_ADAPTER.to_owned(),
-            )
-        } else {
-            (
-                format!(
-                    "DXGI preflight found only software adapters: {}",
-                    software_adapters.join(", ")
-                ),
-                first_adapter_id.unwrap_or_else(|| NO_DXGI_ADAPTER.to_owned()),
-            )
-        };
-        HardwareGpuPreflight::SoftwareOnly { reason, adapter_id }
+        match classify_dxgi_adapters(&adapters) {
+            DxgiPreflightClassification::HardwarePresent { adapter_id } => {
+                HardwareGpuPreflight::HardwarePresent { adapter_id }
+            }
+            DxgiPreflightClassification::SoftwareOnly { reason, adapter_id } => {
+                HardwareGpuPreflight::SoftwareOnly { reason, adapter_id }
+            }
+        }
     }
 }
 
@@ -692,22 +740,19 @@ fn save_local_cache_at(
     Ok(())
 }
 
-/// Combines the machine-local cache verdict with the legacy SQLite `app_state`
-/// cache. A valid machine-local cache (`Accelerated` or `Software`) always
-/// wins; otherwise the portable SQLite database is honored **only** when it
-/// holds `Some(RendererBackend::Software)` (preserving prior learned software
-/// fallbacks on upgraded installs without ever trusting `Accelerated` from a
-/// portable DB).
+/// Normalizes the machine-local probe cache verdict for automatic resolution.
+///
+/// Automatic renderer caching relies strictly on the machine-local
+/// `renderer-probe-v1.txt` file (keyed by build + primary DXGI adapter ID).
+/// Portable SQLite `app_state` rows are never honored for automatic caching;
+/// explicit user-selected `Software` / `Accelerated` preferences remain
+/// honored via `conman.ini`.
 pub(crate) fn effective_cached_renderer(
     local_cache: Option<RendererBackend>,
-    legacy_db_cache: Option<RendererBackend>,
 ) -> Option<RendererBackend> {
     match local_cache {
         Some(backend @ (RendererBackend::Accelerated | RendererBackend::Software)) => Some(backend),
-        _ => match legacy_db_cache {
-            Some(RendererBackend::Software) => Some(RendererBackend::Software),
-            _ => None,
-        },
+        _ => None,
     }
 }
 
@@ -943,8 +988,8 @@ pub(crate) fn resolve_with_preflight(
     cached: Option<RendererBackend>,
     preflight: &HardwareGpuPreflight,
 ) -> RendererDecision {
-    if let Ok(explicit) = std::env::var("SLINT_BACKEND") {
-        return RendererDecision::ExplicitEnv(explicit);
+    if let Some(explicit) = std::env::var_os("SLINT_BACKEND") {
+        return RendererDecision::ExplicitEnv(explicit.to_string_lossy().into_owned());
     }
 
     match configured {
@@ -1014,18 +1059,23 @@ pub(crate) fn resolve_with_preflight(
 ///   RDP session to a real GPU laptop never pins that laptop to software.
 /// - Explicit user-selected `Software` / `Accelerated` preferences live in
 ///   `conman.ini` (Settings) and never flow through this cache.
-/// - The one write permitted is clearing a *stale* legacy `"software"` pin
-///   back to `"auto"` when a `CONMAN_RENDER_REPROBE` run comes up
-///   [`RendererDecision::Accelerated`].
-/// - [`RendererDecision::ExplicitEnv`], [`RendererDecision::Configured`],
-///   [`RendererDecision::Cached`], and [`RendererDecision::Inconclusive`]
-///   never write anything.
+/// - Any automatic run (`Accelerated`, `FallbackForced`, `Cached`, or
+///   `Inconclusive`) clears any remaining legacy `STATE_RENDERER_PROBE_CACHE`
+///   pin back to `Auto` (deleting the row) without requiring
+///   `CONMAN_RENDER_REPROBE`.
+/// - [`RendererDecision::ExplicitEnv`] and [`RendererDecision::Configured`]
+///   never touch the DB cache.
 pub(crate) fn persist_decision(
     decision: &RendererDecision,
-    cached: Option<RendererBackend>,
+    legacy_db_cached: Option<RendererBackend>,
 ) -> Option<RendererBackend> {
     match decision {
-        RendererDecision::Accelerated if cached == Some(RendererBackend::Software) => {
+        RendererDecision::Accelerated
+        | RendererDecision::FallbackForced(_)
+        | RendererDecision::Cached(_)
+        | RendererDecision::Inconclusive(_)
+            if legacy_db_cached.is_some() =>
+        {
             Some(RendererBackend::Auto)
         }
         _ => None,
@@ -1252,7 +1302,8 @@ mod tests {
         assert_eq!(std::env::var("SLINT_BACKEND").as_deref(), Ok("software"));
         set_env("SLINT_BACKEND", None);
 
-        // An explicit SLINT_BACKEND beats any cached value.
+        // An explicit SLINT_BACKEND beats any cached value (including non-UTF-8
+        // values on Unix, matching `main.rs`'s `std::env::var_os` check).
         set_env("SLINT_BACKEND", Some("software"));
         assert!(
             matches!(
@@ -1265,6 +1316,29 @@ mod tests {
             ),
             "explicit SLINT_BACKEND must win over the cache"
         );
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let raw = OsString::from_vec(vec![b's', b'o', b'f', b't', 0xff]);
+            #[allow(unsafe_code)]
+            // SAFETY: single-threaded sequential test function (see `set_env`).
+            unsafe {
+                std::env::set_var("SLINT_BACKEND", raw);
+            }
+            assert!(
+                matches!(
+                    resolve_with_preflight(
+                        RendererBackend::Auto,
+                        Some(RendererBackend::Accelerated),
+                        &preflight
+                    ),
+                    RendererDecision::ExplicitEnv(ref v) if v == "soft\u{fffd}"
+                ),
+                "non-UTF-8 SLINT_BACKEND must be honored via var_os lossy conversion"
+            );
+        }
         set_env("SLINT_BACKEND", None);
 
         // Machine-local cache file round-trip into `resolve_with_preflight`
@@ -1280,7 +1354,7 @@ mod tests {
             matches!(
                 resolve_with_preflight(
                     RendererBackend::Auto,
-                    effective_cached_renderer(loaded_accelerated, None),
+                    effective_cached_renderer(loaded_accelerated),
                     &preflight
                 ),
                 RendererDecision::Cached(RendererBackend::Accelerated)
@@ -1295,12 +1369,68 @@ mod tests {
             matches!(
                 resolve_with_preflight(
                     RendererBackend::Auto,
-                    effective_cached_renderer(loaded_software, None),
+                    effective_cached_renderer(loaded_software),
                     &preflight
                 ),
                 RendererDecision::Cached(RendererBackend::Software)
             ),
             "machine-local software cache must resolve as Cached(Software)"
+        );
+        set_env("SLINT_BACKEND", None);
+
+        // Legacy DB `Some(Software)` does NOT block re-probing on schema v2 -> v3
+        // miss OR 0x1414 -> 0x10de adapter change even WITHOUT CONMAN_RENDER_REPROBE,
+        // and persist_decision self-clears the legacy pin.
+        let legacy_v2_file = temp_cache.path().join("legacy-v2-probe.txt");
+        let v2_payload = format!(
+            "schema = 2\nversion = {}\ngit_sha = {}\ntarget = {}\nbackend = software\n",
+            fp.version, fp.git_sha, fp.target
+        );
+        fs::write(&legacy_v2_file, v2_payload).expect("write legacy v2 cache");
+        let v2_loaded = load_local_cache_at(&legacy_v2_file, &fp);
+        assert_eq!(v2_loaded, None);
+        let v2_reprobed = resolve_with_preflight(
+            RendererBackend::Auto,
+            effective_cached_renderer(v2_loaded),
+            &preflight,
+        );
+        assert!(
+            !matches!(v2_reprobed, RendererDecision::Cached(_)),
+            "schema v2 miss must re-probe without CONMAN_RENDER_REPROBE even if DB had Software"
+        );
+        assert_eq!(
+            persist_decision(&v2_reprobed, Some(RendererBackend::Software)),
+            Some(RendererBackend::Auto),
+            "schema v2 miss re-probe must self-clear legacy DB Software pin"
+        );
+        set_env("SLINT_BACKEND", None);
+
+        let warp_fp = ProbeFingerprint {
+            dxgi_adapter: "0x1414:0x008c",
+            ..fp
+        };
+        let gpu_fp = ProbeFingerprint {
+            dxgi_adapter: "0x10de:0x2484",
+            ..fp
+        };
+        let adapter_file = temp_cache.path().join("adapter-change-probe.txt");
+        save_local_cache_at(&adapter_file, &warp_fp, RendererBackend::Software)
+            .expect("save WARP software cache");
+        let adapter_loaded = load_local_cache_at(&adapter_file, &gpu_fp);
+        assert_eq!(adapter_loaded, None);
+        let adapter_reprobed = resolve_with_preflight(
+            RendererBackend::Auto,
+            effective_cached_renderer(adapter_loaded),
+            &preflight,
+        );
+        assert!(
+            !matches!(adapter_reprobed, RendererDecision::Cached(_)),
+            "0x1414 -> 0x10de change must re-probe without CONMAN_RENDER_REPROBE even if DB had Software"
+        );
+        assert_eq!(
+            persist_decision(&adapter_reprobed, Some(RendererBackend::Software)),
+            Some(RendererBackend::Auto),
+            "adapter change re-probe must self-clear legacy DB Software pin"
         );
         set_env("SLINT_BACKEND", None);
 
@@ -1311,7 +1441,7 @@ mod tests {
         set_env("CONMAN_RENDER_REPROBE", Some("1"));
         let reprobed = resolve_with_preflight(
             RendererBackend::Auto,
-            effective_cached_renderer(loaded_accelerated, None),
+            effective_cached_renderer(loaded_accelerated),
             &preflight,
         );
         assert!(
@@ -1340,89 +1470,15 @@ mod tests {
     // parallel with everything else in this module.
 
     #[test]
-    fn persist_decision_never_persists_a_fresh_accelerated_probe() {
-        // The headline safety invariant: a probe that comes up Accelerated
-        // must NEVER be persisted - that's exactly what would crash a
-        // GPU-less machine that later imports/inherits this DB.
+    fn persist_decision_never_persists_new_verdicts_and_self_clears_legacy_db_pins() {
+        // With no legacy DB row, automatic runs never write to portable SQLite.
         assert_eq!(persist_decision(&RendererDecision::Accelerated, None), None);
         assert_eq!(
-            persist_decision(&RendererDecision::Accelerated, Some(RendererBackend::Auto)),
+            persist_decision(&RendererDecision::FallbackForced("boom".to_owned()), None),
             None
         );
         assert_eq!(
-            persist_decision(
-                &RendererDecision::Accelerated,
-                Some(RendererBackend::Accelerated)
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn persist_decision_does_not_write_auto_detected_software_to_portable_db() {
-        let decision = RendererDecision::FallbackForced("boom".to_owned());
-        assert_eq!(persist_decision(&decision, None), None);
-        assert_eq!(
-            persist_decision(&decision, Some(RendererBackend::Auto)),
-            None
-        );
-        assert_eq!(
-            persist_decision(&decision, Some(RendererBackend::Accelerated)),
-            None
-        );
-        assert_eq!(
-            persist_decision(&decision, Some(RendererBackend::Software)),
-            None
-        );
-    }
-
-    #[test]
-    fn persist_decision_clears_a_stale_software_cache_on_reprobe_accelerated() {
-        // Only reachable via CONMAN_RENDER_REPROBE (see resolve's cache
-        // precedence): a stale "software" pin, reprobed, now comes up
-        // Accelerated - clear the cache to "auto" so future launches probe
-        // fresh instead of staying stuck in software.
-        assert_eq!(
-            persist_decision(
-                &RendererDecision::Accelerated,
-                Some(RendererBackend::Software)
-            ),
-            Some(RendererBackend::Auto)
-        );
-    }
-
-    #[test]
-    fn persist_decision_never_persists_an_explicit_env_override() {
-        let decision = RendererDecision::ExplicitEnv("software".to_owned());
-        assert_eq!(persist_decision(&decision, None), None);
-        assert_eq!(
-            persist_decision(&decision, Some(RendererBackend::Software)),
-            None
-        );
-        assert_eq!(
-            persist_decision(&decision, Some(RendererBackend::Accelerated)),
-            None
-        );
-    }
-
-    #[test]
-    fn persist_decision_never_changes_cache_for_explicit_config() {
-        let decision = RendererDecision::Configured(RendererBackend::Accelerated);
-        assert_eq!(
-            persist_decision(&decision, Some(RendererBackend::Software)),
-            None
-        );
-    }
-
-    #[test]
-    fn persist_decision_never_persists_a_cached_or_inconclusive_decision() {
-        // A cache hit is already exactly what's persisted; an inconclusive
-        // probe deliberately proceeds without touching the cache.
-        assert_eq!(
-            persist_decision(
-                &RendererDecision::Cached(RendererBackend::Software),
-                Some(RendererBackend::Software)
-            ),
+            persist_decision(&RendererDecision::Cached(RendererBackend::Software), None),
             None
         );
         assert_eq!(
@@ -1430,6 +1486,65 @@ mod tests {
                 &RendererDecision::Inconclusive("spawn failed".to_owned()),
                 None
             ),
+            None
+        );
+
+        // When any legacy DB row is present, any automatic run clears it to Auto
+        // (deleting `STATE_RENDERER_PROBE_CACHE`) without requiring reprobe.
+        for legacy in [
+            RendererBackend::Software,
+            RendererBackend::Accelerated,
+            RendererBackend::Auto,
+        ] {
+            assert_eq!(
+                persist_decision(&RendererDecision::Accelerated, Some(legacy)),
+                Some(RendererBackend::Auto)
+            );
+            assert_eq!(
+                persist_decision(
+                    &RendererDecision::FallbackForced("boom".to_owned()),
+                    Some(legacy)
+                ),
+                Some(RendererBackend::Auto)
+            );
+            assert_eq!(
+                persist_decision(
+                    &RendererDecision::Cached(RendererBackend::Software),
+                    Some(legacy)
+                ),
+                Some(RendererBackend::Auto)
+            );
+            assert_eq!(
+                persist_decision(
+                    &RendererDecision::Inconclusive("spawn failed".to_owned()),
+                    Some(legacy)
+                ),
+                Some(RendererBackend::Auto)
+            );
+        }
+    }
+
+    #[test]
+    fn persist_decision_never_touches_db_for_explicit_env_or_config() {
+        let env_decision = RendererDecision::ExplicitEnv("software".to_owned());
+        assert_eq!(persist_decision(&env_decision, None), None);
+        assert_eq!(
+            persist_decision(&env_decision, Some(RendererBackend::Software)),
+            None
+        );
+        assert_eq!(
+            persist_decision(&env_decision, Some(RendererBackend::Accelerated)),
+            None
+        );
+
+        let cfg_decision = RendererDecision::Configured(RendererBackend::Accelerated);
+        assert_eq!(
+            persist_decision(&cfg_decision, Some(RendererBackend::Software)),
+            None
+        );
+        let cfg_sw = RendererDecision::Configured(RendererBackend::Software);
+        assert_eq!(
+            persist_decision(&cfg_sw, Some(RendererBackend::Software)),
             None
         );
     }
@@ -1606,35 +1721,17 @@ mod tests {
     }
 
     #[test]
-    fn effective_cached_renderer_honors_local_cache_and_software_only_legacy_db() {
+    fn effective_cached_renderer_honors_only_machine_local_cache() {
         assert_eq!(
-            effective_cached_renderer(
-                Some(RendererBackend::Accelerated),
-                Some(RendererBackend::Software)
-            ),
+            effective_cached_renderer(Some(RendererBackend::Accelerated)),
             Some(RendererBackend::Accelerated)
         );
         assert_eq!(
-            effective_cached_renderer(
-                Some(RendererBackend::Software),
-                Some(RendererBackend::Accelerated)
-            ),
+            effective_cached_renderer(Some(RendererBackend::Software)),
             Some(RendererBackend::Software)
         );
-        assert_eq!(
-            effective_cached_renderer(None, Some(RendererBackend::Software)),
-            Some(RendererBackend::Software)
-        );
-        // Never trust Accelerated from the portable SQLite DB.
-        assert_eq!(
-            effective_cached_renderer(None, Some(RendererBackend::Accelerated)),
-            None
-        );
-        assert_eq!(
-            effective_cached_renderer(None, Some(RendererBackend::Auto)),
-            None
-        );
-        assert_eq!(effective_cached_renderer(None, None), None);
+        assert_eq!(effective_cached_renderer(Some(RendererBackend::Auto)), None);
+        assert_eq!(effective_cached_renderer(None), None);
     }
 
     #[test]
@@ -1773,6 +1870,88 @@ mod tests {
             0x8086,
             DXGI_ADAPTER_FLAG_SOFTWARE_BIT | 1
         ));
+    }
+
+    #[test]
+    fn dxgi_adapter_classifier_fingerprints_primary_adapter_zero() {
+        // Primary software adapter followed by secondary hardware GPU:
+        // HardwarePresent MUST still fingerprint primary adapter 0 (`0x1414:0x008c`),
+        // never the secondary hardware adapter (`0x10de:0x2484`).
+        let sw_then_hw = [
+            DxgiAdapterInfo {
+                name: "Microsoft Basic Render Driver".to_owned(),
+                vendor_id: 0x1414,
+                device_id: 0x008c,
+                flags: 0,
+            },
+            DxgiAdapterInfo {
+                name: "NVIDIA GeForce RTX 3070".to_owned(),
+                vendor_id: 0x10de,
+                device_id: 0x2484,
+                flags: 0,
+            },
+        ];
+        assert_eq!(
+            classify_dxgi_adapters(&sw_then_hw),
+            DxgiPreflightClassification::HardwarePresent {
+                adapter_id: "0x1414:0x008c".to_owned(),
+            }
+        );
+
+        // Primary hardware GPU followed by WARP.
+        let hw_then_sw = [
+            DxgiAdapterInfo {
+                name: "NVIDIA GeForce RTX 3070".to_owned(),
+                vendor_id: 0x10de,
+                device_id: 0x2484,
+                flags: 0,
+            },
+            DxgiAdapterInfo {
+                name: "Microsoft Basic Render Driver".to_owned(),
+                vendor_id: 0x1414,
+                device_id: 0x008c,
+                flags: DXGI_ADAPTER_FLAG_SOFTWARE_BIT,
+            },
+        ];
+        assert_eq!(
+            classify_dxgi_adapters(&hw_then_sw),
+            DxgiPreflightClassification::HardwarePresent {
+                adapter_id: "0x10de:0x2484".to_owned(),
+            }
+        );
+
+        // Only software adapters (exact win11-dev Session 1 shape).
+        let sw_only = [
+            DxgiAdapterInfo {
+                name: "Microsoft Basic Render Driver".to_owned(),
+                vendor_id: 0x1414,
+                device_id: 0x008c,
+                flags: 0,
+            },
+            DxgiAdapterInfo {
+                name: "Microsoft Basic Render Driver".to_owned(),
+                vendor_id: 0x1414,
+                device_id: 0x008c,
+                flags: DXGI_ADAPTER_FLAG_SOFTWARE_BIT,
+            },
+        ];
+        match classify_dxgi_adapters(&sw_only) {
+            DxgiPreflightClassification::SoftwareOnly { reason, adapter_id } => {
+                assert_eq!(adapter_id, "0x1414:0x008c");
+                assert!(reason.contains("Microsoft Basic Render Driver"));
+                assert!(reason.contains("device=0x008c"));
+            }
+            other => panic!("expected SoftwareOnly, got {other:?}"),
+        }
+
+        // Zero adapters enumerated.
+        assert_eq!(
+            classify_dxgi_adapters(&[]),
+            DxgiPreflightClassification::SoftwareOnly {
+                reason: "DXGI preflight found no graphics adapters".to_owned(),
+                adapter_id: NO_DXGI_ADAPTER.to_owned(),
+            }
+        );
     }
 
     #[test]
