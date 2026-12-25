@@ -316,6 +316,7 @@ pub(crate) fn harness_from_parts_with_secrets(
         repo,
         import_repo,
         config_store,
+        preloaded_settings: None,
         config_path: std::path::PathBuf::from("conman.ini"),
         app_state,
         build_identity: cm_ui::BuildIdentity {
@@ -359,6 +360,7 @@ fn harness_with_services_and_secrets(
         repo: repo.clone(),
         import_repo,
         config_store,
+        preloaded_settings: None,
         config_path: std::path::PathBuf::from("conman.ini"),
         app_state,
         build_identity: cm_ui::BuildIdentity {

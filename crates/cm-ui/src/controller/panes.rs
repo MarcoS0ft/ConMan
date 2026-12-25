@@ -5820,6 +5820,7 @@ mod tests {
             repo: db.clone(),
             import_repo: db.clone(),
             config_store: Arc::new(StubConfigStore),
+            preloaded_settings: None,
             config_path: std::path::PathBuf::from("test-conman.ini"),
             app_state: db,
             build_identity: crate::BuildIdentity::default(),

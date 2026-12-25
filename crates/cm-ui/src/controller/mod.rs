@@ -1311,12 +1311,40 @@ pub(crate) fn rdp_frame_to_image_count() -> usize {
 /// the window should keep ticking: `Ctx` owns the resize-debounce timer and
 /// every model handle the wired callbacks close over, and a dropped Slint
 /// [`Timer`] stops firing.
+fn resolve_startup_settings(
+    preloaded: Option<cm_core::AppSettings>,
+    store: &dyn cm_core::AppConfigStore,
+) -> cm_core::AppSettings {
+    if let Some(settings) = preloaded {
+        return settings;
+    }
+    let svc = SettingsService::new(store);
+    match svc.load_with_warnings() {
+        Ok(loaded) => {
+            for warning in loaded.warnings {
+                tracing::warn!(
+                    key = warning.key.as_str(),
+                    value = %warning.value,
+                    "invalid config value, using default: {}",
+                    warning.message
+                );
+            }
+            loaded.settings
+        }
+        Err(e) => {
+            tracing::warn!("failed to load settings: {e}");
+            cm_core::AppSettings::default()
+        }
+    }
+}
+
 fn assemble(
     config: AppConfig,
-) -> Result<(AppWindow, Ctx, Rc<RedrawScheduler>), slint::PlatformError> {
+) -> Result<(AppWindow, Ctx, Rc<RedrawScheduler>, String), slint::PlatformError> {
     let repo = config.repo;
     let import_repo = config.import_repo;
     let config_store = config.config_store;
+    let preloaded_settings = config.preloaded_settings;
     let config_path = config.config_path;
     let app_state = config.app_state;
     let secrets = config.secrets;
@@ -1386,27 +1414,9 @@ fn assemble(
     let bc_group_model: Rc<VecModel<SharedString>> = Rc::new(VecModel::default());
     ui.set_broadcast_saved_groups(ModelRc::from(bc_group_model.clone()));
 
-    // Load persisted settings - ------------------------------------
-    let stored_settings = {
-        let svc = SettingsService::new(config_store.as_ref());
-        match svc.load_with_warnings() {
-            Ok(loaded) => {
-                for warning in loaded.warnings {
-                    tracing::warn!(
-                        key = warning.key.as_str(),
-                        value = %warning.value,
-                        "invalid config value, using default: {}",
-                        warning.message
-                    );
-                }
-                loaded.settings
-            }
-            Err(e) => {
-                tracing::warn!("failed to load settings: {e}");
-                cm_core::AppSettings::default()
-            }
-        }
-    };
+    // Load persisted settings (reuse preloaded snapshot when supplied) -----
+    let stored_settings = resolve_startup_settings(preloaded_settings, config_store.as_ref());
+    let configured_font_family = stored_settings.font_family.clone();
     let stored_app_state = match AppStateService::new(app_state.as_ref()).load() {
         Ok(state) => state,
         Err(error) => {
@@ -1422,7 +1432,20 @@ fn assemble(
         tracing::warn!("migrate legacy active_panel=2: {error}");
     }
     #[cfg(feature = "agent-mode")]
-    settings_ctl::apply_agent_mode_to_ui(config_store.as_ref(), agent_mode.as_ref(), &ui);
+    {
+        ui.set_agent_mode_available(true);
+        ui.set_agent_mode_enabled(stored_settings.automation.enabled);
+        ui.set_agent_mode_scope_read(stored_settings.automation.scopes.read);
+        ui.set_agent_mode_scope_write(stored_settings.automation.scopes.write);
+        ui.set_agent_mode_scope_execute(stored_settings.automation.scopes.execute);
+        ui.set_agent_mode_connection_details(
+            agent_mode
+                .as_ref()
+                .map(|config| format!("127.0.0.1:{}", config.external_port))
+                .unwrap_or_default()
+                .into(),
+        );
+    }
     util::apply_early_env_overrides(&ui);
 
     // Load initial tree data.
@@ -1650,7 +1673,7 @@ fn assemble(
     }
 
     let ui_out = ctx.ui.clone_strong();
-    Ok((ui_out, ctx, redraw))
+    Ok((ui_out, ctx, redraw, configured_font_family))
 }
 
 /// Build and run the ConMan application.
@@ -1670,7 +1693,7 @@ pub fn run(config: AppConfig) -> Result<(), slint::PlatformError> {
     let mut config = config;
     let activation_rx = config.activation_rx.take();
 
-    let (_ui, ctx, _redraw) = assemble(config)?;
+    let (_ui, ctx, _redraw, configured_font_family) = assemble(config)?;
 
     // Enumerate OS monospace and fallback fonts off the startup critical path
     // strictly in production `run` (never in `build_for_test`), keeping all
@@ -1695,18 +1718,13 @@ pub fn run(config: AppConfig) -> Result<(), slint::PlatformError> {
     {
         let fonts = ctx.state.borrow().fonts.clone();
         let state = ctx.state.clone();
-        let config_store = ctx.config_store.clone();
         let weak = ctx.ui.as_weak();
         FONT_SCAN_READY_HOOK.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || {
                 let Some(ui) = weak.upgrade() else { return };
-                let configured_family = cm_core::SettingsService::new(config_store.as_ref())
-                    .load()
-                    .map(|settings| settings.font_family)
-                    .unwrap_or_else(|_| cm_core::DEFAULT_TERMINAL_FONT_FAMILY.to_owned());
                 {
                     let mut st = state.borrow_mut();
-                    let resolved = st.fonts.resolve_family(&configured_family);
+                    let resolved = st.fonts.resolve_family(&configured_font_family);
                     st.font_family.clone_from(&resolved);
                     for tab in &mut st.tabs {
                         for pane in tab.panes_iter_mut() {
@@ -1803,7 +1821,9 @@ pub fn run(config: AppConfig) -> Result<(), slint::PlatformError> {
 /// right failure mode, and it keeps this internal seam's signature simple.
 #[cfg(any(test, feature = "ui-introspection"))]
 pub(crate) fn build_for_test(config: AppConfig) -> (AppWindow, Ctx, Rc<RedrawScheduler>) {
-    assemble(config).expect("cm_ui::build_for_test: AppWindow::new() failed")
+    let (ui, ctx, redraw, _) =
+        assemble(config).expect("cm_ui::build_for_test: AppWindow::new() failed");
+    (ui, ctx, redraw)
 }
 
 #[cfg(test)]
@@ -1823,5 +1843,246 @@ mod toast_tests {
         assert_eq!(toast.kind, 3);
         assert_eq!(toast.message.as_str(), "Keychain access denied");
         assert_eq!(*next.borrow(), 8);
+    }
+}
+
+#[cfg(test)]
+mod startup_config_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingConfigStore {
+        values: Mutex<BTreeMap<String, String>>,
+        get_value_calls: AtomicUsize,
+        document_text_calls: AtomicUsize,
+    }
+
+    impl CountingConfigStore {
+        fn with_values(pairs: &[(&str, &str)]) -> Self {
+            let values = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            Self {
+                values: Mutex::new(values),
+                get_value_calls: AtomicUsize::new(0),
+                document_text_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.get_value_calls.store(0, Ordering::SeqCst);
+            self.document_text_calls.store(0, Ordering::SeqCst);
+        }
+
+        fn get_value_calls(&self) -> usize {
+            self.get_value_calls.load(Ordering::SeqCst)
+        }
+
+        fn document_text_calls(&self) -> usize {
+            self.document_text_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl cm_core::AppConfigStore for CountingConfigStore {
+        fn get_value(&self, key: &str) -> Result<Option<String>, cm_core::AppConfigError> {
+            self.get_value_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.values.lock().expect("lock").get(key).cloned())
+        }
+
+        fn set_value(&self, key: &str, value: &str) -> Result<(), cm_core::AppConfigError> {
+            self.values
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), value.to_owned());
+            Ok(())
+        }
+
+        fn set_values(&self, values: &[(&str, &str)]) -> Result<(), cm_core::AppConfigError> {
+            let mut map = self.values.lock().expect("lock");
+            for (k, v) in values {
+                map.insert((*k).to_owned(), (*v).to_owned());
+            }
+            Ok(())
+        }
+
+        fn document_text(&self) -> Result<String, cm_core::AppConfigError> {
+            self.document_text_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(String::new())
+        }
+
+        fn replace_document(&self, _document: &str) -> Result<(), cm_core::AppConfigError> {
+            Ok(())
+        }
+    }
+
+    struct StubSecrets;
+    impl cm_core::CredentialStore for StubSecrets {
+        fn store(
+            &self,
+            _id: &cm_core::CredentialRef,
+            _secret: &cm_core::Secret,
+        ) -> Result<(), cm_core::CredentialError> {
+            Ok(())
+        }
+
+        fn get(
+            &self,
+            _id: &cm_core::CredentialRef,
+        ) -> Result<Option<cm_core::Secret>, cm_core::CredentialError> {
+            Ok(None)
+        }
+
+        fn delete(&self, _id: &cm_core::CredentialRef) -> Result<(), cm_core::CredentialError> {
+            Ok(())
+        }
+    }
+
+    struct StubProvider;
+    impl cm_core::SessionProvider for StubProvider {
+        fn spawn_local(
+            &self,
+            _settings: &cm_core::LocalSettings,
+            _size: cm_core::TerminalSize,
+            _options: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn cm_core::Session>, cm_core::SessionSetupError> {
+            Err(cm_core::SessionSetupError::new("unused"))
+        }
+
+        fn connect_ssh(
+            &self,
+            _settings: &cm_core::SshSettings,
+            _target: cm_core::SessionNetworkTarget,
+            _auth: cm_core::ssh::SshAuthInput,
+            _verifier: Arc<dyn cm_core::ssh::HostKeyVerifier>,
+            _size: cm_core::TerminalSize,
+            _options: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn cm_core::Session>, cm_core::SessionSetupError> {
+            Err(cm_core::SessionSetupError::new("unused"))
+        }
+
+        fn connect_rdp(
+            &self,
+            _settings: &cm_core::RdpSettings,
+            _target: cm_core::SessionNetworkTarget,
+            _auth: cm_core::rdp::RdpAuthInput,
+            _verifier: Arc<dyn cm_core::rdp::CertVerifier>,
+            _endpoint_id: cm_core::SessionEndpointId,
+        ) -> Result<Box<dyn cm_core::Session>, cm_core::SessionSetupError> {
+            Err(cm_core::SessionSetupError::new("unused"))
+        }
+
+        fn connect_telnet(
+            &self,
+            _settings: &cm_core::TelnetSettings,
+            _target: cm_core::SessionNetworkTarget,
+            _size: cm_core::TerminalSize,
+            _options: cm_core::TerminalOptions,
+        ) -> Result<Box<dyn cm_core::Session>, cm_core::SessionSetupError> {
+            Err(cm_core::SessionSetupError::new("unused"))
+        }
+    }
+
+    fn test_app_config(
+        store: Arc<CountingConfigStore>,
+        preloaded_settings: Option<cm_core::AppSettings>,
+    ) -> AppConfig {
+        let db = Arc::new(cm_storage::SqliteRepository::open_in_memory().expect("in-memory db"));
+        AppConfig {
+            repo: db.clone(),
+            import_repo: db.clone(),
+            config_store: store,
+            preloaded_settings,
+            config_path: std::path::PathBuf::from("test-conman.ini"),
+            app_state: db,
+            build_identity: crate::BuildIdentity::default(),
+            secrets: Arc::new(StubSecrets),
+            session_provider: Arc::new(StubProvider),
+            secure_clipboard_root: None,
+            activation_rx: None,
+            first_launch: true,
+            agent_mode: None,
+            update: None,
+        }
+    }
+
+    #[test]
+    fn preloaded_settings_skips_startup_reads_and_reload_reads_fresh() {
+        i_slint_backend_testing::init_no_event_loop();
+        let store = Arc::new(CountingConfigStore::with_values(&[
+            ("font-size", "19"),
+            ("scrollback-limit", "5555"),
+        ]));
+        let preloaded = cm_core::AppSettings {
+            font_family: "Deferred Os Font".to_owned(),
+            font_size: 17,
+            scrollback_limit: 1234,
+            confirm_close_active_tab: false,
+            automation: cm_core::AutomationSettings {
+                enabled: true,
+                scopes: cm_core::ScopeSet {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            ..cm_core::AppSettings::default()
+        };
+
+        let (ui, ctx, _redraw, configured_font_family) =
+            assemble(test_app_config(store.clone(), Some(preloaded))).expect("assemble");
+
+        assert_eq!(
+            store.get_value_calls(),
+            0,
+            "startup must not call get_value"
+        );
+        assert_eq!(
+            store.document_text_calls(),
+            0,
+            "startup must not call document_text"
+        );
+        assert_eq!(configured_font_family, "Deferred Os Font");
+        assert_eq!(ui.get_settings_font_size(), 17);
+        assert_eq!(ctx.state.borrow().scrollback_limit, 1234);
+        assert!(!ctx.state.borrow().confirm_close_active_tab);
+        #[cfg(feature = "agent-mode")]
+        {
+            assert!(ui.get_agent_mode_enabled());
+            assert!(ui.get_agent_mode_scope_read());
+            assert!(!ui.get_agent_mode_scope_write());
+            assert!(ui.get_agent_mode_scope_execute());
+        }
+
+        // Settings › Reload must still read fresh values from config_store.
+        store.reset_counts();
+        ui.invoke_settings_reload_config();
+        assert!(
+            store.get_value_calls() > 0,
+            "Settings › Reload must read fresh values from config_store"
+        );
+        assert_eq!(ui.get_settings_font_size(), 19);
+        assert_eq!(ctx.state.borrow().scrollback_limit, 5555);
+    }
+
+    #[test]
+    fn missing_preloaded_settings_falls_back_to_config_store() {
+        i_slint_backend_testing::init_no_event_loop();
+        let store = Arc::new(CountingConfigStore::with_values(&[
+            ("font-size", "21"),
+            ("font-family", "Fallback Configured Font"),
+        ]));
+
+        let (ui, ctx, _redraw, configured_font_family) =
+            assemble(test_app_config(store.clone(), None)).expect("assemble");
+
+        assert!(
+            store.get_value_calls() > 0,
+            "startup without preloaded_settings must read from config_store"
+        );
+        assert_eq!(configured_font_family, "Fallback Configured Font");
+        assert_eq!(ui.get_settings_font_size(), 21);
+        assert_eq!(ctx.state.borrow().font_size_px, 21.0);
     }
 }

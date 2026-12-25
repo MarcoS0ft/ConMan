@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use cm_core::{
-    AppConfigStore, AppStateRepository, ConnectionRepository, CredentialStore, SessionProvider,
+    AppConfigStore, AppSettings, AppStateRepository, ConnectionRepository, CredentialStore,
+    SessionProvider,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use cm_update::UpdateHandle;
@@ -195,6 +196,14 @@ pub struct AppConfig {
     pub import_repo: Arc<dyn cm_storage::AtomicImportRepository>,
     /// The user-editable `conman.ini` preferences store.
     pub config_store: Arc<dyn AppConfigStore>,
+    /// Settings already loaded by the composition root during startup, if any.
+    ///
+    /// When `Some`, controller startup (`assemble` and the post-font-scan
+    /// hook in `run`) reuses this snapshot instead of re-reading
+    /// `config_store`. When `None` (tests and direct callers), startup loads
+    /// from `config_store` via `SettingsService::load_with_warnings()`.
+    /// `Settings › Reload` always reads fresh from `config_store`.
+    pub preloaded_settings: Option<AppSettings>,
     /// Resolved path backing `config_store`, used by Settings' Open action.
     pub config_path: std::path::PathBuf,
     /// SQLite-backed machine-local UI/runtime state.

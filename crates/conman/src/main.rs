@@ -410,6 +410,7 @@ fn main() -> ExitCode {
         import_repo,
         app_state,
         config_store,
+        preloaded_settings: Some(loaded_settings.settings),
         config_path,
         build_identity,
         secrets,
@@ -593,6 +594,7 @@ struct AppServices {
     import_repo: Arc<dyn cm_storage::AtomicImportRepository>,
     app_state: Arc<dyn AppStateRepository>,
     config_store: Arc<dyn AppConfigStore>,
+    preloaded_settings: Option<AppSettings>,
     config_path: std::path::PathBuf,
     build_identity: cm_ui::BuildIdentity,
     secrets: Arc<dyn cm_core::CredentialStore>,
@@ -608,6 +610,7 @@ fn build_config(
         import_repo,
         app_state,
         config_store,
+        preloaded_settings,
         config_path,
         build_identity,
         secrets,
@@ -657,6 +660,7 @@ fn build_config(
         import_repo,
         app_state,
         config_store,
+        preloaded_settings,
         config_path,
         build_identity,
         secrets,
@@ -1120,8 +1124,9 @@ mod demo_seed_gating_tests {
         assert!(provider.is_none());
     }
 
-    fn build_test_config(
+    fn build_test_config_with_preloaded(
         directory: &tempfile::TempDir,
+        preloaded_settings: Option<AppSettings>,
     ) -> Result<AppConfig, Box<dyn std::error::Error>> {
         let db_path = directory.path().join("ds-test.sqlite");
         let config_path = directory.path().join("conman.ini");
@@ -1141,6 +1146,7 @@ mod demo_seed_gating_tests {
                 import_repo,
                 app_state,
                 config_store,
+                preloaded_settings,
                 config_path,
                 build_identity: ui_build_identity(cm_build_info::BuildInfo::current()),
                 secrets,
@@ -1148,6 +1154,25 @@ mod demo_seed_gating_tests {
             None,
             None,
         )
+    }
+
+    fn build_test_config(
+        directory: &tempfile::TempDir,
+    ) -> Result<AppConfig, Box<dyn std::error::Error>> {
+        build_test_config_with_preloaded(directory, None)
+    }
+
+    #[test]
+    fn build_config_forwards_preloaded_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let preloaded = AppSettings {
+            font_size: 19,
+            scrollback_limit: 4321,
+            ..AppSettings::default()
+        };
+        let config =
+            build_test_config_with_preloaded(&dir, Some(preloaded.clone())).expect("build_config");
+        assert_eq!(config.preloaded_settings, Some(preloaded));
     }
 
     /// Default build (feature OFF, the release posture): first launch on a
